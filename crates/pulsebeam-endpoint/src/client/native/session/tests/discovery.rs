@@ -1,9 +1,9 @@
 use super::*;
-use crate::control::native::ExecutionCompletion;
-use crate::entity::{ConnectionId, ParticipantId, RoomId, TrackKind};
-use crate::participant::policy::ReceiverExecution;
-use crate::track::TrackMeta;
+use crate::client::native::ExecutionCompletion;
+use crate::client::policy::ReceiverExecution;
+use crate::client::track::TrackMeta;
 use pulsebeam_core::auth::grants::{Action, Grant, GrantSet, TrackKind as GrantKind};
+use pulsebeam_core::identity::{ConnectionId, ParticipantId, RoomId, TrackKind};
 
 fn scope(
     actions: Vec<Action>,
@@ -32,22 +32,26 @@ fn withdrawing_discovery_preserves_the_exact_authorized_receiver() {
     let publisher = ParticipantId::new("publisher").unwrap();
     assert!(permissions::settle_sweep(&mut model).is_empty());
     let connection = ConnectionId::new();
-    let track = crate::control::native::fixture::audio_track(TrackMeta {
-        room: crate::entity::ProjectRoomKey::fixture(RoomId::new("room").unwrap()),
-        id: crate::entity::fixture_publication(connection, TrackKind::Audio, "allowed"),
+    let track = crate::client::native::fixture::audio_track(TrackMeta {
+        room: crate::client::track::ProjectRoomKey::fixture(RoomId::new("room").unwrap()),
+        id: crate::client::track::test_utils::fixture_publication(
+            connection,
+            TrackKind::Audio,
+            "allowed",
+        ),
         origin: publisher,
         connection_id: connection,
-        track_id: Some(crate::entity::TrackId::new("allowed").unwrap()),
+        track_id: Some(pulsebeam_core::identity::TrackId::new("allowed").unwrap()),
     });
     let target = track.id();
-    let spec = crate::control::native::fixture::audio_receiver(target, "room");
+    let spec = crate::client::native::fixture::audio_receiver(target, "room");
     assert!(resolve(&mut model, 1, 1, spec, 100).is_none());
     let work = model.take_preparation().unwrap().unwrap();
     model
         .prepare_execution(
             &work,
             100,
-            Some(&pulsebeam_endpoint::client::rtp::capabilities()),
+            Some(&crate::client::rtp::capabilities()),
             |_| Some(&track),
         )
         .unwrap()
@@ -72,10 +76,7 @@ fn withdrawing_discovery_preserves_the_exact_authorized_receiver() {
         model
             .permissions
             .permits(pulsebeam_app::policy::Operation::Discover(
-                crate::control::topology::named_track(&track)
-                    .unwrap()
-                    .in_project(track.meta().room.project)
-                    .address(),
+                crate::client::track::named_track(&track).unwrap(),
             ))
     };
     assert!(discover(&model));
@@ -94,10 +95,13 @@ fn withdrawing_discovery_preserves_the_exact_authorized_receiver() {
     assert_eq!(model.control_result(1, 100).unwrap(), live);
     assert!(permissions::settle_sweep(&mut model).is_empty());
     assert!(model.wants_media(1));
-    let replacement =
-        crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Audio, "allowed");
+    let replacement = crate::client::track::test_utils::fixture_publication(
+        ConnectionId::new(),
+        TrackKind::Audio,
+        "allowed",
+    );
     model
-        .observe_resource(crate::participant::policy::ResourceObservation::Receiver {
+        .observe_resource(crate::client::policy::ResourceObservation::Receiver {
             binding: 1,
             execution: ReceiverExecution {
                 source: replacement,

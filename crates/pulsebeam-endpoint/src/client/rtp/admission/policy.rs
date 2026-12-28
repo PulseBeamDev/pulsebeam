@@ -1,15 +1,13 @@
 use super::{Admission, publication_binding, receiving_binding};
-use crate::entity::TrackId;
-use crate::media::{Mid, Rid};
-use crate::participant::policy::{ReceiverRtpConfiguration, VideoPolicy};
-use crate::track::Track;
-use pulsebeam_endpoint::client::rtp::negotiated_profile;
+use crate::client::media::{Mid, Rid};
+use crate::client::policy::{ReceiverRtpConfiguration, VideoPolicy};
+use crate::client::rtp::negotiated_profile;
+use crate::client::track::Track;
+use pulsebeam_core::identity::TrackId;
 use pulsebeam_proto::state::{self as wire, resource_spec};
 use pulsebeam_rtc::MediaKind;
 
-pub(crate) fn check_projection(
-    facts: wire::DataTrack,
-) -> Result<wire::DataTrack, wire::FailureCode> {
+pub fn check_projection(facts: wire::DataTrack) -> Result<wire::DataTrack, wire::FailureCode> {
     if let Some(limit) = facts.portable_bytes
         && wire::channel_limit(limit)
             .and_then(|bytes| {
@@ -26,13 +24,13 @@ pub(crate) fn check_projection(
     Ok(facts)
 }
 
-pub(crate) fn publication(
+pub fn publication(
     spec: &wire::ResourceSpec,
     rtp: Admission<'_>,
     enabled: bool,
-) -> Result<crate::control::native::RtpPublication, wire::FailureCode> {
-    use crate::control::native::RtpPublication;
-    use pulsebeam_endpoint::client::native::track_kind;
+) -> Result<crate::client::native::RtpPublication, wire::FailureCode> {
+    use crate::client::native::RtpPublication;
+    use crate::client::native::track_kind;
     use wire::FailureCode::Unsupported;
     let Some(resource_spec::Declaration::Publication(publication)) = &spec.declaration else {
         return Err(Unsupported);
@@ -71,7 +69,7 @@ pub(crate) fn publication(
     // An assigned row is not evidence that the Native pairing qualified.
     if matches!(
         selected,
-        crate::control::native::PublicationProfile::Pictures(_)
+        crate::client::native::PublicationProfile::Pictures(_)
     ) || kind == wire::TrackKind::Audio
         && binding
             .encodings
@@ -139,8 +137,8 @@ pub(crate) fn publication(
 fn publication_profile(
     profile: pulsebeam_core::fabric::Profile,
     encodings: &[wire::RtpEncodingParameters],
-) -> Result<crate::control::native::PublicationProfile, wire::FailureCode> {
-    use crate::control::native::PublicationProfile;
+) -> Result<crate::client::native::PublicationProfile, wire::FailureCode> {
+    use crate::client::native::PublicationProfile;
     use pulsebeam_core::fabric::Profile;
     use wire::FailureCode::Unsupported;
     match encodings.len() {
@@ -168,11 +166,11 @@ fn publication_profile(
 
 fn spatial_dd_mode(mode: Option<&str>) -> bool {
     mode.is_some_and(|mode| {
-        pulsebeam_endpoint::client::rtp::spatial_dd_modes().any(|spatial| mode == spatial.as_str())
+        crate::client::rtp::spatial_dd_modes().any(|spatial| mode == spatial.as_str())
     })
 }
 
-pub(crate) fn receiver(
+pub fn receiver(
     spec: &wire::ResourceSpec,
     source: &Track,
     rtp: Admission<'_>,
@@ -272,7 +270,7 @@ pub(crate) fn receiver(
     })
 }
 
-pub(crate) fn receiver_settings(
+pub fn receiver_settings(
     kind: MediaKind,
     spec: &wire::ResourceSpec,
     described: bool,
@@ -321,16 +319,16 @@ mod tests {
 
     #[test]
     fn mixed_opus_requires_the_receivers_own_binding() {
-        let (_, mut source) = crate::track::test_utils::make_audio_track(
-            crate::entity::fixture_participant_id(),
-            crate::entity::ConnectionId::new(),
+        let (_, mut source) = crate::client::track::test_utils::make_audio_track(
+            crate::client::track::test_utils::fixture_participant_id(),
+            pulsebeam_core::identity::ConnectionId::new(),
             Mid::new("source").unwrap(),
         );
         let Track::Audio(audio) = &mut source else {
             panic!()
         };
         audio.format = Some(wire::CodecFormat::stereo_opus());
-        let capabilities = pulsebeam_endpoint::client::rtp::capabilities();
+        let capabilities = crate::client::rtp::capabilities();
         let admit = |format: wire::CodecFormat| {
             let parameters = wire::RtpParameters {
                 mid: "voice".into(),
@@ -389,7 +387,7 @@ mod tests {
 
     #[test]
     fn opaque_admission_uses_installed_facts_and_not_clock_or_label() {
-        use pulsebeam_endpoint::client::native::rtp as native;
+        use crate::client::native::rtp as native;
         use pulsebeam_proto::native::{
             CCFB, Direction, DirectionCapabilities, DirectionalCapabilities, ExtensionForm,
             OpaqueCapability, OpaqueClock,
@@ -457,7 +455,7 @@ mod tests {
                 )
             };
             let normal = prepare(profile, wire::OpaqueOptions::default()).unwrap();
-            assert_eq!(normal.kind, crate::entity::TrackKind::Data);
+            assert_eq!(normal.kind, pulsebeam_core::identity::TrackKind::Data);
             let facts = normal.opaque.unwrap();
             assert_eq!(facts.clock_rate, rate);
             assert!(
@@ -509,7 +507,7 @@ mod tests {
 
     #[test]
     fn independent_rows_resolve_separately_from_the_profile_gate() {
-        use crate::control::native::PublicationProfile::{Packets, Pictures};
+        use crate::client::native::PublicationProfile::{Packets, Pictures};
         use pulsebeam_core::fabric::Profile;
         use wire::FailureCode::Unsupported;
         let mut encodings = Vec::new();
@@ -561,7 +559,7 @@ mod tests {
 
     #[test]
     fn h264_rejects_multiple_encodings_even_with_dd() {
-        let capabilities = pulsebeam_endpoint::client::rtp::capabilities();
+        let capabilities = crate::client::rtp::capabilities();
         let publish = |encodings: usize, dd: bool| {
             let mut extensions = vec![
                 Extension::RtpHeaderExtensionMid,

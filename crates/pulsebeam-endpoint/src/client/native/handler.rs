@@ -1,4 +1,4 @@
-use crate::track::Track;
+use crate::client::track::Track;
 use pulsebeam_app::{SubscriptionSelector, policy::ResourcePermissions};
 use std::{collections::VecDeque, num::NonZeroUsize};
 
@@ -9,34 +9,34 @@ use pulsebeam_proto::{
 
 use super::handoff::{ControllerHandoff, Fact};
 use super::{ExecutionCommand, InputError, NativeSession, OutputError};
-use crate::{
-    control::{lifecycle::SelectorPage, topology::NamedTrack},
-    entity::{ParticipantId, PublicationKey, RoomId},
-    participant::policy::ResourceObservation,
-};
-use pulsebeam_endpoint::client::request::{self, DatagramResources};
+use crate::client::native::SelectorPage;
+use crate::client::policy::ResourceObservation;
+use crate::client::request::{self, DatagramResources};
+use pulsebeam_app::Address;
+use pulsebeam_core::identity::{ParticipantId, PublicationKey, RoomId};
 
 const FACT_BUDGET: usize = 32;
 const PREPARATION_BUDGET: usize = 32;
 const PENDING_COMMANDS: usize = 64;
 const RESOURCE_LIFETIMES: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 
-pub(in crate::control) struct StateProtocolHandler {
-    pub(in crate::control) participant: ParticipantId,
-    pub(in crate::control) room: Option<RoomId>,
-    pub(in crate::control) model: NativeSession,
-    pub(in crate::control) handoff: ControllerHandoff,
+pub struct StateProtocolHandler {
+    pub participant: ParticipantId,
+    pub room: Option<RoomId>,
+    pub model: NativeSession,
+    pub handoff: ControllerHandoff,
     terminal_datagram_queued: bool,
     capabilities: Option<wire::RtpCapabilities>,
     compiler: Option<pulsebeam_rtc::RtpBindingCompiler>,
-    pub(super) profiles: AppliedProfiles,
+    pub profiles: AppliedProfiles,
     catalog_request: Option<wire::ControlCatalogRequest>,
     commands: VecDeque<ExecutionCommand>,
     cutoffs: std::collections::BTreeMap<u64, usize>,
 }
 
 impl StateProtocolHandler {
-    pub(in crate::control) fn new(
+    pub fn new(
+        storage: super::ExecutionStorage,
         participant: ParticipantId,
         room: Option<RoomId>,
         capabilities: Option<pulsebeam_proto::state::RtpCapabilities>,
@@ -47,6 +47,7 @@ impl StateProtocolHandler {
             participant,
             room,
             model: NativeSession::new(
+                storage,
                 resources.generation,
                 RESOURCE_LIFETIMES,
                 resources.profiles.carrier(),
@@ -62,10 +63,7 @@ impl StateProtocolHandler {
         }
     }
 
-    pub(in crate::control) fn attach_rtp_compiler(
-        &mut self,
-        compiler: pulsebeam_rtc::RtpBindingCompiler,
-    ) {
+    pub fn attach_rtp_compiler(&mut self, compiler: pulsebeam_rtc::RtpBindingCompiler) {
         self.compiler = Some(compiler);
     }
 
@@ -151,9 +149,7 @@ impl StateProtocolHandler {
         Ok(())
     }
 
-    pub(in crate::control) fn take_catalog_request(
-        &mut self,
-    ) -> Option<wire::ControlCatalogRequest> {
+    pub fn take_catalog_request(&mut self) -> Option<wire::ControlCatalogRequest> {
         self.catalog_request.take()
     }
 
@@ -163,7 +159,7 @@ impl StateProtocolHandler {
         }
     }
 
-    pub(in crate::control) fn output_catalog_page(&self, result: &wire::ControlCatalogResult) {
+    pub fn output_catalog_page(&self, result: &wire::ControlCatalogResult) {
         self.send_response(datagram::encode_catalog_result(
             result,
             datagram::MAX_CONTROL_BYTES,
@@ -191,7 +187,7 @@ impl StateProtocolHandler {
 
     // A repeated withdrawal joins the first writer drain. Its topology can
     // already be absent, so a second lookup would report premature success.
-    pub(in crate::control) fn begin_cutoff(&mut self, reference: u64) -> Result<bool, OutputError> {
+    pub fn begin_cutoff(&mut self, reference: u64) -> Result<bool, OutputError> {
         if let Some(waiters) = self.cutoffs.get_mut(&reference) {
             if *waiters == 0 || *waiters >= PENDING_COMMANDS {
                 return Err(OutputError::Capacity);
@@ -206,11 +202,7 @@ impl StateProtocolHandler {
         Ok(true)
     }
 
-    pub(in crate::control) fn cutoff(
-        &mut self,
-        reference: u64,
-        success: bool,
-    ) -> Result<(), OutputError> {
+    pub fn cutoff(&mut self, reference: u64, success: bool) -> Result<(), OutputError> {
         let Some(waiters) = self.cutoffs.get_mut(&reference) else {
             return Err(OutputError::InvalidObservation);
         };
@@ -250,7 +242,7 @@ impl StateProtocolHandler {
         Ok(())
     }
 
-    pub(in crate::control) fn close(
+    pub fn close(
         &mut self,
         reason: pulsebeam_proto::state::CloseReason,
     ) -> Result<(), OutputError> {
@@ -258,7 +250,7 @@ impl StateProtocolHandler {
         self.model.close(reason)
     }
 
-    pub(in crate::control) fn service_terminal(&mut self) -> Result<(), InputError> {
+    pub fn service_terminal(&mut self) -> Result<(), InputError> {
         if self.handoff.failed() {
             return Err(OutputError::InvalidObservation.into());
         }
@@ -294,14 +286,15 @@ impl StateProtocolHandler {
         Ok(())
     }
 
-    pub(in crate::control) fn service<'a>(
+    pub fn service<'a>(
         &mut self,
         owner: &pulsebeam_app::owner::Owner,
         unix_now: u64,
         source_in_room: impl Fn(
             &str,
             PublicationKey,
-        ) -> Option<(&'a Track, crate::keys::PublicationLifetime)>,
+        )
+            -> Option<(&'a Track, crate::client::track::PublicationLifetime)>,
         lookup_source: impl FnOnce(
             &pulsebeam_proto::state::LogicalSourceAddress,
         ) -> std::task::Poll<Option<&'a Track>>,
@@ -309,7 +302,7 @@ impl StateProtocolHandler {
             u64,
             &ResourcePermissions,
             SubscriptionSelector,
-            Option<NamedTrack>,
+            Option<Address>,
         ) -> Option<SelectorPage>,
     ) -> Result<(), InputError> {
         if self.handoff.failed() {
@@ -388,12 +381,12 @@ impl StateProtocolHandler {
                 owner,
                 &work,
                 unix_now,
-                self.capabilities
-                    .as_ref()
-                    .map(|capabilities| crate::control::rtp::Admission {
+                self.capabilities.as_ref().map(|capabilities| {
+                    crate::client::rtp::admission::Admission {
                         capabilities,
                         compiler: self.compiler.as_ref(),
-                    }),
+                    }
+                }),
                 &source_in_room,
             )? {
                 self.retain(command)?;

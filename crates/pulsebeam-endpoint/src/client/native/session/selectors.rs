@@ -1,6 +1,6 @@
 use super::*;
-use crate::control::{lifecycle::SelectorPage, topology::NamedTrack};
-use pulsebeam_app::SubscriptionSelector;
+use crate::client::native::SelectorPage;
+use pulsebeam_app::{Address, SubscriptionSelector};
 
 #[derive(Default)]
 pub(super) struct Selectors {
@@ -11,7 +11,7 @@ pub(super) struct Selectors {
 
 #[derive(Default)]
 struct Build {
-    after: Option<NamedTrack>,
+    after: Option<Address>,
     matches: Vec<wire::LogicalSourceAddress>,
     dirty: bool,
 }
@@ -80,7 +80,7 @@ impl NativeSession {
         match selector_spec(spec) {
             Some(selector) => self
                 .connection_identity
-                .zip(pulsebeam_endpoint::client::native::selector(selector))
+                .zip(crate::client::native::selector(selector))
                 .is_some_and(|((project, _), selector)| {
                     self.permissions.admits_selector(project, selector)
                 }),
@@ -117,9 +117,7 @@ impl NativeSession {
         Ok(())
     }
 
-    pub(in crate::control) fn selector_interests(
-        &self,
-    ) -> impl Iterator<Item = (u64, SubscriptionSelector)> + '_ {
+    pub fn selector_interests(&self) -> impl Iterator<Item = (u64, SubscriptionSelector)> + '_ {
         self.selectors.by_reference.keys().filter_map(|&reference| {
             let row = self.rows.get(&Key::Owned(reference))?;
             let wire::confirmed_state::Value::SubscriptionSelector(state) =
@@ -133,12 +131,12 @@ impl NativeSession {
             }
             Some((
                 reference,
-                pulsebeam_endpoint::client::native::selector(selector_spec(spec)?)?,
+                crate::client::native::selector(selector_spec(spec)?)?,
             ))
         })
     }
 
-    pub(in crate::control) fn selector_source_changed(&mut self, reference: u64) {
+    pub fn selector_source_changed(&mut self, reference: u64) {
         if let Some(work) = self.selectors.by_reference.get_mut(&reference) {
             if let Some(build) = work {
                 // An event before the first page is covered by that page's newer cut.
@@ -151,7 +149,7 @@ impl NativeSession {
         }
     }
 
-    fn next_selector_scan(&self, unix_now: u64) -> Option<(u64, Option<NamedTrack>)> {
+    fn next_selector_scan(&self, unix_now: u64) -> Option<(u64, Option<Address>)> {
         if !self.authorization_current(unix_now) {
             return None;
         }
@@ -165,18 +163,18 @@ impl NativeSession {
             })
     }
 
-    pub(in crate::control) fn selector_scan_pending(&self, unix_now: u64) -> bool {
+    pub fn selector_scan_pending(&self, unix_now: u64) -> bool {
         self.next_selector_scan(unix_now).is_some()
     }
 
-    pub(in crate::control) fn refresh_selector(
+    pub fn refresh_selector(
         &mut self,
         unix_now: u64,
         scan: impl FnOnce(
             u64,
             &ResourcePermissions,
             SubscriptionSelector,
-            Option<NamedTrack>,
+            Option<Address>,
         ) -> Option<SelectorPage>,
     ) -> Result<(), OutputError> {
         let Some((reference, after)) = self.next_selector_scan(unix_now) else {
@@ -198,7 +196,7 @@ impl NativeSession {
             return self.finish_selector(reference, wire::AbsenceReason::PermissionRevoked);
         }
         let selector = selector_spec(spec)
-            .and_then(pulsebeam_endpoint::client::native::selector)
+            .and_then(crate::client::native::selector)
             .ok_or(OutputError::InvalidObservation)?;
         let Some(page) = scan(reference, &self.permissions, selector, after) else {
             return self.finish_selector(reference, wire::AbsenceReason::PermissionRevoked);
@@ -224,9 +222,9 @@ impl NativeSession {
                     room: name.room.to_string(),
                     participant_id: name.participant.to_string(),
                     kind: match name.kind {
-                        crate::entity::TrackKind::Audio => wire::TrackKind::Audio,
-                        crate::entity::TrackKind::Video => wire::TrackKind::Video,
-                        crate::entity::TrackKind::Data => wire::TrackKind::Data,
+                        pulsebeam_core::identity::TrackKind::Audio => wire::TrackKind::Audio,
+                        pulsebeam_core::identity::TrackKind::Video => wire::TrackKind::Video,
+                        pulsebeam_core::identity::TrackKind::Data => wire::TrackKind::Data,
                     } as i32,
                     track_id: name.track.to_string(),
                 }

@@ -1,10 +1,11 @@
 //! This module defines cross-cutting tracing targets.
 
-use crate::entity::{ConnectionId, ProjectId, PublicationId, PublicationKey, TrackKind};
+use crate::entity::{ConnectionId, ProjectId, PublicationKey};
 use pulsebeam_core::{auth::TokenId, identity::NodeId};
 use pulsebeam_proto::state::CloseReason;
 
-const INCIDENT: &str = "pulsebeam::incident";
+pub(crate) use pulsebeam_endpoint::client::incident::subscription_event;
+use pulsebeam_endpoint::client::incident::{INCIDENT, kind_code};
 pub(crate) const ADMISSION_REFINEMENT: &str = "pulsebeam::admission_refinement";
 
 pub(crate) fn credential_event(
@@ -61,18 +62,6 @@ pub(crate) fn publication_event(
         kind = kind_code(publication.kind()), reason = retirement);
 }
 
-pub(crate) fn subscription_event(
-    (project, connection): (ProjectId, ConnectionId),
-    owned: u64,
-    kind: TrackKind,
-    event: &'static str,
-    publication: Option<PublicationId>,
-    reason: Option<&'static str>,
-) {
-    tracing::info!(target: INCIDENT, event, %project, conn = %connection, owned, kind = kind_code(kind),
-        "pub" = publication.as_ref().map(tracing::field::display), reason);
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct RelayNode {
     pub(crate) node: NodeId,
@@ -97,14 +86,6 @@ impl RelayEvidence {
             peer = %self.peer, epoch = self.epoch,
             label = self.label, destinations,
             direction = "forward");
-    }
-}
-
-pub(crate) const fn kind_code(kind: TrackKind) -> &'static str {
-    match kind {
-        TrackKind::Audio => "audio",
-        TrackKind::Video => "video",
-        TrackKind::Data => "data",
     }
 }
 

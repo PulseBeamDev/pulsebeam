@@ -49,13 +49,9 @@ impl<'a> RoomQuery<'a> {
     }
 
     fn visible(&self, track: &crate::track::Track) -> bool {
-        let room = self.scope.room;
-        named_track(track).is_some_and(|name| {
-            self.discovery.allows(
-                name.in_project(room.project).address(),
-                crate::clock::unix_now(),
-            )
-        })
+        track.meta().room == self.scope.room
+            && named_track(track)
+                .is_some_and(|name| self.discovery.allows(name, crate::clock::unix_now()))
     }
 
     // A peer's descriptor and its declaration arrive independently.
@@ -115,7 +111,7 @@ impl<'a> RoomQuery<'a> {
                 continue;
             }
             tracks.push(
-                crate::control::native::track_descriptor(track)
+                pulsebeam_endpoint::client::native::track_descriptor(track)
                     .ok_or(wire::FailureCode::InternalFailure)?,
             );
         }

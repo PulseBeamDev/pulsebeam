@@ -9,37 +9,15 @@ use crate::entity::{
 };
 use pulsebeam_app::SubscriptionSelector;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct NamedTrack {
-    pub room: RoomId,
-    pub participant: ParticipantId,
-    pub kind: TrackKind,
-    pub track: TrackId,
-}
-
+use pulsebeam_app::Address;
 // Absent suffixes are seek bounds only, before all concrete keys with that prefix.
 type Position = (RoomId, Option<ParticipantId>, Option<(TrackKind, TrackId)>);
-
-impl NamedTrack {
-    pub(in crate::control) fn in_project(self, project: ProjectId) -> crate::entity::SourceName {
-        crate::entity::SourceName {
-            room: ProjectRoomKey {
-                project,
-                room: self.room,
-            },
-            participant: self.participant,
-            kind: self.kind,
-            track_id: self.track,
-        }
-    }
-
-    fn position(self) -> Position {
-        (
-            self.room,
-            Some(self.participant),
-            Some((self.kind, self.track)),
-        )
-    }
+fn position(name: Address) -> Position {
+    (
+        name.room,
+        Some(name.participant),
+        Some((name.kind, name.track)),
+    )
 }
 
 #[derive(Debug, Default)]
@@ -48,24 +26,23 @@ pub(super) struct NamedSources {
 }
 
 impl NamedSources {
-    pub(super) fn insert(&mut self, project: ProjectId, name: NamedTrack, id: PublicationKey) {
+    pub(super) fn insert(&mut self, project: ProjectId, name: Address, id: PublicationKey) {
         let inserted = self
             .projects
             .entry(project)
             .or_default()
-            .entry(name.position())
+            .entry(position(name))
             .or_default()
             .insert(id);
         debug_assert!(inserted);
     }
 
-    pub(super) fn remove(&mut self, project: ProjectId, name: NamedTrack, id: PublicationKey) {
+    pub(super) fn remove(&mut self, project: ProjectId, name: Address, id: PublicationKey) {
         let Some(index) = self.projects.get_mut(&project) else {
             debug_assert!(false, "missing named project index");
             return;
         };
-        if let std::collections::btree_map::Entry::Occupied(mut entry) =
-            index.entry(name.position())
+        if let std::collections::btree_map::Entry::Occupied(mut entry) = index.entry(position(name))
         {
             let removed = entry.get_mut().remove(&id);
             debug_assert!(removed);
@@ -89,17 +66,7 @@ impl NamedSources {
     ) -> impl Iterator<Item = PublicationKey> + '_ {
         self.projects
             .get(&room.project)
-            .and_then(|index| {
-                index.get(
-                    &NamedTrack {
-                        room: room.room,
-                        participant,
-                        kind,
-                        track,
-                    }
-                    .position(),
-                )
-            })
+            .and_then(|index| index.get(&(room.room, Some(participant), Some((kind, track)))))
             .into_iter()
             .flat_map(|publications| publications.iter().copied())
     }
@@ -111,10 +78,10 @@ impl NamedSources {
         &self,
         project: ProjectId,
         selector: SubscriptionSelector,
-        after: Option<NamedTrack>,
+        after: Option<Address>,
         budget: NonZeroUsize,
-        mut visit: impl FnMut(NamedTrack),
-    ) -> Option<NamedTrack> {
+        mut visit: impl FnMut(Address),
+    ) -> Option<Address> {
         if !selector.project.matches(project) {
             return None;
         }
@@ -126,7 +93,7 @@ impl NamedSources {
         let track = pattern.track;
         let prefix =
             room.map(|room| (room, participant, participant.and_then(|_| kind.zip(track))));
-        let start = match (after.map(NamedTrack::position), prefix) {
+        let start = match (after.map(position), prefix) {
             (Some(after), Some(prefix)) if after < prefix => Bound::Included(prefix),
             (Some(after), _) => Bound::Excluded(after),
             (None, Some(prefix)) => Bound::Included(prefix),
@@ -146,14 +113,14 @@ impl NamedSources {
             let (Some(participant), Some((kind, track))) = (participant, kind_track) else {
                 return None;
             };
-            let name = NamedTrack {
+            let name = Address {
                 room,
                 participant,
                 kind,
                 track,
             };
             last = Some(name);
-            if pattern.matches(name.in_project(project).address()) {
+            if pattern.matches(name) {
                 visit(name);
             }
         }

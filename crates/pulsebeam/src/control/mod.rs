@@ -2,12 +2,14 @@ pub(crate) mod api;
 pub(crate) mod controller;
 pub(crate) mod core;
 mod egress;
+#[cfg(test)]
+pub(crate) mod fixture;
 pub(crate) mod lifecycle;
-pub(crate) mod native;
 mod negotiator;
 pub(crate) mod placement;
 mod registry;
-pub(crate) mod rtp;
+#[cfg(test)]
+mod rtp_tests;
 #[cfg(test)]
 mod selector_tests;
 pub(crate) mod topology;

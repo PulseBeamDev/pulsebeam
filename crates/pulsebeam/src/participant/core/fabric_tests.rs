@@ -778,7 +778,7 @@ impl Pair {
     fn send_media(
         &mut self,
         owner: &mut Connection,
-        control: &mut crate::control::native::fixture::NativeControl,
+        control: &mut crate::control::fixture::NativeControl,
         resource: u64,
         source: Option<&crate::track::Track>,
         rtp: &pulsebeam_proto::state::RtpParameters,
@@ -892,7 +892,7 @@ fn channel_request(
 }
 
 fn fabric_confirmation(
-    control: &mut crate::control::native::fixture::NativeControl,
+    control: &mut crate::control::fixture::NativeControl,
     owner: &mut Connection,
     source: Option<&crate::track::Track>,
 ) -> Option<pulsebeam_proto::state::ControlLive> {
@@ -904,7 +904,7 @@ fn fabric_confirmation(
 }
 
 fn fabric_observation(
-    control: &mut crate::control::native::fixture::NativeControl,
+    control: &mut crate::control::fixture::NativeControl,
     owner: &mut Connection,
     source: Option<&crate::track::Track>,
 ) -> Option<pulsebeam_proto::state::control_result::Outcome> {
@@ -1111,7 +1111,7 @@ async fn exercise_native_channel(
 #[cfg(not(feature = "sim"))]
 async fn exercise_member_data_match(
     fixture: &mut crate::socket::bindings::FabricRtpFixture,
-    control: &mut crate::control::native::fixture::NativeControl,
+    control: &mut crate::control::fixture::NativeControl,
     track: &crate::track::Track,
     (subscriber, channel): (&mut Pair, str0m::channel::ChannelId),
     (source, encoding): (crate::fabric::Source, crate::fabric::RtpSourceEncoding),
@@ -1286,7 +1286,7 @@ async fn exercise_member_data_match(
 
 async fn exercise_direct_data_match(
     fixture: &mut crate::socket::bindings::FabricRtpFixture,
-    subscriber_control: &mut crate::control::native::fixture::NativeControl,
+    subscriber_control: &mut crate::control::fixture::NativeControl,
     track: &crate::track::Track,
     (subscriber, subscriber_channel, reference): (&mut Pair, str0m::channel::ChannelId, u64),
     (fabric, service): (
@@ -1507,9 +1507,7 @@ async fn exercise_direct_data_match(
     );
 }
 
-fn fabric_native_control(
-    config: &mut ConnectionConfig,
-) -> crate::control::native::fixture::NativeControl {
+fn fabric_native_control(config: &mut ConnectionConfig) -> crate::control::fixture::NativeControl {
     use pulsebeam_proto::native::RtpProfile;
     let mut control = fabric_native_control_with_capabilities(config, None);
     control.web_profiles(RtpProfile::sctp_templates(0).unwrap());
@@ -1519,8 +1517,8 @@ fn fabric_native_control(
 fn fabric_native_control_with_capabilities(
     config: &mut ConnectionConfig,
     capabilities: Option<pulsebeam_proto::state::RtpCapabilities>,
-) -> crate::control::native::fixture::NativeControl {
-    use crate::control::native::fixture::NativeControl;
+) -> crate::control::fixture::NativeControl {
+    use crate::control::fixture::NativeControl;
     let (control, handoff) = NativeControl::new(
         config.participant_id,
         config.connection_id,
@@ -1534,7 +1532,7 @@ fn fabric_native_control_with_capabilities(
 
 fn prepare_fabric_test_subscription(
     fixture: &mut crate::socket::bindings::FabricRtpFixture,
-    control: &mut crate::control::native::fixture::NativeControl,
+    control: &mut crate::control::fixture::NativeControl,
     subscriber: &mut Pair,
     track: &crate::track::Track,
     stream: NonZeroU16,
@@ -2789,8 +2787,7 @@ fn native_loopback_admission(
         |config, offer, now| {
             let capabilities = av1.then(|| {
                 use pulsebeam_endpoint::client::{
-                    rtp::transport_capabilities,
-                    webrtc::pulsebeam_endpoint::client::webrtc::rtp::bootstrap_capabilities,
+                    rtp::transport_capabilities, webrtc::rtp::bootstrap_capabilities,
                 };
                 use pulsebeam_rtc::{PacketFeedbackKind, SdpOffer, ValidatedOffer};
                 let without_ccfb = offer.as_str().replace("ack ccfb", "invalid-feedback");
@@ -4208,8 +4205,8 @@ fn receive_native_payload(
 }
 
 async fn exercise_native_opus(route: AudioPath) {
-    use crate::control::native::fixture::audio_receiver_parameters;
     use crate::socket::bindings::{DirectRtpFixture, DirectRtpOrigin};
+    use pulsebeam_endpoint::client::native::fixture::audio_receiver_parameters;
     use str0m::media::{Direction, MediaKind};
 
     let (mut tx, sender, _, tx_mid, tx_pt, _) =
@@ -4232,7 +4229,11 @@ async fn exercise_native_opus(route: AudioPath) {
     let (mut rx, mut config, _, _, _, _) =
         endpoint_pair_with_control(MediaKind::Audio, Direction::RecvOnly, true, None, true);
     let capabilities = pulsebeam_endpoint::client::rtp::capabilities();
-    crate::control::rtp::initialize(&mut config.rtc.connection, &capabilities).unwrap();
+    pulsebeam_endpoint::client::rtp::admission::initialize(
+        &mut config.rtc.connection,
+        &capabilities,
+    )
+    .unwrap();
     let mut control = fabric_native_control_with_capabilities(&mut config, Some(capabilities));
     let mut path = DirectRtpFixture::new(origin, config, publication);
     rx.connect(path.receiver());
@@ -4527,7 +4528,7 @@ struct RankedVideo {
     spawned: pulsebeam_queue::Receiver<crate::fabric::Driver>,
     inbox: crate::fabric::Subscriber,
     observer: crate::fabric::Match,
-    _control: crate::control::native::fixture::NativeControl,
+    _control: crate::control::fixture::NativeControl,
     lifetime: PublicationLifetime,
 }
 
@@ -7933,7 +7934,11 @@ async fn exercise_native_video(route: ChannelPath) {
             .find(|format| format.mime_type == mime)
             .unwrap();
         let configure = |config: &mut ConnectionConfig| {
-            crate::control::rtp::initialize(&mut config.rtc.connection, &caps).unwrap();
+            pulsebeam_endpoint::client::rtp::admission::initialize(
+                &mut config.rtc.connection,
+                &caps,
+            )
+            .unwrap();
             fabric_native_control_with_capabilities(config, Some(caps.clone()))
         };
         let mut tx_control = configure(&mut sender);

@@ -8,13 +8,14 @@ mod permissions;
 
 fn selector_session(project: ProjectId) -> NativeSession {
     let mut session = NativeSession::new(
+        crate::client::native::fixture::STORAGE,
         NonZeroU64::MIN,
         NonZeroUsize::new(16).unwrap(),
         ResourceCarrier::Web,
     );
     session.identify(project, ConnectionId::new());
     session
-        .authorization(900, 1, crate::control::native::fixture::permissions())
+        .authorization(900, 1, crate::client::native::fixture::permissions())
         .unwrap();
     session
 }
@@ -115,10 +116,9 @@ fn selector_declarations_are_bounded_and_retire_without_media_work() {
 
 #[test]
 fn web_selector_pages_resume_only_the_exact_authorized_cut() {
-    use crate::{
-        control::{lifecycle::SelectorPage, topology::NamedTrack},
-        entity::{ParticipantId, RoomId, TrackId, TrackKind},
-    };
+    use crate::client::native::SelectorPage;
+    use pulsebeam_app::Address;
+    use pulsebeam_core::identity::{ParticipantId, RoomId, TrackId, TrackKind};
     use wire::control_selector_page_result::Outcome;
 
     const BUDGET: usize = wire::datagram::MAX_CONTROL_BYTES;
@@ -147,7 +147,7 @@ fn web_selector_pages_resume_only_the_exact_authorized_cut() {
     let claimant = ConnectionId::new();
     let source = |index: u32| {
         let label = format!("camera-with-a-long-track-label-{index:04}");
-        let name = NamedTrack {
+        let name = Address {
             room: RoomId::new("room-with-a-longer-discovery-room-id").unwrap(),
             participant: ParticipantId::new("publisher-with-a-long-participant-id").unwrap(),
             kind: TrackKind::Video,
@@ -155,7 +155,11 @@ fn web_selector_pages_resume_only_the_exact_authorized_cut() {
         };
         (
             name,
-            crate::entity::fixture_publication(claimant, TrackKind::Video, &label),
+            crate::client::track::test_utils::fixture_publication(
+                claimant,
+                TrackKind::Video,
+                &label,
+            ),
         )
     };
     session
@@ -277,10 +281,9 @@ fn web_selector_pages_resume_only_the_exact_authorized_cut() {
 
 #[test]
 fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membership_on_overflow() {
-    use crate::{
-        control::{lifecycle::SelectorPage, topology::NamedTrack},
-        entity::{ParticipantId, RoomId, TrackId, TrackKind},
-    };
+    use crate::client::native::SelectorPage;
+    use pulsebeam_app::Address;
+    use pulsebeam_core::identity::{ParticipantId, RoomId, TrackId, TrackKind};
     use wire::SelectorMatchStatus::{Complete, Overflow, Pending};
     let project = ProjectId::new();
     let resource = wire::datagram::WEB_RESOURCE_KEY_BIT + 1;
@@ -298,7 +301,7 @@ fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membership_on_
     let claimant = ConnectionId::new();
     let source = |index| {
         let label = format!("camera-{index:03}");
-        let name = NamedTrack {
+        let name = Address {
             room: RoomId::new("room").unwrap(),
             participant: ParticipantId::new("publisher").unwrap(),
             kind: TrackKind::Video,
@@ -306,7 +309,11 @@ fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membership_on_
         };
         (
             name,
-            crate::entity::fixture_publication(claimant, TrackKind::Video, &label),
+            crate::client::track::test_utils::fixture_publication(
+                claimant,
+                TrackKind::Video,
+                &label,
+            ),
         )
     };
     let observed = |session: &NativeSession| {
@@ -507,9 +514,9 @@ fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membership_on_
 
 #[test]
 fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_the_source() {
-    use crate::entity::{ConnectionId, ParticipantId, RoomId, TrackKind};
-    use crate::participant::policy::ResourceObservation;
-    use crate::track::TrackMeta;
+    use crate::client::policy::ResourceObservation;
+    use crate::client::track::TrackMeta;
+    use pulsebeam_core::identity::{ConnectionId, ParticipantId, RoomId, TrackKind};
     use pulsebeam_runtime::time::Instant;
     use std::{num::NonZeroU64, time::Duration};
 
@@ -528,7 +535,7 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
         Outcome::SourceArrivesAfterRenewal,
     ] {
         let connection = ConnectionId::new();
-        let source = crate::entity::fixture_publication_at(
+        let source = crate::client::track::test_utils::fixture_publication_at(
             connection,
             TrackKind::Data,
             "not-yet-observed",
@@ -541,12 +548,13 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
             1
         };
         let mut model = NativeSession::new(
+            crate::client::native::fixture::STORAGE,
             NonZeroU64::MIN,
             NonZeroUsize::new(count).unwrap(),
             ResourceCarrier::Native,
         );
         model
-            .authorization(99, 1, crate::control::native::fixture::permissions())
+            .authorization(99, 1, crate::client::native::fixture::permissions())
             .unwrap();
         for reference in 1..=u64::try_from(count).unwrap() {
             assert!(resolve(&mut model, reference, 1, spec.clone(), 98).is_none());
@@ -554,7 +562,7 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
         assert!(!model.preparation_pending(100));
         assert!(model.source_waits.is_empty());
         model
-            .authorization(10_000, 2, crate::control::native::fixture::permissions())
+            .authorization(10_000, 2, crate::client::native::fixture::permissions())
             .unwrap();
         let before = Instant::now();
         while model.preparation_pending(100) {
@@ -649,18 +657,22 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
                         .authorization(
                             10_000,
                             revision,
-                            crate::control::native::fixture::permissions(),
+                            crate::client::native::fixture::permissions(),
                         )
                         .unwrap();
                 }
                 let owner = ParticipantId::new("source").unwrap();
                 let track = Track::data_publication(
                     TrackMeta {
-                        room: crate::entity::ProjectRoomKey::fixture(RoomId::new("room").unwrap()),
+                        room: crate::client::track::ProjectRoomKey::fixture(
+                            RoomId::new("room").unwrap(),
+                        ),
                         id: source,
                         origin: owner,
                         connection_id: connection,
-                        track_id: Some(crate::entity::TrackId::new("not-yet-observed").unwrap()),
+                        track_id: Some(
+                            pulsebeam_core::identity::TrackId::new("not-yet-observed").unwrap(),
+                        ),
                     },
                     wire::DataDelivery::Ordered,
                 );
@@ -688,12 +700,13 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
                     let mut replacement = track.clone();
                     let replacement_connection = ConnectionId::new();
                     replacement.meta_mut().connection_id = replacement_connection;
-                    replacement.meta_mut().id = crate::entity::fixture_publication_at(
-                        replacement_connection,
-                        TrackKind::Data,
-                        "not-yet-observed",
-                        NonZeroU64::new(1).unwrap(),
-                    );
+                    replacement.meta_mut().id =
+                        crate::client::track::test_utils::fixture_publication_at(
+                            replacement_connection,
+                            TrackKind::Data,
+                            "not-yet-observed",
+                            NonZeroU64::new(1).unwrap(),
+                        );
                     let before_rejection = model.retained_bytes;
                     assert!(
                         matches!(model.compile_execution(&work,None,|_|Some(&replacement)),Err(error) if error.code==wire::FailureCode::Incompatible as i32)
@@ -775,7 +788,7 @@ fn publication(label: &str, enabled: bool) -> wire::ResourceSpec {
 
 #[test]
 fn sctp_publication_keeps_its_exact_transport_in_the_execution_plan() {
-    use crate::control::native::Publication;
+    use crate::client::native::Publication;
     let parameters = wire::SctpRtpInstance {
         stream_id: 2,
         primary: 3,
@@ -802,8 +815,8 @@ fn sctp_publication_keeps_its_exact_transport_in_the_execution_plan() {
         });
         spec
     };
-    let Some((Publication::Data(data), _)) =
-        crate::control::native::publication(&spec(wire::DataDelivery::Lossy, sctp.clone()), None)
+    let Some(Publication::Data(data)) =
+        crate::client::native::publication(&spec(wire::DataDelivery::Lossy, sctp.clone()), None)
             .unwrap()
     else {
         panic!("DATA execution plan")
@@ -813,7 +826,7 @@ fn sctp_publication_keeps_its_exact_transport_in_the_execution_plan() {
         parameters.install(90_000, 1058).rtp_scope().unwrap()
     );
     assert!(
-        crate::control::native::publication(&spec(wire::DataDelivery::Latest, sctp.clone()), None)
+        crate::client::native::publication(&spec(wire::DataDelivery::Latest, sctp.clone()), None)
             .is_ok()
     );
     let mut session = datagrams(1);
@@ -830,7 +843,7 @@ fn sctp_publication_keeps_its_exact_transport_in_the_execution_plan() {
     let work = session.take_preparation().unwrap().unwrap();
     assert!(
         matches!(session.compile_execution(&work, None, |_| None).unwrap().into_action(),
-        ExecutionAction::Prepare { resource: crate::control::native::PreparedResource::Publication(Publication::Data(data),_), .. }
+        ExecutionAction::Prepare { resource: crate::client::native::PreparedResource::Publication(Publication::Data(data),_), .. }
             if data.parameters == parameters.install(90_000,1058).rtp_scope().unwrap())
     );
 }
@@ -846,7 +859,7 @@ fn subscription(publication_id: &str) -> wire::ResourceSpec {
                 publication_id: publication_id.to_owned(),
                 kind: wire::TrackKind::Data as i32,
                 source_room: "room".into(),
-                binding: Some(crate::control::native::fixture::sctp_binding(2)),
+                binding: Some(crate::client::native::fixture::sctp_binding(2)),
             },
         )),
     }
@@ -984,7 +997,7 @@ fn rejected_update_preserves_acceptance_and_publication_reservation() {
             .get(&(wire::TrackKind::Data as i32, "topic".into())),
         Some(&1)
     );
-    use crate::participant::policy::{
+    use crate::client::policy::{
         ExecutionFailure, ExecutionFailureContext as Context, ExecutionFailureKind as Kind,
     };
     for (revision, (kind, context, code, diagnostic)) in (4..).zip([
@@ -1018,7 +1031,7 @@ fn rejected_update_preserves_acceptance_and_publication_reservation() {
         assert!(resolve(&mut session, 1, revision, publication("topic", false), 100).is_none());
         let work = session.take_preparation().unwrap().unwrap();
         session
-            .observe_completion(crate::control::native::ExecutionCompletion {
+            .observe_completion(crate::client::native::ExecutionCompletion {
                 work,
                 result: Err(ExecutionFailure { kind, context }),
                 released: false,
@@ -1075,10 +1088,10 @@ fn execution_attempts_and_grants_fence_stale_work_and_expired_commits() {
     assert_eq!(session.retained_bytes, prepaid);
     let old_value = live(&session, &old);
     session
-        .authorization(9000, 2, crate::control::native::fixture::permissions())
+        .authorization(9000, 2, crate::client::native::fixture::permissions())
         .unwrap();
     session
-        .authorization(20000, 1, crate::control::native::fixture::permissions())
+        .authorization(20000, 1, crate::client::native::fixture::permissions())
         .unwrap();
     assert_eq!(session.grant_revision, 2);
     assert!(session.preparation_spec(&old).is_none());
@@ -1089,7 +1102,7 @@ fn execution_attempts_and_grants_fence_stale_work_and_expired_commits() {
     assert_eq!(owned(&session, 1).evaluated_revision, 0);
     assert!(owned(&session, 1).rejection.is_none());
     session
-        .authorization(20000, 3, crate::control::native::fixture::permissions())
+        .authorization(20000, 3, crate::client::native::fixture::permissions())
         .unwrap();
     let current = session.take_preparation().unwrap().unwrap();
     assert!(!session.complete(stale, Ok(stale_value), 9000).unwrap());
@@ -1127,7 +1140,7 @@ fn queued_publication_is_rechecked_before_endpoint_handoff() {
 
 #[test]
 fn discarded_local_preparation_does_not_restore_released_storage() {
-    use crate::participant::policy::ResourceObservation;
+    use crate::client::policy::ResourceObservation;
 
     for release_first in [false, true] {
         let mut session = datagrams(1);
@@ -1159,7 +1172,7 @@ fn discarded_local_preparation_does_not_restore_released_storage() {
         }
 
         session
-            .authorization(20_000, 2, crate::control::native::fixture::permissions())
+            .authorization(20_000, 2, crate::client::native::fixture::permissions())
             .unwrap();
         assert!(!session.command_current(&command, 100).unwrap());
         if !release_first {
@@ -1193,8 +1206,8 @@ fn terminal_lifetimes_retain_only_the_reducer_tombstone() {
                     "publication needs no receiver context"
                 ))
                 .unwrap().into_action(),
-            ExecutionAction::Prepare { work: issued, resource: crate::control::native::PreparedResource::Publication(
-                crate::control::native::Publication::Data(_),_
+            ExecutionAction::Prepare { work: issued, resource: crate::client::native::PreparedResource::Publication(
+                crate::client::native::Publication::Data(_),_
             ) } if issued == work
         ));
         let prepaid = session.retained_bytes;
@@ -1205,7 +1218,7 @@ fn terminal_lifetimes_retain_only_the_reducer_tombstone() {
             .unwrap();
         assert_eq!(session.retained_bytes, prepaid);
         let work = if index == 0 {
-            use crate::control::native::{ExecutionCompletion, ExecutionDeferral};
+            use crate::client::native::{ExecutionCompletion, ExecutionDeferral};
             session
                 .observe_deferral(ExecutionDeferral {
                     work,
@@ -1231,7 +1244,7 @@ fn terminal_lifetimes_retain_only_the_reducer_tombstone() {
             session
                 .observe_completion(ExecutionCompletion {
                     work,
-                    result: Err(crate::participant::policy::ExecutionFailureKind::Internal.into()),
+                    result: Err(crate::client::policy::ExecutionFailureKind::Internal.into()),
                     released: true,
                     unix_now: 100,
                 })
@@ -1247,7 +1260,7 @@ fn terminal_lifetimes_retain_only_the_reducer_tombstone() {
             );
             session
                 .observe_resource(
-                    crate::participant::policy::ResourceObservation::StorageReleased {
+                    crate::client::policy::ResourceObservation::StorageReleased {
                         binding: reference,
                         sequence: work.scope().sequence,
                     },
@@ -1270,13 +1283,16 @@ fn terminal_lifetimes_retain_only_the_reducer_tombstone() {
             );
             session
                 .observe_resource(
-                    crate::participant::policy::ResourceObservation::StorageReleased {
+                    crate::client::policy::ResourceObservation::StorageReleased {
                         binding: reference,
                         sequence: current.scope().sequence,
                     },
                 )
                 .unwrap();
-            assert_eq!(session.retained_bytes, prepaid - Preparation::bytes());
+            assert_eq!(
+                session.retained_bytes,
+                prepaid - Preparation::bytes(&session.storage)
+            );
             session
                 .observe_deferral(ExecutionDeferral {
                     work,
@@ -1297,7 +1313,7 @@ fn terminal_lifetimes_retain_only_the_reducer_tombstone() {
                 .unwrap();
             session
                 .observe_resource(
-                    crate::participant::policy::ResourceObservation::StorageReleased {
+                    crate::client::policy::ResourceObservation::StorageReleased {
                         binding: reference,
                         sequence: work.scope().sequence,
                     },
@@ -1319,7 +1335,7 @@ fn terminal_lifetimes_retain_only_the_reducer_tombstone() {
         assert!(session.rows.contains_key(&Key::Owned(reference)));
         session
             .observe_resource(
-                crate::participant::policy::ResourceObservation::StorageReleased {
+                crate::client::policy::ResourceObservation::StorageReleased {
                     binding: reference,
                     sequence: work.scope().sequence,
                 },
@@ -1393,11 +1409,11 @@ fn preparation_completion_cannot_replace_the_model_owned_target() {
 
 #[test]
 fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_claim() {
-    use crate::entity::{ConnectionId, RoomId, TrackKind};
-    use crate::track::{Track, TrackMeta};
+    use crate::client::track::{Track, TrackMeta};
+    use pulsebeam_core::identity::{ConnectionId, RoomId, TrackKind};
     let mut session = datagrams(3);
     let connection = ConnectionId::new();
-    let origin = crate::entity::fixture_participant_id();
+    let origin = crate::client::track::test_utils::fixture_participant_id();
     let room = RoomId::new("discovery").unwrap();
     for (index, lane) in [
         wire::DataDelivery::Latest,
@@ -1409,14 +1425,18 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
     {
         let reference = index as u64 * 2 + 1;
         let label = format!("Literal_{lane:?}");
-        let id = crate::entity::fixture_publication(connection, TrackKind::Data, &label);
+        let id = crate::client::track::test_utils::fixture_publication(
+            connection,
+            TrackKind::Data,
+            &label,
+        );
         let source = Track::opaque(
             TrackMeta {
-                room: crate::entity::ProjectRoomKey::fixture(room),
+                room: crate::client::track::ProjectRoomKey::fixture(room),
                 id,
                 origin,
                 connection_id: connection,
-                track_id: Some(crate::entity::TrackId::new(&label).unwrap()),
+                track_id: Some(pulsebeam_core::identity::TrackId::new(&label).unwrap()),
             },
             wire::DataTrack::topic(lane),
             std::num::NonZeroU64::new(reference),
@@ -1441,7 +1461,7 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
             panic!()
         };
         parameters.packet_bytes = 1036;
-        let admit = |spec| crate::control::native::receiver(spec, &source, &observed, None, true);
+        let admit = |spec| crate::client::native::receiver(spec, &source, &observed, None, true);
         assert!(admit(&compatible).is_ok());
         assert!(matches!(
             admit(&smaller),
@@ -1461,7 +1481,7 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
         data.opaque = Some(wire::OpaqueOptions::topic(lane));
         assert!(resolve(&mut session, reference, 1, spec.clone(), 100).is_none());
         let work = session.take_preparation().unwrap().unwrap();
-        let fact = crate::participant::policy::PublicationExecution {
+        let fact = crate::client::policy::PublicationExecution {
             track: source,
             enabled: true,
             active: true,
@@ -1491,7 +1511,7 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
             session
                 .complete_execution(
                     work,
-                    Err(crate::participant::policy::ExecutionFailureKind::Internal.into()),
+                    Err(crate::client::policy::ExecutionFailureKind::Internal.into()),
                     100,
                 )
                 .unwrap(),
@@ -1519,7 +1539,7 @@ fn source_end_preserves_latest_evaluation_and_funds_retained_execution() {
     ));
     session.reserve_execution(1, 8192).unwrap();
     let command = session
-        .observe_resource(crate::participant::policy::ResourceObservation::Ended { binding: 1 })
+        .observe_resource(crate::client::policy::ResourceObservation::Ended { binding: 1 })
         .unwrap()
         .unwrap();
     assert!(
@@ -1542,9 +1562,7 @@ fn source_end_preserves_latest_evaluation_and_funds_retained_execution() {
     assert!(session.retained_bytes >= 8192);
     assert!(
         session
-            .observe_resource(crate::participant::policy::ResourceObservation::Released {
-                binding: 1
-            })
+            .observe_resource(crate::client::policy::ResourceObservation::Released { binding: 1 })
             .unwrap()
             .is_none()
     );
@@ -1557,23 +1575,23 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
     let mut session = datagrams(1);
     let base = session.retained_bytes;
     session
-        .authorization(99, 2, crate::control::native::fixture::permissions())
+        .authorization(99, 2, crate::client::native::fixture::permissions())
         .unwrap();
-    let binding = |available| crate::participant::policy::ResourceObservation::ReceiverBinding {
+    let binding = |available| crate::client::policy::ResourceObservation::ReceiverBinding {
         binding: 1,
-        state: Some(crate::participant::policy::ReceiverBinding {
+        state: Some(crate::client::policy::ReceiverBinding {
             available,
             rtp: None,
         }),
     };
     let mut track = source(1, "literal");
-    let source_id = crate::entity::fixture_publication(
-        crate::entity::ConnectionId::new(),
-        crate::entity::TrackKind::Data,
+    let source_id = crate::client::track::test_utils::fixture_publication(
+        pulsebeam_core::identity::ConnectionId::new(),
+        pulsebeam_core::identity::TrackKind::Data,
         "literal",
     );
     track.publication_id = source_id.as_str();
-    let execution = crate::participant::policy::ReceiverExecution {
+    let execution = crate::client::policy::ReceiverExecution {
         source: source_id,
         enabled: true,
         ready: true,
@@ -1616,7 +1634,7 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
     let before_observation = session.retained_bytes;
     assert!(
         session
-            .observe_resource(crate::participant::policy::ResourceObservation::Receiver {
+            .observe_resource(crate::client::policy::ResourceObservation::Receiver {
                 binding: 1,
                 execution
             })
@@ -1649,7 +1667,7 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
         Some(wire::confirmed_state::Value::Owned(_))
     ));
     session
-        .authorization(10_000, 3, crate::control::native::fixture::permissions())
+        .authorization(10_000, 3, crate::client::native::fixture::permissions())
         .unwrap();
     let work = session.take_preparation().unwrap().unwrap();
     assert!(matches!(
@@ -1660,8 +1678,8 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
             .unwrap()
             .into_action(),
         ExecutionAction::Prepare {
-            resource: crate::control::native::PreparedResource::Receiver(
-                crate::control::native::ReceiverPreparation::Policy(_)
+            resource: crate::client::native::PreparedResource::Receiver(
+                crate::client::native::ReceiverPreparation::Policy(_)
             ),
             ..
         }
@@ -1687,7 +1705,7 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
     assert!(session.wants_media(1));
     assert!(session.receives_publication(1, &track.publication_id));
     assert!(
-        matches!(session.take_lookup_changes().collect::<Vec<_>>().as_slice(),[(1,Some(name),None)] if name.track.as_str()=="literal" && name.room.as_str()=="room" && name.participant.as_str()=="owner" && name.kind==crate::entity::TrackKind::Data)
+        matches!(session.take_lookup_changes().collect::<Vec<_>>().as_slice(),[(1,Some(name),None)] if name.track.as_str()=="literal" && name.room.as_str()=="room" && name.participant.as_str()=="owner" && name.kind==pulsebeam_core::identity::TrackKind::Data)
     );
     let mut disabled = spec;
     disabled.settings.as_mut().unwrap().enabled = Some(false);
@@ -1702,7 +1720,7 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
     session
         .observe_receiver_execution(
             1,
-            &crate::participant::policy::ReceiverExecution {
+            &crate::client::policy::ReceiverExecution {
                 ready: false,
                 ..execution
             },
@@ -1738,8 +1756,8 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
     let ExecutionAction::Prepare {
         work: issued,
         resource:
-            crate::control::native::PreparedResource::Receiver(
-                crate::control::native::ReceiverPreparation::Policy(policy),
+            crate::client::native::PreparedResource::Receiver(
+                crate::client::native::ReceiverPreparation::Policy(policy),
             ),
     } = session
         .compile_execution(&work, None, |_| {
@@ -1753,15 +1771,15 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
     assert!(issued == work);
     assert!(!policy.enabled && policy.video.is_none());
     assert_eq!(session.retained_bytes, before_policy);
-    let disabled_execution = crate::participant::policy::ReceiverExecution {
+    let disabled_execution = crate::client::policy::ReceiverExecution {
         enabled: false,
         ready: false,
         ..execution
     };
-    let wrong_source = crate::participant::policy::ReceiverExecution {
-        source: crate::entity::fixture_publication(
-            crate::entity::ConnectionId::new(),
-            crate::entity::TrackKind::Data,
+    let wrong_source = crate::client::policy::ReceiverExecution {
+        source: crate::client::track::test_utils::fixture_publication(
+            pulsebeam_core::identity::ConnectionId::new(),
+            pulsebeam_core::identity::TrackKind::Data,
             "wrong-source",
         ),
         ..disabled_execution
@@ -1795,9 +1813,9 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
         Some(wire::control_result::Outcome::Live(_))
     ));
     session
-        .observe_resource(crate::participant::policy::ResourceObservation::Receiver {
+        .observe_resource(crate::client::policy::ResourceObservation::Receiver {
             binding: 1,
-            execution: crate::participant::policy::ReceiverExecution {
+            execution: crate::client::policy::ReceiverExecution {
                 ready: false,
                 ..execution
             },
@@ -1883,7 +1901,7 @@ fn private_counter_exhaustion_never_wraps() {
     );
     session.version = u64::MAX;
     assert!(matches!(
-        session.authorization(10000, 2, crate::control::native::fixture::permissions()),
+        session.authorization(10000, 2, crate::client::native::fixture::permissions()),
         Err(OutputError::Capacity)
     ));
     assert_eq!(session.version, u64::MAX);
@@ -1903,12 +1921,18 @@ fn private_counter_exhaustion_never_wraps() {
 
 #[test]
 fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
-    use crate::entity::{ConnectionId, ParticipantId, ProjectRoomKey, RoomId, TrackId, TrackKind};
-    use crate::track::TrackMeta;
+    use crate::client::track::ProjectRoomKey;
+    use crate::client::track::TrackMeta;
     use pulsebeam_core::auth::grants::{Action, Grant, GrantSet, TrackKind as GrantKind};
+    use pulsebeam_core::identity::{ConnectionId, ParticipantId, RoomId, TrackId, TrackKind};
     use wire::control_source_lookup_result::Outcome;
 
-    let mut model = NativeSession::new(NonZeroU64::MIN, NonZeroUsize::MIN, ResourceCarrier::Web);
+    let mut model = NativeSession::new(
+        crate::client::native::fixture::STORAGE,
+        NonZeroU64::MIN,
+        NonZeroUsize::MIN,
+        ResourceCarrier::Web,
+    );
     let room = RoomId::new("room").unwrap();
     let publisher = ParticipantId::new("publisher").unwrap();
     let grant = Grant::new(
@@ -1933,7 +1957,11 @@ fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
     let track = Track::opaque(
         TrackMeta {
             room: ProjectRoomKey::fixture(room),
-            id: crate::entity::fixture_publication(connection, TrackKind::Data, "label"),
+            id: crate::client::track::test_utils::fixture_publication(
+                connection,
+                TrackKind::Data,
+                "label",
+            ),
             origin: publisher,
             connection_id: connection,
             track_id: Some(TrackId::new("label").unwrap()),
@@ -1955,10 +1983,7 @@ fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
         !model
             .permissions
             .permits(pulsebeam_app::policy::Operation::Discover(
-                crate::control::topology::named_track(&track)
-                    .unwrap()
-                    .in_project(track.meta().room.project)
-                    .address()
+                crate::client::track::named_track(&track).unwrap()
             ))
     );
     use std::task::Poll;
@@ -1978,7 +2003,8 @@ fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
     let mut replacement = track.clone();
     let next = ConnectionId::new();
     replacement.meta_mut().connection_id = next;
-    replacement.meta_mut().id = crate::entity::fixture_publication(next, TrackKind::Data, "label");
+    replacement.meta_mut().id =
+        crate::client::track::test_utils::fixture_publication(next, TrackKind::Data, "label");
     let lookup = |candidate: &Track| {
         model
             .lookup_source(request(1, "label"), 99, |_| Poll::Ready(Some(candidate)))

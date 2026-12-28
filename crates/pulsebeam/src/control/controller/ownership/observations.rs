@@ -23,7 +23,7 @@ pub(crate) struct PublicationFact {
 impl PublicationFact {
     pub(crate) fn from_track(track: &MediaTrack) -> Option<Self> {
         Some(Self {
-            descriptor: crate::control::native::track_descriptor(track)?,
+            descriptor: pulsebeam_endpoint::client::native::track_descriptor(track)?,
             fabric_data_source: track.fabric_data_source(),
             // Only stock video advertises physical encodings. Described
             // Data has one implicit encoding, independent of its local SSRC.

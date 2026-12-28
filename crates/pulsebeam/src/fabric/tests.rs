@@ -32,13 +32,13 @@ fn grant(source: &Source, sink: &Sink) -> Grant {
 impl WritePermit {
     pub(crate) fn fixture() -> (
         Self,
-        crate::control::native::handoff::ControllerHandoff,
+        pulsebeam_endpoint::client::native::handoff::ControllerHandoff,
         impl Sized,
     ) {
         let (control, actor, mut driver) = Control::fixture(publication());
         let connection = ConnectionId::new();
         let (tx, _rx) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
-        let (controller, endpoint) = crate::control::native::handoff::pair(
+        let (controller, endpoint) = pulsebeam_endpoint::client::native::handoff::pair(
             connection,
             tx,
             crate::entity::fixture_authorization_expiry(),
@@ -1314,8 +1314,8 @@ fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
 
 #[test]
 fn expired_endpoint_grants_do_not_queue_media_for_a_future_renewal() {
-    use crate::control::native::handoff;
     use pulsebeam_core::auth::AuthorizationExpiry;
+    use pulsebeam_endpoint::client::native::handoff;
     let expired = AuthorizationExpiry::from_unix_seconds(0);
     let valid = AuthorizationExpiry::from_unix_seconds(crate::clock::unix_now() + 3600);
     let endpoint = || {
@@ -1395,8 +1395,11 @@ fn encodings_share_one_actor_but_retire_independently() {
     let expiry = pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds;
     let now = crate::clock::unix_now();
     let (tx, _rx) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
-    let (controller, endpoint) =
-        crate::control::native::handoff::pair(ConnectionId::new(), tx, expiry(now + 10));
+    let (controller, endpoint) = pulsebeam_endpoint::client::native::handoff::pair(
+        ConnectionId::new(),
+        tx,
+        expiry(now + 10),
+    );
     let port = EndpointOwner {
         grant: EndpointGrant::Renewable(endpoint.execution_guard()),
         wake: Waker::noop().clone(),
@@ -1976,7 +1979,7 @@ fn expired_or_stopped_receiver_cannot_request_or_hold_a_picture_refresh() {
     let connection = ConnectionId::new();
     let (tx, _rx) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
     let (controller, endpoint) =
-        crate::control::native::handoff::pair(connection, tx, expiry(now + 60));
+        pulsebeam_endpoint::client::native::handoff::pair(connection, tx, expiry(now + 60));
     let (sink, _receiver) = control
         .subscriber(
             connection,

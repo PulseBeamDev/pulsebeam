@@ -7,7 +7,7 @@ impl NativeSession {
         self.replay.revision(resource)
     }
 
-    pub(crate) fn apply_control_intent(
+    pub fn apply_control_intent(
         &mut self,
         request: wire::ResourceRequest,
         unix_now: u64,
@@ -108,15 +108,11 @@ impl NativeSession {
         Ok(())
     }
 
-    pub(in crate::control::native) fn published_version(&self, resource: u64) -> Option<u64> {
+    pub fn published_version(&self, resource: u64) -> Option<u64> {
         self.replay.result(resource).map(|result| result.version)
     }
 
-    pub(crate) fn control_result(
-        &self,
-        resource: u64,
-        unix_now: u64,
-    ) -> Option<wire::ControlResult> {
+    pub fn control_result(&self, resource: u64, unix_now: u64) -> Option<wire::ControlResult> {
         if self.closed {
             return None;
         }

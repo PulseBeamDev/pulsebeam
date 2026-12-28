@@ -34,6 +34,17 @@ pub struct SourceName {
 }
 
 impl SourceName {
+    pub(crate) fn in_project(name: Address, project: pulsebeam_core::identity::ProjectId) -> Self {
+        Self {
+            room: ProjectRoomKey {
+                project,
+                room: name.room,
+            },
+            participant: name.participant,
+            kind: name.kind,
+            track_id: name.track,
+        }
+    }
     pub fn address(self) -> Address {
         Address {
             room: self.room.room,

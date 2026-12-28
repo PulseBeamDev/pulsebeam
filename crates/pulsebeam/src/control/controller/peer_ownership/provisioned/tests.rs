@@ -290,7 +290,21 @@ async fn admitted_ownership_boot_fences_the_old_lane_even_if_the_new_lane_closed
     let Some(Authority::Provisioned(trust)) = &actor.receipt_trust else {
         panic!("missing trust")
     };
-    assert_eq!(trust.pinned_origins().collect::<Vec<_>>(), [(node, next)]);
+    use crate::control::controller::ownership::receipt::{Issuer as PeerIssuer, PeerTrust as _};
+    let issuer = PeerIssuer {
+        node,
+        incarnation: next,
+        ..trust.issuer()
+    };
+    assert!(trust.eligible_key(issuer).is_some());
+    assert!(
+        trust
+            .eligible_key(PeerIssuer {
+                incarnation: first,
+                ..issuer
+            })
+            .is_none()
+    );
     actor
         .admit_ownership_boot(admissions.try_recv().unwrap(), later)
         .unwrap();

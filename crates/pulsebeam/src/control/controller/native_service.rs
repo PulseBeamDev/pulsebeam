@@ -732,7 +732,7 @@ impl ControllerActor {
     pub(super) fn finish_native_observation(
         &mut self,
         connection: ConnectionId,
-        result: Result<(), crate::control::native::OutputError>,
+        result: Result<(), pulsebeam_endpoint::client::native::OutputError>,
     ) -> Option<&StateProtocolHandler> {
         let service = self.native_connections.get_mut(&connection)?;
         let native = &service.handler;
@@ -797,7 +797,7 @@ impl ControllerActor {
                 lease.revision,
                 lease.permissions().clone(),
             ),
-            Err(_) => Err(crate::control::native::OutputError::InvalidObservation),
+            Err(_) => Err(pulsebeam_endpoint::client::native::OutputError::InvalidObservation),
         };
         // Fence held packets before the new expiry can extend worker authority.
         if result.is_ok()

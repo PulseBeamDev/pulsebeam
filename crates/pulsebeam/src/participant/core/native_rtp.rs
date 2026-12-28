@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
-use crate::control::native::Preparation;
-use crate::control::native::RtpPublication as RtpPublicationPlan;
 use crate::participant::policy::{ExecutionFailureKind, PublicationExecution};
+use pulsebeam_endpoint::client::native::Preparation;
+use pulsebeam_endpoint::client::native::RtpPublication as RtpPublicationPlan;
 #[cfg(test)]
 use pulsebeam_proto::state as wire;
 use pulsebeam_rtc::{CompiledRtpBinding, CompiledRtpConfigurationPatch};
@@ -14,7 +14,7 @@ mod tests;
 
 struct RtpPublication {
     authority: pulsebeam_core::fabric::cutoff::Lease,
-    profile: crate::control::native::PublicationProfile,
+    profile: pulsebeam_endpoint::client::native::PublicationProfile,
     pictures: Option<Box<pictures::Group>>,
     track: Track,
     slot: Option<UpstreamSlotKey>,
@@ -142,7 +142,7 @@ impl NativeRtp {
         }
         if matches!(
             source.profile,
-            crate::control::native::PublicationProfile::Pictures(_)
+            pulsebeam_endpoint::client::native::PublicationProfile::Pictures(_)
         ) && source.lifetime.is_some_and(|current| current != handle)
         {
             return false;
@@ -216,7 +216,9 @@ impl Connection {
         lifetime: PublicationLifetime,
     ) -> Option<(crate::track::TrackMeta, RtpIngress)> {
         let source = self.fabric_publication(publication, lifetime)?;
-        let crate::control::native::PublicationProfile::Packets(profile) = source.profile else {
+        let pulsebeam_endpoint::client::native::PublicationProfile::Packets(profile) =
+            source.profile
+        else {
             return None;
         };
         if source.described || source.binding.description().encodings.len() != 1 {
@@ -243,7 +245,7 @@ impl Connection {
         if !source.described
             || !matches!(
                 source.profile,
-                crate::control::native::PublicationProfile::Packets(_)
+                pulsebeam_endpoint::client::native::PublicationProfile::Packets(_)
             )
         {
             return None;

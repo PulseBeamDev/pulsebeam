@@ -6,7 +6,6 @@ use super::{
 };
 use crate::{
     clock::reference::MediaClock,
-    control::native::PublicationProfile,
     fabric::{FabricRefresh, MAX_AGE, PicturePublisher, RtpSourceEncoding},
     media::Rid,
     rtp::publisher_clock::{PictureReport, picture_report},
@@ -15,6 +14,7 @@ use pulsebeam_core::{
     fabric::canonical::Budget,
     media::independent::{Rejection, ingress::Refused},
 };
+use pulsebeam_endpoint::client::native::PublicationProfile;
 use pulsebeam_rtc::{AuthenticatedRtp, IndependentVideoSource, PictureRequest, SenderReport};
 
 struct Rank {

@@ -1,10 +1,10 @@
 use super::*;
 use pulsebeam_proto::state::resource_spec;
 mod receiver;
-use crate::control::native::track_descriptor;
 use crate::participant::core::native_data::tests::{
     NativeParticipant, participant_with_capabilities, resource,
 };
+use pulsebeam_endpoint::client::native::track_descriptor;
 
 fn keyframe(ssrc: u32, first: u16, now: Instant) -> impl Iterator<Item = pulsebeam_rtc::RtpPacket> {
     use crate::rtp::h264::test_utils::{idr_fu_a, stap_a};
@@ -71,7 +71,7 @@ impl Connection {
                 authority: pulsebeam_core::fabric::cutoff::Lease::new(
                     crate::entity::fixture_authorization_expiry(),
                 ),
-                profile: crate::control::native::PublicationProfile::Pictures(row),
+                profile: pulsebeam_endpoint::client::native::PublicationProfile::Pictures(row),
                 pictures: None,
                 track: track.clone(),
                 slot: Some(slot),
@@ -415,7 +415,7 @@ fn invalid_logical_name_does_not_admit_an_rtp_publication() {
     publication.track_id = "room/camera".into();
     assert!(matches!(
         participant.submit_resolved(1, 1, Some(invalid)),
-        Err(crate::control::native::InputError::Resource(
+        Err(pulsebeam_endpoint::client::native::InputError::Resource(
             pulsebeam_endpoint::client::native::replay::Refusal::Structure
         ))
     ));
@@ -448,9 +448,9 @@ fn admitted_source_keeps_birth_identity_demand_and_cutoff_independent_of_desire(
             format: Some(opus())
         }))
     );
-    let mut compiled = crate::control::rtp::policy::publication(
+    let mut compiled = pulsebeam_endpoint::client::rtp::admission::policy::publication(
         &spec(true),
-        crate::control::rtp::Admission::fixture(&capabilities()),
+        pulsebeam_endpoint::client::rtp::admission::Admission::fixture(&capabilities()),
         true,
     )
     .unwrap()

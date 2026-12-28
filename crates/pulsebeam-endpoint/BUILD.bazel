@@ -13,22 +13,22 @@ extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Car
     name = name,
     crate_name = "pulsebeam_endpoint",
     crate_features = features,
-    testonly = bool(suffix),
+    testonly = bool(suffix or features),
     crate_root = "src/lib.rs",
     srcs = glob(["src/**/*.rs"]),
     edition = "2024",
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
-    deps = ["@crates//:arc-swap", "@crates//:tracing", "@crates//:serde", "//crates/pulsebeam-runtime:pulsebeam-runtime" + suffix, "@crates//:arrayvec", "@crates//:bytes", "@crates//:thiserror", "//crates/pulsebeam-core", "//crates/pulsebeam-app", "//crates/pulsebeam-proto:pulsebeam-proto-json", "//crates/pulsebeam-rtc"] + (["@crates//:sha3"] if features else []),
+    deps = ["@crates//:metrics", "//crates/pulsebeam-queue", "@crates//:arc-swap", "@crates//:tracing", "@crates//:serde", "//crates/pulsebeam-runtime:pulsebeam-runtime" + suffix, "@crates//:arrayvec", "@crates//:bytes", "@crates//:thiserror", "//crates/pulsebeam-core", "//crates/pulsebeam-app", "//crates/pulsebeam-proto:pulsebeam-proto-json", "//crates/pulsebeam-rtc"] + (["@crates//:sha3"] if features else []),
     visibility = ["//crates/pulsebeam:__pkg__"],
-) for name, features, suffix in [("pulsebeam-endpoint", [], ""), ("pulsebeam-endpoint-sim", [], "-sim"), ("test_utils", ["test-utils"], "-sim")]]
+) for name, features, suffix in [("pulsebeam-endpoint", [], ""), ("pulsebeam-endpoint-sim", [], "-sim"), ("test_utils", ["test-utils"], ""), ("test_utils-sim", ["test-utils"], "-sim")]]
 
 rust_test(
     name = "unit_tests",
     crate = ":pulsebeam-endpoint",
-    deps = ["//crates/pulsebeam-clock", "@crates//:more-asserts", "@crates//:sha3"],
+    deps = ["@crates//:metrics-exporter-prometheus", "//crates/pulsebeam-clock", "@crates//:more-asserts", "@crates//:sha3"],
     lint_config = ":lints",
-    visibility = ["//:__pkg__"],
+    visibility = ["//:__pkg__", "//crates/pulsebeam:__pkg__"],
 )
 
 rustfmt_test(name = "format", targets = [":pulsebeam-endpoint", ":unit_tests"], visibility = ["//:__pkg__"])

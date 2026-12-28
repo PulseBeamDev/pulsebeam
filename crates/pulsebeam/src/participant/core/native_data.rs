@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
-use crate::control::native::{
+use crate::participant::policy::{ExecutionFailure, ExecutionFailureKind, ExecutionScope};
+use pulsebeam_endpoint::client::native::{
     DataPublication as DataPublicationPlan, ExecutionAction, ExecutionCommand, ExecutionCompletion,
     ExecutionDeferral, Preparation, PreparedResource, Publication, ResourceExecution,
 };
-use crate::participant::policy::{ExecutionFailure, ExecutionFailureKind, ExecutionScope};
 use pulsebeam_proto::state as wire;
 
 #[cfg(test)]

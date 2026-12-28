@@ -6,11 +6,11 @@ use std::ops::Bound::{Excluded, Unbounded};
 use pulsebeam_proto::prelude::Message;
 use pulsebeam_proto::state::{self as wire, validation};
 
-use crate::entity::{ConnectionId, ProjectId, PublicationKey};
-use crate::track::Track;
+use crate::client::track::Track;
+use pulsebeam_core::identity::{ConnectionId, ProjectId, PublicationKey};
 
 use super::{ExecutionDisposition, ResourceExecution, ResourcePermissions};
-use pulsebeam_endpoint::client::native::operation;
+use crate::client::native::operation;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
@@ -19,7 +19,7 @@ enum Key {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum InputError {
+pub enum InputError {
     #[error("resource request refused: {0:?}")]
     Resource(Refusal),
     #[error("native execution command failed: {0}")]
@@ -27,7 +27,7 @@ pub(crate) enum InputError {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum OutputError {
+pub enum OutputError {
     #[error("required source or execution facts are unavailable")]
     InvalidObservation,
     #[error("retained control work exhausted")]
@@ -37,17 +37,17 @@ pub(crate) enum OutputError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Preparation {
-    pub(crate) reference: u64,
-    pub(crate) revision: u64,
+pub struct Preparation {
+    pub reference: u64,
+    pub revision: u64,
     grant_revision: u64,
     sequence: u64,
     started_at: pulsebeam_runtime::time::Instant,
 }
 
 impl Preparation {
-    pub(crate) fn scope(self) -> crate::participant::policy::ExecutionScope {
-        crate::participant::policy::ExecutionScope {
+    pub fn scope(self) -> crate::client::policy::ExecutionScope {
+        crate::client::policy::ExecutionScope {
             binding: self.reference,
             sequence: self.sequence,
             authorization: self.grant_revision,
@@ -58,23 +58,22 @@ impl Preparation {
         (self.revision, self.grant_revision, self.sequence)
     }
 
-    fn bytes() -> usize {
-        std::mem::size_of::<Self>()
-            .saturating_add(crate::participant::Connection::native_execution_metadata_bytes())
+    fn bytes(storage: &super::ExecutionStorage) -> usize {
+        std::mem::size_of::<Self>().saturating_add(storage.metadata)
     }
 }
 
-pub(crate) struct ExecutionCommand {
+pub struct ExecutionCommand {
     action: ExecutionAction,
     prior_storage: Option<u64>,
 }
 
-pub(crate) enum ExecutionAction {
+pub enum ExecutionAction {
     Prepare {
         work: Preparation,
-        resource: crate::control::native::PreparedResource,
+        resource: crate::client::native::PreparedResource,
     },
-    Retire(crate::participant::policy::ExecutionScope),
+    Retire(crate::client::policy::ExecutionScope),
     Cutoff {
         reference: u64,
         success: bool,
@@ -82,11 +81,11 @@ pub(crate) enum ExecutionAction {
 }
 
 impl ExecutionCommand {
-    pub(crate) fn into_action(self) -> ExecutionAction {
+    pub fn into_action(self) -> ExecutionAction {
         self.action
     }
 
-    pub(super) fn cutoff(reference: u64, success: bool) -> Self {
+    pub fn cutoff(reference: u64, success: bool) -> Self {
         Self::restrictive(ExecutionAction::Cutoff { reference, success })
     }
 
@@ -97,7 +96,7 @@ impl ExecutionCommand {
         }
     }
 
-    pub(super) fn storage_released(&mut self, binding: u64, sequence: u64) {
+    pub fn storage_released(&mut self, binding: u64, sequence: u64) {
         if let ExecutionAction::Prepare { work, .. } = &self.action
             && work.reference == binding
             && self.prior_storage == Some(sequence)
@@ -127,7 +126,7 @@ impl ReceiverSource {
 
 struct Owned {
     receiver_source: Option<Box<ReceiverSource>>,
-    receiver_binding: Option<crate::participant::policy::ReceiverBinding>,
+    receiver_binding: Option<crate::client::policy::ReceiverBinding>,
     declaration: wire::ResourceSpec,
     change: replay::Operation,
     active: Option<(u64, u64, u64)>,
@@ -171,8 +170,8 @@ impl Row {
 
 mod datagram;
 mod incident;
-pub(in crate::control) mod page;
-use pulsebeam_endpoint::client::native::{
+pub mod page;
+use crate::client::native::{
     failure,
     replay::{self, Refusal},
 };
@@ -187,7 +186,8 @@ const STATE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PUBLICATIONS: usize = 64;
 const SELECT_WORK: usize = 32;
 
-pub(crate) struct NativeSession {
+pub struct NativeSession {
+    storage: super::ExecutionStorage,
     connection_identity: Option<(ProjectId, ConnectionId)>,
     selectors: selectors::Selectors,
     rows: BTreeMap<Key, Row>,
@@ -214,12 +214,14 @@ pub(crate) struct NativeSession {
 }
 
 impl NativeSession {
-    pub(super) fn new(
+    pub fn new(
+        storage: super::ExecutionStorage,
         generation: NonZeroU64,
         capacity: NonZeroUsize,
         carrier: ResourceCarrier,
     ) -> Self {
         Self {
+            storage,
             connection_identity: None,
             selectors: Default::default(),
             rows: BTreeMap::new(),
@@ -246,7 +248,7 @@ impl NativeSession {
         }
     }
 
-    pub(super) fn generation(&self) -> NonZeroU64 {
+    pub fn generation(&self) -> NonZeroU64 {
         self.replay.generation()
     }
 
@@ -325,7 +327,7 @@ impl NativeSession {
     }
 
     fn receiver_status(
-        execution: &crate::participant::policy::ReceiverExecution,
+        execution: &crate::client::policy::ReceiverExecution,
     ) -> wire::ExecutionStatus {
         if !execution.enabled {
             wire::ExecutionStatus::Disabled
@@ -338,7 +340,7 @@ impl NativeSession {
     fn observe_receiver_execution(
         &mut self,
         reference: u64,
-        execution: &crate::participant::policy::ReceiverExecution,
+        execution: &crate::client::policy::ReceiverExecution,
     ) -> Result<(), OutputError> {
         let key = Key::Owned(reference);
         let Some(row) = self.rows.get(&key) else {
@@ -361,11 +363,11 @@ impl NativeSession {
         self.put(key, value)
     }
 
-    pub(crate) fn observe_resource(
+    pub fn observe_resource(
         &mut self,
-        observation: crate::participant::policy::ResourceObservation,
+        observation: crate::client::policy::ResourceObservation,
     ) -> Result<Option<ExecutionCommand>, OutputError> {
-        use crate::participant::policy::ResourceObservation;
+        use crate::client::policy::ResourceObservation;
         let binding = match &observation {
             ResourceObservation::Activity { binding, .. }
             | ResourceObservation::Receiver { binding, .. }
@@ -451,7 +453,7 @@ impl NativeSession {
         self.put(key, value)
     }
 
-    pub(crate) fn authorization(
+    pub fn authorization(
         &mut self,
         expires: i64,
         revision: u64,
@@ -481,14 +483,14 @@ impl NativeSession {
         Ok(changed)
     }
 
-    pub(super) fn session_state(&self) -> Option<&wire::SessionState> {
+    pub fn session_state(&self) -> Option<&wire::SessionState> {
         match self.rows.get(&Key::Session)?.value.value.as_ref()? {
             wire::confirmed_state::Value::Session(session) => Some(session),
             _ => None,
         }
     }
 
-    pub(crate) fn close(&mut self, reason: wire::CloseReason) -> Result<(), OutputError> {
+    pub fn close(&mut self, reason: wire::CloseReason) -> Result<(), OutputError> {
         self.closed = true;
         let Some(row) = self.rows.get(&Key::Session) else {
             return Ok(());
@@ -533,7 +535,7 @@ impl NativeSession {
             || matches!(
                 spec.declaration.as_ref(),
                 Some(wire::resource_spec::Declaration::Subscription(subscription))
-                    if crate::entity::RoomId::new(&subscription.source_room).is_err()
+                    if pulsebeam_core::identity::RoomId::new(&subscription.source_room).is_err()
             )
             || existing.is_some_and(|owned| {
                 !validation::declarations_equivalent(&owned.declaration, &spec)
@@ -632,7 +634,10 @@ impl NativeSession {
     }
 
     // A rejected policy change leaves the prior installation and its demand intact.
-    fn active_receiver(&self, reference: u64) -> Option<(&wire::Track, crate::entity::TrackKind)> {
+    fn active_receiver(
+        &self,
+        reference: u64,
+    ) -> Option<(&wire::Track, pulsebeam_core::identity::TrackKind)> {
         let row = self.rows.get(&Key::Owned(reference))?;
         let owned = row.owned.as_ref()?;
         if owned.retired || !active_execution(&row.value) {
@@ -657,18 +662,14 @@ impl NativeSession {
         Some((track, super::track_kind(subscription.kind)?))
     }
 
-    #[cfg(test)]
-    pub(in crate::control) fn receives_publication(
-        &self,
-        reference: u64,
-        publication: &str,
-    ) -> bool {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn receives_publication(&self, reference: u64, publication: &str) -> bool {
         self.active_receiver(reference)
             .is_some_and(|(track, _)| track.publication_id == publication)
     }
 
-    #[cfg(test)]
-    pub(in crate::control) fn wants_media(&self, reference: u64) -> bool {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn wants_media(&self, reference: u64) -> bool {
         self.active_receiver(reference).is_some()
             || self.rows.get(&Key::Owned(reference)).is_some_and(|row| {
                 row.owned.as_ref().is_some_and(|owned| !owned.retired)
@@ -687,13 +688,13 @@ impl NativeSession {
         Ok(())
     }
 
-    pub(in crate::control) fn take_lookup_changes(
+    pub fn take_lookup_changes(
         &mut self,
     ) -> impl Iterator<
         Item = (
             u64,
-            Option<crate::control::topology::NamedTrack>,
-            Option<(crate::entity::RoomId, PublicationKey)>,
+            Option<pulsebeam_app::Address>,
+            Option<(pulsebeam_core::identity::RoomId, PublicationKey)>,
         ),
     > + '_ {
         let changes = std::mem::take(&mut self.lookup_changes);
@@ -702,11 +703,14 @@ impl NativeSession {
             .saturating_sub(changes.len().saturating_mul(size_of::<u64>()));
         changes.into_iter().map(|reference| {
             let name = self.active_receiver(reference).and_then(|(track, kind)| {
-                Some(crate::control::topology::NamedTrack {
-                    room: crate::entity::RoomId::new(&track.room_id).ok()?,
-                    participant: crate::entity::ParticipantId::new(&track.participant_id).ok()?,
+                Some(pulsebeam_app::Address {
+                    room: pulsebeam_core::identity::RoomId::new(&track.room_id).ok()?,
+                    participant: pulsebeam_core::identity::ParticipantId::new(
+                        &track.participant_id,
+                    )
+                    .ok()?,
                     kind,
-                    track: crate::entity::TrackId::new(&track.track_id).ok()?,
+                    track: pulsebeam_core::identity::TrackId::new(&track.track_id).ok()?,
                 })
             });
             let waiting = self
@@ -772,32 +776,29 @@ impl NativeSession {
     fn execution_scope(
         &mut self,
         reference: u64,
-    ) -> Result<crate::participant::policy::ExecutionScope, OutputError> {
+    ) -> Result<crate::client::policy::ExecutionScope, OutputError> {
         let sequence = self.next_execution_sequence()?;
         self.execution_sequence = sequence;
-        Ok(crate::participant::policy::ExecutionScope {
+        Ok(crate::client::policy::ExecutionScope {
             binding: reference,
             sequence,
             authorization: self.grant_revision,
         })
     }
 
-    pub(crate) fn retirement_command(
-        &mut self,
-        reference: u64,
-    ) -> Result<ExecutionCommand, OutputError> {
+    pub fn retirement_command(&mut self, reference: u64) -> Result<ExecutionCommand, OutputError> {
         Ok(ExecutionCommand::restrictive(ExecutionAction::Retire(
             self.execution_scope(reference)?,
         )))
     }
 
-    pub(crate) fn preparation_pending(&self, unix_now: u64) -> bool {
+    pub fn preparation_pending(&self, unix_now: u64) -> bool {
         self.source_scan
             || !self.source_ready.is_empty()
             || (!self.preparations.is_empty() && self.authorization_current(unix_now))
     }
 
-    pub(crate) fn take_preparation(&mut self) -> Result<Option<Preparation>, OutputError> {
+    pub fn take_preparation(&mut self) -> Result<Option<Preparation>, OutputError> {
         if self.closed || self.grant_revision == 0 {
             return Ok(None);
         }
@@ -830,7 +831,7 @@ impl NativeSession {
                 sequence,
                 started_at: pulsebeam_runtime::time::Instant::now(),
             };
-            self.charge(0, Preparation::bytes())?;
+            self.charge(0, Preparation::bytes(&self.storage))?;
             let owned = self
                 .rows
                 .get_mut(&key)
@@ -843,7 +844,7 @@ impl NativeSession {
         Ok(None)
     }
 
-    pub(crate) fn authorization_current(&self, unix_now: u64) -> bool {
+    pub fn authorization_current(&self, unix_now: u64) -> bool {
         !self.closed
             && self
                 .rows
@@ -868,7 +869,7 @@ impl NativeSession {
         if owned.active != Some(work.stamp()) {
             return Ok(());
         }
-        self.charge(Preparation::bytes(), 0)?;
+        self.charge(Preparation::bytes(&self.storage), 0)?;
         if let Some(owned) = self.rows.get_mut(&key).and_then(|row| row.owned.as_mut()) {
             owned.active = None;
         }
@@ -877,7 +878,7 @@ impl NativeSession {
         Ok(())
     }
 
-    pub(crate) fn preparation_spec(&self, work: &Preparation) -> Option<&wire::ResourceSpec> {
+    pub fn preparation_spec(&self, work: &Preparation) -> Option<&wire::ResourceSpec> {
         let owned = self.rows.get(&Key::Owned(work.reference))?.owned.as_ref()?;
         if self.closed
             || owned.retired
@@ -892,7 +893,7 @@ impl NativeSession {
     }
 
     #[cfg(test)]
-    pub(crate) fn prepare_execution<'a>(
+    pub fn prepare_execution<'a>(
         &mut self,
         work: &Preparation,
         unix_now: u64,
@@ -903,21 +904,23 @@ impl NativeSession {
             &super::fixture::owner(),
             work,
             unix_now,
-            capabilities.map(crate::control::rtp::Admission::fixture),
-            |_, track| source(track).map(|source| (source, crate::keys::PublicationLifetime(1))),
+            capabilities.map(crate::client::rtp::admission::Admission::fixture),
+            |_, track| {
+                source(track).map(|source| (source, crate::client::track::PublicationLifetime(1)))
+            },
         )
     }
 
-    pub(crate) fn prepare_execution_in_room<'a>(
+    pub fn prepare_execution_in_room<'a>(
         &mut self,
         owner: &pulsebeam_app::owner::Owner,
         work: &Preparation,
         unix_now: u64,
-        rtp: Option<crate::control::rtp::Admission<'_>>,
+        rtp: Option<crate::client::rtp::admission::Admission<'_>>,
         source: impl FnOnce(
             &str,
             PublicationKey,
-        ) -> Option<(&'a Track, crate::keys::PublicationLifetime)>,
+        ) -> Option<(&'a Track, crate::client::track::PublicationLifetime)>,
     ) -> Result<Option<ExecutionCommand>, OutputError> {
         match self.compile_execution_in_room(owner, unix_now, work, rtp, source) {
             Ok(ExecutionCommand {
@@ -935,7 +938,7 @@ impl NativeSession {
                     .preparation_spec(&work)
                     .and_then(|spec| match spec.declaration.as_ref() {
                         Some(wire::resource_spec::Declaration::Subscription(subscription)) => {
-                            crate::entity::RoomId::new(&subscription.source_room).ok()
+                            pulsebeam_core::identity::RoomId::new(&subscription.source_room).ok()
                         }
                         _ => None,
                     })
@@ -967,8 +970,10 @@ impl NativeSession {
             &super::fixture::owner(),
             1,
             work,
-            capabilities.map(crate::control::rtp::Admission::fixture),
-            |_, track| source(track).map(|source| (source, crate::keys::PublicationLifetime(1))),
+            capabilities.map(crate::client::rtp::admission::Admission::fixture),
+            |_, track| {
+                source(track).map(|source| (source, crate::client::track::PublicationLifetime(1)))
+            },
         )
     }
 
@@ -977,13 +982,13 @@ impl NativeSession {
         owner: &pulsebeam_app::owner::Owner,
         unix_now: u64,
         work: &Preparation,
-        rtp: Option<crate::control::rtp::Admission<'_>>,
+        rtp: Option<crate::client::rtp::admission::Admission<'_>>,
         source: impl FnOnce(
             &str,
             PublicationKey,
-        ) -> Option<(&'a Track, crate::keys::PublicationLifetime)>,
+        ) -> Option<(&'a Track, crate::client::track::PublicationLifetime)>,
     ) -> Result<ExecutionCommand, wire::Failure> {
-        use crate::control::native::PreparedResource;
+        use crate::client::native::PreparedResource;
         self.preparation_spec(work)
             .ok_or_else(|| failure(wire::FailureCode::ResourceGone))?;
         let prior_storage = self
@@ -997,7 +1002,9 @@ impl NativeSession {
         }
         let resource = if let Some(publication) = self.prepare_publication(work, rtp)? {
             let (track, kind) = match &publication {
-                super::Publication::Data(data) => (data.track_id, crate::entity::TrackKind::Data),
+                super::Publication::Data(data) => {
+                    (data.track_id, pulsebeam_core::identity::TrackKind::Data)
+                }
                 super::Publication::Rtp(rtp) => (rtp.track_id, rtp.kind),
             };
             let auth = owner.authority();
@@ -1036,16 +1043,15 @@ impl NativeSession {
     fn prepare_publication(
         &mut self,
         work: &Preparation,
-        rtp: Option<crate::control::rtp::Admission<'_>>,
-    ) -> Result<Option<crate::control::native::Publication>, wire::Failure> {
+        rtp: Option<crate::client::rtp::admission::Admission<'_>>,
+    ) -> Result<Option<crate::client::native::Publication>, wire::Failure> {
         let spec = self
             .preparation_spec(work)
             .ok_or_else(|| failure(wire::FailureCode::ResourceGone))?;
-        let Some((plan, bytes)) =
-            crate::control::native::publication(spec, rtp).map_err(failure)?
-        else {
+        let Some(plan) = crate::client::native::publication(spec, rtp).map_err(failure)? else {
             return Ok(None);
         };
+        let bytes = plan.execution_bytes(&self.storage, spec.encoded_len());
         let reserved = self
             .rows
             .get(&Key::Owned(work.reference))
@@ -1061,17 +1067,17 @@ impl NativeSession {
     fn prepare_receiver<'a>(
         &mut self,
         work: &Preparation,
-        rtp: Option<crate::control::rtp::Admission<'_>>,
+        rtp: Option<crate::client::rtp::admission::Admission<'_>>,
         source: impl FnOnce(
             &str,
             PublicationKey,
-        ) -> Option<(&'a Track, crate::keys::PublicationLifetime)>,
-    ) -> Result<crate::control::native::ReceiverPreparation, wire::Failure> {
-        use crate::control::native::{Receiver, ReceiverPreparation};
+        ) -> Option<(&'a Track, crate::client::track::PublicationLifetime)>,
+    ) -> Result<crate::client::native::ReceiverPreparation, wire::Failure> {
+        use crate::client::native::{Receiver, ReceiverPreparation};
         let spec = self
             .preparation_spec(work)
             .ok_or_else(|| failure(wire::FailureCode::ResourceGone))?;
-        let target = crate::control::native::receiver_target(spec).map_err(failure)?;
+        let target = crate::client::native::receiver_target(spec).map_err(failure)?;
         if let Some(row) = self.rows.get(&Key::Owned(work.reference))
             && let Some(binding) = row.owned.as_ref().and_then(|owned| owned.receiver_binding)
         {
@@ -1082,9 +1088,9 @@ impl NativeSession {
                 row.receiver_source().and_then(|(_,track)|track.kind.as_ref()),
                 Some(wire::track::Kind::Data(data)) if data.require_descriptor
             );
-            let policy = crate::control::native::receiver_policy(spec, binding.rtp, described)
+            let policy = crate::client::native::receiver_policy(spec, binding.rtp, described)
                 .map_err(failure)?;
-            let preview = crate::participant::policy::ReceiverExecution {
+            let preview = crate::client::policy::ReceiverExecution {
                 source: target.source,
                 enabled: policy.enabled,
                 ready: false,
@@ -1137,7 +1143,7 @@ impl NativeSession {
             transport,
             policy,
         };
-        let bytes = crate::participant::Connection::native_receiver_execution_bytes(
+        let bytes = (self.storage.receiver)(
             &track.track_id,
             &plan.source_id,
             plan.policy.video.is_some(),
@@ -1147,7 +1153,7 @@ impl NativeSession {
         Ok(ReceiverPreparation::Ready(Box::new(plan)))
     }
 
-    pub(crate) fn preparation_current(
+    pub fn preparation_current(
         &self,
         work: &Preparation,
         unix_now: u64,
@@ -1182,7 +1188,7 @@ impl NativeSession {
         Ok(())
     }
 
-    pub(super) fn command_current(
+    pub fn command_current(
         &mut self,
         command: &ExecutionCommand,
         unix_now: u64,
@@ -1205,7 +1211,7 @@ impl NativeSession {
         Ok(false)
     }
 
-    pub(crate) fn observe_deferral(
+    pub fn observe_deferral(
         &mut self,
         deferral: super::ExecutionDeferral,
     ) -> Result<(), OutputError> {
@@ -1231,7 +1237,7 @@ impl NativeSession {
         self.defer_preparation(deferral.work)
     }
 
-    pub(crate) fn observe_completion(
+    pub fn observe_completion(
         &mut self,
         completion: super::ExecutionCompletion,
     ) -> Result<(), OutputError> {
@@ -1265,7 +1271,7 @@ impl NativeSession {
     fn complete_execution(
         &mut self,
         work: Preparation,
-        result: Result<ResourceExecution, crate::participant::policy::ExecutionFailure>,
+        result: Result<ResourceExecution, crate::client::policy::ExecutionFailure>,
         unix_now: u64,
     ) -> Result<ExecutionDisposition, OutputError> {
         let projected = result
@@ -1335,7 +1341,7 @@ impl NativeSession {
                 return Err(OutputError::InvalidObservation);
             }
         }
-        self.charge(Preparation::bytes(), 0)?;
+        self.charge(Preparation::bytes(&self.storage), 0)?;
         let Some(row) = self.rows.get_mut(&key) else {
             return Ok(false);
         };
@@ -1449,7 +1455,7 @@ impl NativeSession {
     fn project_publication(
         &self,
         work: &Preparation,
-        execution: &crate::participant::policy::PublicationExecution,
+        execution: &crate::client::policy::PublicationExecution,
     ) -> Result<ProjectedExecution, wire::Failure> {
         let spec = self
             .preparation_spec(work)
@@ -1496,7 +1502,7 @@ impl NativeSession {
     fn project_receiver(
         &self,
         work: &Preparation,
-        execution: &crate::participant::policy::ReceiverExecution,
+        execution: &crate::client::policy::ReceiverExecution,
     ) -> Result<ProjectedExecution, wire::Failure> {
         let (participant, track) = self
             .rows
@@ -1585,7 +1591,7 @@ impl NativeSession {
         }
     }
 
-    pub(crate) fn deadline(&self) -> Option<pulsebeam_runtime::time::Instant> {
+    pub fn deadline(&self) -> Option<pulsebeam_runtime::time::Instant> {
         self.source_deadlines.first().map(|(deadline, _)| *deadline)
     }
 
@@ -1657,8 +1663,8 @@ fn absence(
     }
 }
 
-pub(crate) fn track_descriptor(track: &crate::track::Track) -> Option<wire::Track> {
-    use crate::track::Track;
+pub fn track_descriptor(track: &crate::client::track::Track) -> Option<wire::Track> {
+    use crate::client::track::Track;
     let kind = match track {
         Track::Audio(audio) => wire::track::Kind::Audio(wire::AudioTrack {
             format: Some(audio.format.clone()?),

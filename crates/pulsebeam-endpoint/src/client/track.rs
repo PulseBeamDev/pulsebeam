@@ -25,6 +25,18 @@ pub struct ProjectRoomKey {
     pub room: RoomId,
 }
 
+/// Catalog revision at publication admission, stable until withdrawal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublicationLifetime(pub u64);
+pub fn named_track(track: &Track) -> Option<pulsebeam_app::Address> {
+    let meta = track.meta();
+    Some(pulsebeam_app::Address {
+        room: meta.room.room,
+        participant: meta.origin,
+        kind: track.id().kind(),
+        track: meta.track_id?,
+    })
+}
 impl std::fmt::Debug for ProjectRoomKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProjectRoomKey")

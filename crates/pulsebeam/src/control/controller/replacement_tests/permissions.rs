@@ -353,8 +353,8 @@ fn selector_viewer(
     connection: ConnectionId,
     publisher: &str,
     spec: pulsebeam_proto::state::SubscriptionSelectorSpec,
-) -> crate::control::native::handoff::EndpointHandoff {
-    use crate::control::native::handoff;
+) -> pulsebeam_endpoint::client::native::handoff::EndpointHandoff {
+    use pulsebeam_endpoint::client::native::handoff;
     use pulsebeam_proto::state as wire;
     let room = RoomId::new("sdp-scope").unwrap();
     let scope = ProjectRoomKey::fixture(room);
@@ -392,6 +392,7 @@ fn selector_viewer(
         crate::entity::fixture_authorization_expiry(),
     );
     let mut handler = StateProtocolHandler::new(
+        crate::participant::Connection::execution_storage(),
         subscriber,
         Some(room),
         None,
@@ -465,9 +466,12 @@ async fn closing_one_whip_withdraws_only_its_completed_selector_match() {
             cut: 0,
             offset: 0,
         };
-        assert!(endpoint.input_datagram(
-            &datagram::encode_selector_page_request(&query, datagram::MAX_CONTROL_BYTES).unwrap()
-        ));
+        assert!(
+            endpoint.input_datagram(
+                &datagram::encode_selector_page_request(&query, datagram::MAX_CONTROL_BYTES)
+                    .unwrap()
+            ) == pulsebeam_endpoint::client::native::handoff::InputStatus::Queued
+        );
         actor.service_native_connections();
         let result = datagram::decode_selector_page_result(
             &endpoint.output_datagram().unwrap(),

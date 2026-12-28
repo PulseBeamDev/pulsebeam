@@ -348,7 +348,7 @@ mod wrong_owner_tests {
                 let mut resources = crate::control::NegotiatedResources::default();
                 handoffs
                     .borrow_mut()
-                    .push(crate::control::native::fixture::execution_handoff(
+                    .push(crate::control::fixture::execution_handoff(
                         &mut resources,
                         connection_id,
                     ));
@@ -473,7 +473,7 @@ mod wrong_owner_tests {
                 let mut resources = crate::control::NegotiatedResources::default();
                 handoffs
                     .borrow_mut()
-                    .push(crate::control::native::fixture::execution_handoff(
+                    .push(crate::control::fixture::execution_handoff(
                         &mut resources,
                         connection_id,
                     ));

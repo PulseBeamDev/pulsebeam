@@ -69,9 +69,11 @@ fn page(
         revision: 1,
         ..Default::default()
     };
-    assert!(endpoint.input_datagram(
-        &datagram::encode_selector_page_request(&request, datagram::MAX_CONTROL_BYTES).unwrap()
-    ));
+    assert!(
+        endpoint.input_datagram(
+            &datagram::encode_selector_page_request(&request, datagram::MAX_CONTROL_BYTES).unwrap()
+        ) == pulsebeam_endpoint::client::native::handoff::InputStatus::Queued
+    );
     actor.service_native_connections();
     datagram::decode_selector_page_result(
         &endpoint.output_datagram().unwrap(),
@@ -114,7 +116,7 @@ async fn wildcard_subscribe_wakes_on_the_matching_declaration_and_withdraws_with
         &mut viewer,
         room.project,
         connection_id(200),
-        crate::control::native::fixture::web_resources(),
+        crate::control::fixture::web_resources(),
     );
     viewer
         .native_connections

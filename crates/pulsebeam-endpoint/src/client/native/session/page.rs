@@ -2,7 +2,7 @@ use super::*;
 
 // Size the complete correlated response, including its continuation. A page
 // that cannot make progress is not an empty result.
-pub(in crate::control) fn push_row<M: Message, T>(
+pub fn push_row<M: Message, T>(
     reply: &mut M,
     rows: fn(&mut M) -> Option<&mut Vec<T>>,
     row: T,
@@ -33,7 +33,7 @@ impl NativeSession {
         (self.grant_revision == grant).then(|| self.authorization_current(unix_now))
     }
 
-    pub(in crate::control::native) fn lookup_source<'a>(
+    pub fn lookup_source<'a>(
         &self,
         request: wire::ControlSourceLookupRequest,
         unix_now: u64,
@@ -65,7 +65,7 @@ impl NativeSession {
         })
     }
 
-    pub(in crate::control::native) fn selector_page(
+    pub fn selector_page(
         &self,
         request: wire::ControlSelectorPageRequest,
         unix_now: u64,

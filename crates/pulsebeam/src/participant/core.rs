@@ -1,4 +1,4 @@
-use crate::control::native::handoff::{EndpointHandoff, Fact};
+use pulsebeam_endpoint::client::native::handoff::{EndpointHandoff, Fact};
 #[cfg(test)]
 mod fabric_tests;
 mod native_data;
@@ -278,7 +278,16 @@ pub(crate) enum DirectInput {
     Link,
 }
 
+use pulsebeam_endpoint::client::native::ExecutionStorage;
 impl Connection {
+    pub(crate) fn execution_storage() -> ExecutionStorage {
+        ExecutionStorage {
+            metadata: Self::native_execution_metadata_bytes(),
+            data: Self::native_data_execution_bytes,
+            rtp: Self::native_rtp_execution_bytes,
+            receiver: Self::native_receiver_execution_bytes,
+        }
+    }
     pub(crate) fn new(
         mut cfg: ConnectionConfig,
         wake: std::task::Waker,
@@ -1790,13 +1799,22 @@ impl Connection {
         (self.transport.poll_output(Some(&mut observer)), observed)
     }
 
+    fn signaling_input(&mut self, payload: &[u8]) {
+        use pulsebeam_endpoint::client::native::handoff::InputStatus;
+        if let Some(handoff) = &self.native_handoff {
+            match handoff.input_datagram(payload) {
+                InputStatus::Closed => self.disconnect(DisconnectReason::SignalingInput),
+                InputStatus::Dropped => {}
+                InputStatus::Queued => {
+                    #[cfg(feature = "sim")]
+                    crate::sim_metrics::record_stalled_native_input();
+                }
+            }
+        }
+    }
     fn handle_event(&mut self, now: Instant, e: Event, events: &mut PipelineSinkRef<'_>) {
         if let Some(payload) = self.transport.native_control_payload(&e) {
-            if let Some(handoff) = &self.native_handoff
-                && !handoff.input_datagram(payload)
-            {
-                self.disconnect(DisconnectReason::SignalingInput);
-            }
+            self.signaling_input(payload);
             return;
         }
         match e {
@@ -1937,10 +1955,8 @@ impl Connection {
                 if Some(installation) == self.client.control_channel() {
                     if let Some(payload) =
                         pulsebeam_endpoint::client::webrtc::channel::payload(&message)
-                        && let Some(handoff) = &self.native_handoff
-                        && !handoff.input_datagram(payload)
                     {
-                        self.disconnect(DisconnectReason::SignalingInput);
+                        self.signaling_input(payload);
                     }
                     return;
                 }
@@ -2174,12 +2190,12 @@ mod rtc_clock_tests {
         resources: &mut NegotiatedResources,
     ) -> (
         entity::ConnectionId,
-        crate::control::native::handoff::ControllerHandoff,
+        pulsebeam_endpoint::client::native::handoff::ControllerHandoff,
         pulsebeam_queue::Receiver<entity::ConnectionId>,
     ) {
         let connection = entity::ConnectionId::new();
         let (controller, receiver) =
-            crate::control::native::fixture::execution_handoff(resources, connection);
+            crate::control::fixture::execution_handoff(resources, connection);
         (connection, controller, receiver)
     }
 
@@ -2454,7 +2470,7 @@ mod rtc_clock_tests {
         let (sender, mut ready) = pulsebeam_queue::bounded(std::num::NonZeroUsize::MIN);
         let unrelated = entity::ConnectionId::new();
         sender.try_send(unrelated).unwrap();
-        let (controller, endpoint) = crate::control::native::handoff::pair(
+        let (controller, endpoint) = pulsebeam_endpoint::client::native::handoff::pair(
             connection_id,
             sender,
             crate::entity::fixture_authorization_expiry(),

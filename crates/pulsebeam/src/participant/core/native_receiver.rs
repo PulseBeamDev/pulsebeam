@@ -1,11 +1,11 @@
 use super::native_data::execution_bytes;
 use super::*;
-use crate::control::native::Preparation;
-use crate::control::native::{
-    ReceiveTransport as ReceivePlan, ReceiverPolicy, ReceiverPreparation, ResourceExecution,
-};
 use crate::participant::direct_rtp::Admission;
 use crate::participant::policy::{ExecutionFailureContext, ExecutionFailureKind};
+use pulsebeam_endpoint::client::native::Preparation;
+use pulsebeam_endpoint::client::native::{
+    ReceiveTransport as ReceivePlan, ReceiverPolicy, ReceiverPreparation, ResourceExecution,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod rtp;
@@ -67,7 +67,7 @@ struct PausedChannel {
 enum ReceiveTransport {
     Sctp {
         channel: crate::media::ChannelId,
-        binding: Box<crate::control::native::FabricDataReceiver>,
+        binding: Box<pulsebeam_endpoint::client::native::FabricDataReceiver>,
         paused: Option<PausedChannel>,
     },
     Rtp(Box<rtp::RtpReceiver>),
@@ -81,7 +81,7 @@ impl ReceiveTransport {
         }
     }
 
-    fn data(&self) -> Option<&crate::control::native::FabricDataReceiver> {
+    fn data(&self) -> Option<&pulsebeam_endpoint::client::native::FabricDataReceiver> {
         match self {
             Self::Sctp { binding, .. } => Some(binding),
             Self::Rtp(_) => None,
@@ -294,7 +294,7 @@ impl Connection {
                 return;
             }
         };
-        let crate::control::native::Receiver {
+        let pulsebeam_endpoint::client::native::Receiver {
             lifetime,
             source_room,
             source,

@@ -9,8 +9,8 @@ use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::sync::watch;
 
 use super::{ExecutionCommand, ExecutionCompletion, ExecutionDeferral};
-use crate::entity::ConnectionId;
-use crate::participant::policy::ResourceObservation;
+use crate::client::policy::ResourceObservation;
+use pulsebeam_core::identity::ConnectionId;
 
 const INPUT_FRAMES: usize = 32;
 const FACTS: usize = 256;
@@ -19,7 +19,7 @@ const READY: u8 = 1;
 const FAILED: u8 = 2;
 const EXECUTION_STOPPED: u8 = 4;
 
-pub(crate) fn describe_metrics() {
+pub fn describe_metrics() {
     metrics::describe_counter!(
         "native_signaling_handoff_pressure",
         "native signaling send attempts blocked by capacity, by lane"
@@ -38,7 +38,13 @@ pub(crate) fn describe_metrics() {
 #[cfg(test)]
 mod tests;
 
-pub(crate) enum Fact {
+#[derive(Debug, PartialEq, Eq)]
+pub enum InputStatus {
+    Queued,
+    Dropped,
+    Closed,
+}
+pub enum Fact {
     Completion(ExecutionCompletion),
     Deferral(ExecutionDeferral),
     Resource(ResourceObservation),
@@ -124,7 +130,7 @@ struct DatagramOutput {
 
 type Grant = (u64, AuthorizationExpiry);
 
-pub(crate) struct ControllerHandoff {
+pub struct ControllerHandoff {
     grant: watch::Sender<Grant>,
     datagrams: mailbox::Receiver<Vec<u8>>,
     facts: mailbox::Receiver<Fact>,
@@ -135,7 +141,7 @@ pub(crate) struct ControllerHandoff {
     signal: Signal,
 }
 
-pub(crate) struct EndpointHandoff {
+pub struct EndpointHandoff {
     grant: watch::Receiver<Grant>,
     datagrams: mailbox::Sender<Vec<u8>>,
     facts: mailbox::Sender<Fact>,
@@ -145,7 +151,7 @@ pub(crate) struct EndpointHandoff {
     signal: Signal,
 }
 
-pub(crate) fn pair(
+pub fn pair(
     connection: ConnectionId,
     readiness: mailbox::Sender<ConnectionId>,
     expiry: AuthorizationExpiry,
@@ -187,7 +193,7 @@ pub(crate) fn pair(
 }
 
 impl ControllerHandoff {
-    pub(crate) fn replace_grant(&self, revision: u64, expiry: AuthorizationExpiry) {
+    pub fn replace_grant(&self, revision: u64, expiry: AuthorizationExpiry) {
         if self.grant.send_if_modified(|current| {
             if current.0 >= revision {
                 return false;
@@ -202,7 +208,7 @@ impl ControllerHandoff {
         }
     }
 
-    pub(crate) fn stop_execution(&self) {
+    pub fn stop_execution(&self) {
         self.signal.lease.revoke();
         self.signal
             .state
@@ -210,23 +216,23 @@ impl ControllerHandoff {
         self.signal.wake_endpoint();
     }
 
-    pub(crate) fn stop(&self) {
+    pub fn stop(&self) {
         self.signal.fail();
         self.signal.wake_endpoint();
     }
 
-    pub(in crate::control) fn selector_wake(&self) -> impl Fn() + Send + 'static + use<> {
+    pub fn selector_wake(&self) -> impl Fn() + Send + 'static + use<> {
         let signal = self.signal.clone();
         move || {
             signal.notify();
         }
     }
 
-    pub(crate) fn schedule(&self) -> bool {
+    pub fn schedule(&self) -> bool {
         self.signal.notify()
     }
 
-    pub(crate) fn datagram(&mut self) -> Option<Vec<u8>> {
+    pub fn datagram(&mut self) -> Option<Vec<u8>> {
         self.next_datagram
             .take()
             .or_else(|| self.datagrams.try_recv().ok())
@@ -236,11 +242,11 @@ impl ControllerHandoff {
         self.next_datagram.is_some()
     }
 
-    pub(crate) fn fact(&mut self) -> Option<Fact> {
+    pub fn fact(&mut self) -> Option<Fact> {
         self.next_fact.take().or_else(|| self.facts.try_recv().ok())
     }
 
-    pub(crate) fn command(&self, command: ExecutionCommand) -> Result<(), ExecutionCommand> {
+    pub fn command(&self, command: ExecutionCommand) -> Result<(), ExecutionCommand> {
         if self.signal.execution_stopped() {
             return Err(command);
         }
@@ -258,7 +264,7 @@ impl ControllerHandoff {
         Ok(())
     }
 
-    pub(crate) fn output_datagram(&self, bytes: Vec<u8>) -> bool {
+    pub fn output_datagram(&self, bytes: Vec<u8>) -> bool {
         if self.failed()
             || bytes.is_empty()
             || bytes.len() > pulsebeam_proto::state::datagram::MAX_CONTROL_BYTES
@@ -276,16 +282,16 @@ impl ControllerHandoff {
         true
     }
 
-    pub(crate) fn failed(&self) -> bool {
+    pub fn failed(&self) -> bool {
         self.signal.failed()
     }
 
     // Clear before peeking: a concurrent producer either wakes us or leaves work we reschedule.
-    pub(crate) fn rearm(&mut self) -> bool {
+    pub fn rearm(&mut self) -> bool {
         self.rearm_for(true)
     }
 
-    pub(crate) fn rearm_for(&mut self, input_ready: bool) -> bool {
+    pub fn rearm_for(&mut self, input_ready: bool) -> bool {
         self.signal.state.fetch_and(!READY, Ordering::AcqRel);
         self.next_fact = self.fact();
         self.next_datagram = self.datagram();
@@ -304,7 +310,7 @@ impl std::fmt::Debug for EndpointHandoff {
 }
 
 impl EndpointHandoff {
-    pub(crate) fn grant_update(&mut self) -> Option<Grant> {
+    pub fn grant_update(&mut self) -> Option<Grant> {
         if !self.grant.has_changed().unwrap_or(false) || self.execution_stopped() {
             return None;
         }
@@ -312,19 +318,19 @@ impl EndpointHandoff {
     }
 
     // The first turn drains anything queued before the endpoint was installed.
-    pub(crate) fn bind_wake(&self, wake: &std::task::Waker) {
+    pub fn bind_wake(&self, wake: &std::task::Waker) {
         assert!(self.signal.endpoint.set(wake.clone()).is_ok());
     }
 
-    pub(crate) fn execution_guard(&self) -> Guard {
+    pub fn execution_guard(&self) -> Guard {
         self.signal.lease.guard()
     }
 
-    pub(crate) fn execution_stopped(&self) -> bool {
+    pub fn execution_stopped(&self) -> bool {
         self.signal.execution_stopped()
     }
 
-    pub(crate) fn commands_pending(&mut self) -> bool {
+    pub fn commands_pending(&mut self) -> bool {
         if self.execution_stopped() {
             self.next_command = None;
             return false;
@@ -338,20 +344,25 @@ impl EndpointHandoff {
     // Control datagrams may be lost. A full input lane drops the datagram
     // without disturbing execution facts or unrelated resources.
     #[must_use]
-    pub(crate) fn input_datagram(&self, bytes: &[u8]) -> bool {
+    pub fn input_datagram(&self, bytes: &[u8]) -> InputStatus {
         if !bytes.is_empty()
             && bytes.len() <= pulsebeam_proto::state::datagram::MAX_CONTROL_BYTES
             && self.datagrams.try_send(bytes.to_vec()).is_ok()
         {
-            #[cfg(feature = "sim")]
-            crate::sim_metrics::record_stalled_native_input();
-            return self.signal.notify();
+            if self.signal.notify() {
+                InputStatus::Queued
+            } else {
+                InputStatus::Closed
+            }
+        } else if self.failed() {
+            InputStatus::Closed
+        } else {
+            InputStatus::Dropped
         }
-        !self.failed()
     }
 
     #[must_use]
-    pub(crate) fn fact(&self, fact: Fact) -> bool {
+    pub fn fact(&self, fact: Fact) -> bool {
         if self.facts.try_send(fact).is_err() {
             self.signal.fail_lane("fact");
             return false;
@@ -359,7 +370,7 @@ impl EndpointHandoff {
         self.signal.notify()
     }
 
-    pub(crate) fn command(&mut self) -> Option<ExecutionCommand> {
+    pub fn command(&mut self) -> Option<ExecutionCommand> {
         if self.execution_stopped() {
             self.next_command = None;
             return None;
@@ -374,7 +385,7 @@ impl EndpointHandoff {
         Some(command)
     }
 
-    pub(crate) fn output_datagram(&mut self) -> Option<Vec<u8>> {
+    pub fn output_datagram(&mut self) -> Option<Vec<u8>> {
         if self.failed() {
             return None;
         }
@@ -387,7 +398,7 @@ impl EndpointHandoff {
         Some(output.bytes)
     }
 
-    pub(crate) fn failed(&self) -> bool {
+    pub fn failed(&self) -> bool {
         self.signal.failed()
     }
 }

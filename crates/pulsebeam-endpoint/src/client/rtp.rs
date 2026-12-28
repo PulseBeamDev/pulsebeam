@@ -1,3 +1,4 @@
+pub mod admission;
 use std::collections::BTreeSet;
 
 use pulsebeam_proto::state::{self as wire, validation};

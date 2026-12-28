@@ -1,8 +1,8 @@
-use crate::media::{Mid, Rid, Ssrc};
+use crate::client::media::{Mid, Rid, Ssrc};
 use pulsebeam_rtc::{CompiledRtpBinding, MediaKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct VideoPolicy {
+pub struct VideoPolicy {
     pub exact_target: Option<pulsebeam_core::dd::evidence::DecodeTarget>,
     pub height_ceiling: Option<u32>,
     pub minimum_height: u32,
@@ -11,14 +11,14 @@ pub(crate) struct VideoPolicy {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ExecutionScope {
+pub struct ExecutionScope {
     pub binding: u64,
     pub sequence: u64,
     pub authorization: u64,
 }
 
 // Binding references are never reused within a connection, including after retirement.
-pub(crate) enum ResourceObservation {
+pub enum ResourceObservation {
     Activity {
         binding: u64,
         active: bool,
@@ -45,7 +45,7 @@ pub(crate) enum ResourceObservation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExecutionFailureKind {
+pub enum ExecutionFailureKind {
     Invalid,
     Unsupported,
     Conflict,
@@ -70,14 +70,14 @@ impl From<pulsebeam_rtc::RtpConfigurationError> for ExecutionFailureKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExecutionFailureContext {
+pub enum ExecutionFailureContext {
     PrepareReceiver,
     ReceiverVideoSlot,
     InstallReceiver,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ExecutionFailure {
+pub struct ExecutionFailure {
     pub kind: ExecutionFailureKind,
     pub context: Option<ExecutionFailureContext>,
 }
@@ -92,7 +92,7 @@ impl From<ExecutionFailureKind> for ExecutionFailure {
 }
 
 impl ExecutionFailureKind {
-    pub(crate) fn at(self, context: ExecutionFailureContext) -> ExecutionFailure {
+    pub fn at(self, context: ExecutionFailureContext) -> ExecutionFailure {
         ExecutionFailure {
             kind: self,
             context: Some(context),
@@ -101,27 +101,27 @@ impl ExecutionFailureKind {
 }
 
 #[derive(Clone)]
-pub(crate) struct PublicationExecution {
-    pub track: crate::track::Track,
+pub struct PublicationExecution {
+    pub track: crate::client::track::Track,
     pub enabled: bool,
     pub active: bool,
 }
 
 // Reuse availability is independent of source readiness and SID quiescence.
 #[derive(Clone, Copy)]
-pub(crate) struct ReceiverBinding {
+pub struct ReceiverBinding {
     pub available: bool,
     pub rtp: Option<MediaKind>,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct ReceiverExecution {
-    pub source: crate::entity::PublicationKey,
+pub struct ReceiverExecution {
+    pub source: pulsebeam_core::identity::PublicationKey,
     pub enabled: bool,
     pub ready: bool,
 }
 
-pub(crate) struct ReceiverRtpConfiguration {
+pub struct ReceiverRtpConfiguration {
     pub binding: CompiledRtpBinding,
     pub require_exact_fid: bool,
     pub mid: Mid,

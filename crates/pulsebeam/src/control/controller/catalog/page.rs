@@ -1,5 +1,5 @@
 use super::*;
-use crate::control::native::page::push_row;
+use pulsebeam_endpoint::client::native::page::push_row;
 use wire::{
     control_catalog_page::{Complete, Progress},
     control_catalog_record::Value,

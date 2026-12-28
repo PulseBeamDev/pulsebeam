@@ -131,7 +131,7 @@ impl SourceLookupIndex {
         connection: ConnectionId,
         lifecycle: &TrackLifecycle,
         app: &pulsebeam_app::owner::Owner,
-        handoff: &crate::control::native::handoff::ControllerHandoff,
+        handoff: &pulsebeam_endpoint::client::native::handoff::ControllerHandoff,
     ) {
         for &reference in self.selector_refs.get(&connection).into_iter().flatten() {
             let owner = (connection, InterestOwner::Resource(reference));
@@ -149,7 +149,7 @@ impl SourceLookupIndex {
     pub(super) fn refresh_member_views(
         &mut self,
         connection: ConnectionId,
-        session: &mut crate::control::native::NativeSession,
+        session: &mut pulsebeam_endpoint::client::native::NativeSession,
     ) {
         for &reference in self.selector_refs.get(&connection).into_iter().flatten() {
             let owner = (connection, InterestOwner::Resource(reference));

@@ -6,12 +6,12 @@ use std::ops::Bound::{Excluded, Unbounded};
 pub(super) struct SourceWait {
     pub(super) work: Preparation,
     pub(super) source: PublicationKey,
-    pub(super) source_room: crate::entity::RoomId,
+    pub(super) source_room: pulsebeam_core::identity::RoomId,
     pub(super) deadline: Instant,
 }
 
 impl NativeSession {
-    pub(in crate::control) fn wake_source_wait(&mut self, reference: u64) {
+    pub fn wake_source_wait(&mut self, reference: u64) {
         if self.source_waits.contains_key(&reference) {
             self.source_ready.insert(reference);
         }
@@ -33,7 +33,7 @@ impl NativeSession {
         &mut self,
         work: Preparation,
         source: PublicationKey,
-        source_room: crate::entity::RoomId,
+        source_room: pulsebeam_core::identity::RoomId,
     ) -> Result<(), OutputError> {
         if self.source_waits.contains_key(&work.reference) {
             return Err(OutputError::InvalidObservation);
@@ -69,7 +69,7 @@ impl NativeSession {
     }
 
     #[cfg(test)]
-    pub(in crate::control) fn service_source_waits(
+    pub fn service_source_waits(
         &mut self,
         unix_now: u64,
         now: Instant,
@@ -78,7 +78,7 @@ impl NativeSession {
         self.service_source_waits_in_room(unix_now, now, |_, track| available(track))
     }
 
-    pub(in crate::control) fn service_source_waits_in_room(
+    pub fn service_source_waits_in_room(
         &mut self,
         unix_now: u64,
         now: Instant,

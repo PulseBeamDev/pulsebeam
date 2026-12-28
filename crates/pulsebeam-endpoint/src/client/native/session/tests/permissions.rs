@@ -1,9 +1,9 @@
 use super::*;
-use crate::control::native::{PreparedResource, ReceiverPreparation};
-use crate::entity::{ConnectionId, ParticipantId, RoomId, TrackKind};
-use crate::participant::policy::ResourceObservation;
-use crate::track::TrackMeta;
+use crate::client::native::{PreparedResource, ReceiverPreparation};
+use crate::client::policy::ResourceObservation;
+use crate::client::track::TrackMeta;
 use pulsebeam_core::auth::grants::{Action, Grant, GrantSet, TrackKind as GrantKind};
+use pulsebeam_core::identity::{ConnectionId, ParticipantId, RoomId, TrackKind};
 use wire::control_result::Outcome;
 
 pub(super) fn permissions(
@@ -154,7 +154,7 @@ fn reduced_permissions_fence_pending_and_installed_resources_before_absence() {
     }
     model.authorization(10_000, 3, restored.clone()).unwrap();
     model
-        .authorization(10_000, 2, crate::control::native::fixture::permissions())
+        .authorization(10_000, 2, crate::client::native::fixture::permissions())
         .unwrap();
     assert!(model.permissions == restored);
     assert!(settle_sweep(&mut model).is_empty());
@@ -167,14 +167,14 @@ fn reduced_permissions_fence_pending_and_installed_resources_before_absence() {
 #[test]
 fn subscriptions_require_resolved_filters_but_no_discovery_projection() {
     let connection = ConnectionId::new();
-    let id = crate::entity::fixture_publication_at(
+    let id = crate::client::track::test_utils::fixture_publication_at(
         connection,
         TrackKind::Audio,
         "allowed",
         std::num::NonZeroU64::new(1).unwrap(),
     );
-    let spec = |id: crate::entity::PublicationKey| {
-        crate::control::native::fixture::audio_receiver(id, "room")
+    let spec = |id: pulsebeam_core::identity::PublicationKey| {
+        crate::client::native::fixture::audio_receiver(id, "room")
     };
     for (external, label, allowed) in [
         ("publisher", "allowed", true),
@@ -190,7 +190,7 @@ fn subscriptions_require_resolved_filters_but_no_discovery_projection() {
             )
             .unwrap();
         assert!(settle_sweep(&mut model).is_empty());
-        let id = crate::entity::fixture_publication_at(
+        let id = crate::client::track::test_utils::fixture_publication_at(
             connection,
             TrackKind::Audio,
             label,
@@ -198,18 +198,18 @@ fn subscriptions_require_resolved_filters_but_no_discovery_projection() {
         );
         assert!(resolve(&mut model, 1, 1, spec(id), 100).is_none());
         let work = model.take_preparation().unwrap().unwrap();
-        let track = crate::control::native::fixture::audio_track(TrackMeta {
-            room: crate::entity::ProjectRoomKey::fixture(RoomId::new("room").unwrap()),
+        let track = crate::client::native::fixture::audio_track(TrackMeta {
+            room: crate::client::track::ProjectRoomKey::fixture(RoomId::new("room").unwrap()),
             id,
             origin: ParticipantId::new(external).unwrap(),
             connection_id: connection,
-            track_id: Some(crate::entity::TrackId::new(label).unwrap()),
+            track_id: Some(pulsebeam_core::identity::TrackId::new(label).unwrap()),
         });
         let command = model
             .prepare_execution(
                 &work,
                 100,
-                Some(&pulsebeam_endpoint::client::rtp::capabilities()),
+                Some(&crate::client::rtp::capabilities()),
                 |_| Some(&track),
             )
             .unwrap()

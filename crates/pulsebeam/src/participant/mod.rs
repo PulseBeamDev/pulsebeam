@@ -4,7 +4,7 @@ mod direct_rtp;
 pub(crate) mod downstream;
 pub mod effect;
 pub(crate) mod intent;
-pub(crate) mod policy;
+pub(crate) use pulsebeam_endpoint::client::policy;
 pub(crate) mod transport;
 mod upstream;
 

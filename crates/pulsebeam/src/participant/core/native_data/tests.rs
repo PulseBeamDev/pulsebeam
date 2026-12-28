@@ -8,7 +8,7 @@ pub(in crate::participant::core) const fn resource(index: u64) -> u64 {
 
 pub(in crate::participant::core) struct NativeParticipant {
     endpoint: Connection,
-    pub(in crate::participant::core) signaling: crate::control::native::fixture::NativeControl,
+    pub(in crate::participant::core) signaling: crate::control::fixture::NativeControl,
     sources: BTreeMap<[u8; 16], (PublicationLifetime, Track)>,
 }
 
@@ -34,7 +34,10 @@ impl NativeParticipant {
             .service(|source| sources.get(source.as_bytes()).map(|(_, track)| track))
         {
             self.endpoint.disconnect(
-                if matches!(error, crate::control::native::InputError::Output(_)) {
+                if matches!(
+                    error,
+                    pulsebeam_endpoint::client::native::InputError::Output(_)
+                ) {
                     DisconnectReason::SignalingOutput
                 } else {
                     DisconnectReason::SignalingInput
@@ -70,7 +73,7 @@ impl NativeParticipant {
         index: u64,
         revision: u64,
         spec: Option<wire::ResourceSpec>,
-    ) -> Result<(), crate::control::native::InputError> {
+    ) -> Result<(), pulsebeam_endpoint::client::native::InputError> {
         use wire::{control_intent::Action, resource_spec::Declaration};
         let action = match spec.as_ref() {
             None => Action::Retire(wire::control_intent::Retire {}),
@@ -221,7 +224,8 @@ pub(in crate::participant::core) fn participant_with_capabilities(
     let expiry = unix_now() + 60;
     let (mut rtc, mut resources, _) =
         crate::control::application_only_test_connection_and_binding();
-    crate::control::rtp::initialize(&mut rtc.connection, &capabilities).unwrap();
+    pulsebeam_endpoint::client::rtp::admission::initialize(&mut rtc.connection, &capabilities)
+        .unwrap();
     let channel = pulsebeam_endpoint::client::webrtc::web_resource_config().unwrap();
     resources.slots.web_resource_channel = Some(
         rtc.connection
@@ -238,7 +242,7 @@ pub(in crate::participant::core) fn participant_with_capabilities(
         rtc: rtc.into(),
         resources,
     };
-    let (signaling, endpoint) = crate::control::native::fixture::NativeControl::new(
+    let (signaling, endpoint) = crate::control::fixture::NativeControl::new(
         config.participant_id,
         config.connection_id,
         config.scope.room.unwrap(),
@@ -760,7 +764,7 @@ fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_ind
     for revision in [2, 3] {
         assert!(matches!(
             participant.submit_resolved(1, revision, None),
-            Err(crate::control::native::InputError::Resource(
+            Err(pulsebeam_endpoint::client::native::InputError::Resource(
                 pulsebeam_endpoint::client::native::replay::Refusal::Settling
             ))
         ));

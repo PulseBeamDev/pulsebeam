@@ -1,22 +1,23 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 
 use super::*;
-use crate::control::native::ExecutionCompletion;
-use crate::entity::{ConnectionId, ParticipantId, RoomId, TrackId, TrackKind};
-use crate::participant::policy::{PublicationExecution, ResourceObservation};
-use crate::track::TrackMeta;
+use crate::client::native::ExecutionCompletion;
+use crate::client::policy::{PublicationExecution, ResourceObservation};
+use crate::client::track::TrackMeta;
+use pulsebeam_core::identity::{ConnectionId, ParticipantId, RoomId, TrackId, TrackKind};
 use wire::{control_intent::Action, control_result::Outcome, resource_request::Attachment};
 
 const NOW: u64 = 100;
 
 pub(super) fn datagrams(capacity: usize) -> NativeSession {
     let mut model = NativeSession::new(
+        crate::client::native::fixture::STORAGE,
         NonZeroU64::MIN,
         NonZeroUsize::new(capacity).unwrap(),
         ResourceCarrier::Native,
     );
     model
-        .authorization(10_000, 1, crate::control::native::fixture::permissions())
+        .authorization(10_000, 1, crate::client::native::fixture::permissions())
         .unwrap();
     model
 }
@@ -76,9 +77,14 @@ pub(super) fn cutoff(model: &mut NativeSession, resource: u64, revision: u64) {
 
 #[test]
 fn web_datagrams_require_a_web_resource_key() {
-    let mut model = NativeSession::new(NonZeroU64::MIN, NonZeroUsize::MIN, ResourceCarrier::Web);
+    let mut model = NativeSession::new(
+        crate::client::native::fixture::STORAGE,
+        NonZeroU64::MIN,
+        NonZeroUsize::MIN,
+        ResourceCarrier::Web,
+    );
     model
-        .authorization(10000, 1, crate::control::native::fixture::permissions())
+        .authorization(10000, 1, crate::client::native::fixture::permissions())
         .unwrap();
     let reserved = wire::datagram::WEB_RESOURCE_KEY_BIT + 1;
     assert!(matches!(
@@ -164,10 +170,11 @@ fn complete_publication(
     let room = RoomId::new("room").unwrap();
     let origin = ParticipantId::new("owner").unwrap();
     let connection = ConnectionId::new();
-    let id = crate::entity::fixture_publication(connection, TrackKind::Data, label);
+    let id =
+        crate::client::track::test_utils::fixture_publication(connection, TrackKind::Data, label);
     let track = Track::opaque(
         TrackMeta {
-            room: crate::entity::ProjectRoomKey::fixture(room),
+            room: crate::client::track::ProjectRoomKey::fixture(room),
             id,
             origin,
             connection_id: connection,
@@ -275,8 +282,8 @@ fn revisions_are_independent_and_exact_replay_reoffers_the_owned_result() {
     model
         .observe_resource(ResourceObservation::Receiver {
             binding: SECOND,
-            execution: crate::participant::policy::ReceiverExecution {
-                source: crate::entity::fixture_publication(
+            execution: crate::client::policy::ReceiverExecution {
+                source: crate::client::track::test_utils::fixture_publication(
                     ConnectionId::new(),
                     TrackKind::Data,
                     "second",

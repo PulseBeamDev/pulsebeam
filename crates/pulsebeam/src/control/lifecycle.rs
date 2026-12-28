@@ -14,7 +14,7 @@ use crate::{
     control::{
         controller::SignalingProtocol,
         registry::{ParticipantMeta, RoomRegistry},
-        topology::{NamedTrack, TrackAncestry, TrackTopology},
+        topology::{TrackAncestry, TrackTopology},
     },
     entity::{
         ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey, SourceName,
@@ -41,11 +41,7 @@ mod source_selection;
 
 const SELECTOR_SCAN_BUDGET: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
-pub(super) struct SelectorPage {
-    pub(super) sources: Vec<(NamedTrack, PublicationKey)>,
-    pub(super) next: Option<NamedTrack>,
-    pub(super) empty_confirmed: bool,
-}
+use pulsebeam_endpoint::client::native::SelectorPage;
 
 pub(super) enum TrackLifecycleOperation {
     Install {
@@ -203,7 +199,10 @@ impl Ingress {
         let Self(router, publisher, format) = self;
         // A receipt may select an encoder under a logical owner. The
         // declaration still names the original publishing participant.
-        let mut name = super::topology::named_track(track)?.in_project(track.meta().room.project);
+        let mut name = SourceName::in_project(
+            super::topology::named_track(track)?,
+            track.meta().room.project,
+        );
         name.participant = publisher;
         let crate::cluster::fabric::routing::Input::Publish {
             id,
@@ -382,7 +381,7 @@ impl TrackLifecycle {
                 None
             },
             name: super::topology::named_track(track)
-                .map(|name| name.in_project(track.meta().room.project)),
+                .map(|name| SourceName::in_project(name, track.meta().room.project)),
             encoding,
             capability,
         };
@@ -684,7 +683,7 @@ impl TrackLifecycle {
         subscriber: ConnectionId,
         permissions: &ResourcePermissions,
         selector: SubscriptionSelector,
-        after: Option<NamedTrack>,
+        after: Option<pulsebeam_app::Address>,
         registry: &RoomRegistry,
         view: Option<&pulsebeam_core::fabric::discovery::View>,
     ) -> Option<SelectorPage> {
@@ -707,12 +706,12 @@ impl TrackLifecycle {
             after,
             SELECTOR_SCAN_BUDGET,
             |name| {
-                let source_name = name.in_project(project);
+                let source_name = SourceName::in_project(name, project);
                 if permissions.allows_selector_match(
                     project,
                     selector,
                     source_name.room.project,
-                    source_name.address(),
+                    name,
                 ) && let Some(source) =
                     self.resolve_named_source(source_name, subscriber, registry)
                     && (!self.member_import(source)
@@ -1005,9 +1004,7 @@ impl TrackLifecycle {
             self.fabric_subscribers
                 .replace_range(publication_id, range, &targets, |target| {
                     let owner = registry.owner(target.connection)?;
-                    let address = super::topology::named_track(track)?
-                        .in_project(identity.room_id.project)
-                        .address();
+                    let address = super::topology::named_track(track)?;
                     owner
                         .delivery(
                             identity.room_id.project,
@@ -1487,7 +1484,7 @@ mod tests {
             video.guarantees_video_dd = selected;
             Track::Video(video)
         } else {
-            crate::control::native::fixture::audio_track(meta.clone())
+            pulsebeam_endpoint::client::native::fixture::audio_track(meta.clone())
         };
         lifecycle.publish(source, &registry).unwrap();
         let subscribed = lifecycle.set_owned_subscription(
@@ -1650,7 +1647,7 @@ mod tests {
                             payload_type: 96_u8.into(),
                         },
                         name: super::super::topology::named_track(&track)
-                            .map(|t| t.in_project(room(1).project)),
+                            .map(|t| crate::entity::SourceName::in_project(t, room(1).project)),
                         capability: publisher.source(),
                     },
                     |_, _| {},
@@ -1834,7 +1831,7 @@ mod tests {
                             payload_type: 96_u8.into(),
                         },
                         name: super::super::topology::named_track(&track)
-                            .map(|t| t.in_project(room(1).project)),
+                            .map(|t| crate::entity::SourceName::in_project(t, room(1).project)),
                         capability: source,
                     },
                     |_, event| {

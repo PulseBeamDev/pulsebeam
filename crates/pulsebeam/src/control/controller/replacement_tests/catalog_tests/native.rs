@@ -15,9 +15,11 @@ pub(super) fn resources() -> DatagramResources {
 }
 
 pub(super) fn send(endpoint: &handoff::EndpointHandoff, request: &wire::ControlCatalogRequest) {
-    assert!(endpoint.input_datagram(
-        &datagram::encode_catalog_request(request, datagram::MAX_CONTROL_BYTES).unwrap()
-    ));
+    assert!(
+        endpoint.input_datagram(
+            &datagram::encode_catalog_request(request, datagram::MAX_CONTROL_BYTES).unwrap()
+        ) == pulsebeam_endpoint::client::native::handoff::InputStatus::Queued
+    );
 }
 
 pub(super) fn receive(
@@ -92,7 +94,7 @@ async fn native_catalog_retries_and_paginates_one_coherent_cut() {
             NonZeroU64::MIN,
         );
         meta.track_id = Some(crate::entity::TrackId::new(&name).unwrap());
-        let track = crate::control::native::fixture::audio_track(meta);
+        let track = pulsebeam_endpoint::client::native::fixture::audio_track(meta);
         expected.insert(track.id().as_str());
         actor.handle_endpoint_event((
             track.meta().connection_id,

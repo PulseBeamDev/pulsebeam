@@ -7,7 +7,8 @@ use crate::{
 
 mod named;
 
-pub(crate) use named::NamedTrack;
+use pulsebeam_app::Address;
+pub(super) use pulsebeam_endpoint::client::track::named_track;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct TrackAncestry {
@@ -174,10 +175,10 @@ impl TrackTopology {
         &self,
         project: crate::entity::ProjectId,
         selector: pulsebeam_app::SubscriptionSelector,
-        after: Option<NamedTrack>,
+        after: Option<Address>,
         budget: std::num::NonZeroUsize,
-        visit: impl FnMut(NamedTrack),
-    ) -> Option<NamedTrack> {
+        visit: impl FnMut(Address),
+    ) -> Option<Address> {
         self.named.scan(project, selector, after, budget, visit)
     }
 
@@ -381,16 +382,6 @@ impl TrackTopology {
             self.unpublish(identity);
         }
     }
-}
-
-pub(super) fn named_track(track: &Track) -> Option<NamedTrack> {
-    let meta = track.meta();
-    Some(NamedTrack {
-        room: meta.room.room,
-        participant: meta.origin,
-        kind: track.id().kind(),
-        track: meta.track_id?,
-    })
 }
 
 impl RoomTrackTopology {

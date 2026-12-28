@@ -3,8 +3,8 @@ use super::*;
 #[cfg(feature = "transport-conformance")]
 mod member;
 mod native;
-use crate::control::native::handoff;
 use pulsebeam_app::policy::ResourcePermissions;
+use pulsebeam_endpoint::client::native::handoff;
 use pulsebeam_proto::state as wire;
 
 fn service_catalog(actor: &mut ControllerActor) {
@@ -122,6 +122,7 @@ fn register_viewer_at(
         crate::entity::fixture_authorization_expiry(),
     );
     let mut native = StateProtocolHandler::new(
+        crate::participant::Connection::execution_storage(),
         participant,
         Some(viewer_room),
         Some(pulsebeam_endpoint::client::rtp::capabilities()),
@@ -182,7 +183,7 @@ fn publish_catalog_audio_at(
         .core
         .registry
         .update_authorization(&publisher, connection, lease);
-    let track = crate::control::native::fixture::audio_track(crate::track::TrackMeta {
+    let track = pulsebeam_endpoint::client::native::fixture::audio_track(crate::track::TrackMeta {
         room: room_key,
         id: crate::entity::fixture_publication_at(
             connection,

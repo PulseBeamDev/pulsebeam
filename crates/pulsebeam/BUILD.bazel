@@ -230,6 +230,7 @@ py_test(
 
 _SELECTOR_OWNER_TESTS = [
     ":unit_tests",
+    "//crates/pulsebeam-endpoint:unit_tests",
     "//crates/pulsebeam-core:unit_tests",
     "//crates/pulsebeam-proto:default_unit_tests",
     "//agents/pulsebeam-agent-core:unit_tests",
@@ -307,6 +308,7 @@ test_suite(
     tests = [
         ":source_selection_kernel_proof",
         ":source_selection_owner_witness",
+        "//crates/pulsebeam-endpoint:unit_tests",
         "//crates/pulsebeam-simulator:source_selection_replay",
     ],
 )
@@ -330,10 +332,6 @@ py_test(
     args = [
         "$(rootpath :unit_tests)",
         "control::lifecycle::tests::indexed_exact_source_lookup_fences_self_stale_and_ambiguous_publications",
-        "control::native::session::tests::missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_the_source",
-        "control::native::session::tests::permissions::subscriptions_require_resolved_filters_but_no_discovery_projection",
-        "control::native::session::tests::source_end_preserves_latest_evaluation_and_funds_retained_execution",
-        "control::native::session::tests::datagram::supersession_and_retirement_fence_delayed_execution_facts",
         "control::lifecycle::tests::direct_rtc_installs_an_exact_grant_without_a_remote_view",
         "participant::core::fabric_tests::installed_fabric_match_projects_authenticated_rtp_across_wrap_and_replacement",
         "participant::downstream::video::assignment_tests::force_switch_to_different_track_clears_active_immediately",
@@ -708,7 +706,7 @@ rust_test(
     lint_config = ":lints",
     aliases = aliases(normal = True, normal_dev = True, proc_macro_dev = True),
     deps = [dep for dep in _SIM_DEPS if dep != "//crates/pulsebeam-endpoint:pulsebeam-endpoint-sim"] + all_crate_deps(normal_dev = True) + [
-        "//crates/pulsebeam-endpoint:test_utils",
+        "//crates/pulsebeam-endpoint:test_utils-sim",
         "//agents/pulsebeam-agent-core",
         "//crates/pulsebeam-sim-net",
         "//crates/pulsebeam-runtime:pulsebeam-runtime-sim",
@@ -811,7 +809,8 @@ rust_test(
     ],
     lint_config = ":lints",
     aliases = aliases(normal = True, normal_dev = True, proc_macro_dev = True),
-    deps = _DEPS + all_crate_deps(normal_dev = True) + [
+    deps = [dep for dep in _DEPS if dep != "//crates/pulsebeam-endpoint"] + all_crate_deps(normal_dev = True) + [
+        "//crates/pulsebeam-endpoint:test_utils",
         "//agents/pulsebeam-agent-core",
         "//agents/pulsebeam-agent-native:pulsebeam-agent-native-udp",
         "//agents/pulsebeam-agent-native:packet_client-udp",

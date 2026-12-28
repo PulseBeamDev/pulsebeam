@@ -65,11 +65,11 @@ impl NativeSession {
         self.sync_resource_cutoff(reference)
     }
 
-    pub(in crate::control) fn revocation_pending(&self) -> bool {
+    pub fn revocation_pending(&self) -> bool {
         self.permission_sweep.is_some()
     }
 
-    pub(in crate::control) fn service_revocations(
+    pub fn service_revocations(
         &mut self,
         capacity: usize,
     ) -> Result<Vec<ExecutionCommand>, OutputError> {

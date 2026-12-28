@@ -1,11 +1,9 @@
 use super::{NativeSession, wire};
-use crate::{
-    entity::{ConnectionId, ProjectId, PublicationId},
-    log::subscription_event,
-};
+use crate::client::incident::subscription_event;
+use pulsebeam_core::identity::{ConnectionId, ProjectId, PublicationId};
 
 impl NativeSession {
-    pub(in crate::control) fn identify(&mut self, project: ProjectId, connection: ConnectionId) {
+    pub fn identify(&mut self, project: ProjectId, connection: ConnectionId) {
         self.connection_identity = Some((project, connection));
     }
 }

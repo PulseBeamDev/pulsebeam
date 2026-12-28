@@ -23,7 +23,7 @@ pub(super) struct WhepBinding {
 pub struct NegotiatedResources {
     pub slots: Slots,
     pub(crate) whep_video: Option<Box<crate::track::Track>>,
-    pub(crate) native_handoff: Option<super::native::handoff::EndpointHandoff>,
+    pub(crate) native_handoff: Option<pulsebeam_endpoint::client::native::handoff::EndpointHandoff>,
 }
 
 pub struct Negotiator {
@@ -637,7 +637,11 @@ mod tests {
                 assert_eq!(
                     resources
                         .slots
-                        .prepare_media(profile, &super::super::native::fixture::owner(), 1)
+                        .prepare_media(
+                            profile,
+                            &pulsebeam_endpoint::client::native::fixture::owner(),
+                            1
+                        )
                         .is_some(),
                     expected
                 );

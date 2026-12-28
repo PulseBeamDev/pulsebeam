@@ -47,7 +47,7 @@ async fn canceled_and_refused_registrations_never_install_or_use_direct_ingress(
             payload_type: 96_u8.into(),
         },
         name: crate::control::topology::named_track(&Track::audio(meta.clone()))
-            .map(|name| name.in_project(meta.room.project)),
+            .map(|name| crate::entity::SourceName::in_project(name, meta.room.project)),
     };
     let lease = registrar.register(source(pending.source())).unwrap();
     assert!(!lease.active());
@@ -176,7 +176,7 @@ async fn controller_subscriptions_install_only_after_member_admission_in_either_
         meta.connection_id = publisher;
         lifecycle
             .publish(
-                crate::control::native::fixture::audio_track(meta.clone()),
+                pulsebeam_endpoint::client::native::fixture::audio_track(meta.clone()),
                 &registry,
             )
             .unwrap();

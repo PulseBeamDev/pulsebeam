@@ -18,7 +18,6 @@ mod standby_egress;
 pub use standby_egress::sim::SimStandbyControl;
 
 use super::api::creation;
-use super::native::handler::StateProtocolHandler;
 use super::{MAX_NATIVE_SDP_BYTES, egress::CommandBacklog, placement};
 use crate::{
     SocketId,
@@ -41,6 +40,7 @@ use pulsebeam_core::auth::{
 };
 #[cfg(test)]
 use pulsebeam_core::auth::{KeyRegistry, authenticate_participant_token};
+use pulsebeam_endpoint::client::native::handler::StateProtocolHandler;
 use pulsebeam_endpoint::client::request::DatagramResources;
 #[cfg(test)]
 use pulsebeam_proto::state::CloseReason;
@@ -2359,13 +2359,14 @@ impl ControllerActor {
                 self.core.release_transport(address);
                 return Err(ControllerError::ServiceUnavailable);
             };
-            let (control, endpoint) = super::native::handoff::pair(
+            let (control, endpoint) = pulsebeam_endpoint::client::native::handoff::pair(
                 connection_id,
                 self.native_ready_tx.clone(),
                 state.authorization.expiry(),
             );
             resources.native_handoff = Some(endpoint);
             let mut native = StateProtocolHandler::new(
+                crate::participant::Connection::execution_storage(),
                 participant_id,
                 scope.room,
                 Some(capabilities),
@@ -2787,7 +2788,7 @@ impl ControllerActor {
 }
 
 fn describe_controller_metrics() {
-    crate::control::native::handoff::describe_metrics();
+    pulsebeam_endpoint::client::native::handoff::describe_metrics();
     metrics::describe_histogram!(
         "control_tick_us",
         metrics::Unit::Microseconds,
@@ -3047,7 +3048,8 @@ mod replacement_tests {
 
     fn receiver_resources() -> DatagramResources {
         use pulsebeam_proto::native::{Direction, ExtensionForm, ResourceCarrier, RtpProfile};
-        let (parameters, _) = crate::control::native::fixture::audio_receiver_parameters();
+        let (parameters, _) =
+            pulsebeam_endpoint::client::native::fixture::audio_receiver_parameters();
         let profile = RtpProfile::from_applied_media(
             1,
             Direction::EdgeToClient,
@@ -3056,16 +3058,14 @@ mod replacement_tests {
             &parameters,
         )
         .unwrap();
-        DatagramResources::web(&crate::control::native::fixture::web_bootstrap(vec![
-            profile,
-        ]))
-        .unwrap()
+        DatagramResources::web(&crate::control::fixture::web_bootstrap(vec![profile])).unwrap()
     }
 
     fn receiver_request(track: &crate::track::Track) -> pulsebeam_proto::state::ResourceRequest {
         use pulsebeam_proto::state as wire;
         let room = track.meta().room.room.as_str();
-        let (parameters, settings) = crate::control::native::fixture::audio_receiver_parameters();
+        let (parameters, settings) =
+            pulsebeam_endpoint::client::native::fixture::audio_receiver_parameters();
         wire::ResourceRequest {
             generation: 1,
             intent: Some(wire::ControlIntent {
@@ -3089,18 +3089,20 @@ mod replacement_tests {
 
     fn request_receiver(
         actor: &mut ControllerActor,
-        endpoint: &crate::control::native::handoff::EndpointHandoff,
+        endpoint: &pulsebeam_endpoint::client::native::handoff::EndpointHandoff,
         request: &pulsebeam_proto::state::ResourceRequest,
     ) {
         use pulsebeam_proto::state::datagram;
-        assert!(endpoint.input_datagram(
-            &datagram::encode_resource_request(request, datagram::MAX_CONTROL_BYTES).unwrap()
-        ));
+        assert!(
+            endpoint.input_datagram(
+                &datagram::encode_resource_request(request, datagram::MAX_CONTROL_BYTES).unwrap()
+            ) == pulsebeam_endpoint::client::native::handoff::InputStatus::Queued
+        );
         actor.service_native_connections();
     }
 
     fn receiver_result(
-        endpoint: &mut crate::control::native::handoff::EndpointHandoff,
+        endpoint: &mut pulsebeam_endpoint::client::native::handoff::EndpointHandoff,
     ) -> pulsebeam_proto::state::ControlResult {
         use pulsebeam_proto::state::datagram;
         let bytes = endpoint.output_datagram().unwrap();
@@ -3116,14 +3118,14 @@ mod replacement_tests {
 
     fn confirm_receiver(
         actor: &mut ControllerActor,
-        endpoint: &mut crate::control::native::handoff::EndpointHandoff,
+        endpoint: &mut pulsebeam_endpoint::client::native::handoff::EndpointHandoff,
         track: &crate::track::Track,
     ) {
-        use crate::control::native::{
+        use crate::participant::policy::{ReceiverExecution, ResourceObservation};
+        use pulsebeam_endpoint::client::native::{
             ExecutionAction, ExecutionCompletion, PreparedResource, ReceiverPreparation,
             ResourceExecution, handoff,
         };
-        use crate::participant::policy::{ReceiverExecution, ResourceObservation};
         use pulsebeam_proto::state::control_result::Outcome;
         let ExecutionAction::Prepare {
             work,
@@ -3160,7 +3162,7 @@ mod replacement_tests {
         assert_eq!(binding.binding_id, RECEIVER);
         assert_eq!(
             binding.track,
-            crate::control::native::track_descriptor(track)
+            pulsebeam_endpoint::client::native::track_descriptor(track)
         );
         request_receiver(actor, endpoint, &receiver_request(track));
         assert_eq!(receiver_result(endpoint), waiting);
@@ -3195,10 +3197,10 @@ mod replacement_tests {
 
     fn finish_receiver_revocation(
         actor: &mut ControllerActor,
-        endpoint: &mut crate::control::native::handoff::EndpointHandoff,
+        endpoint: &mut pulsebeam_endpoint::client::native::handoff::EndpointHandoff,
         revision: u64,
     ) {
-        use crate::control::native::{ExecutionAction, handoff};
+        use pulsebeam_endpoint::client::native::{ExecutionAction, handoff};
         use pulsebeam_proto::state::{FailureCode, control_result::Outcome};
         let ExecutionAction::Retire(scope) = endpoint.command().unwrap().into_action() else {
             panic!("Subscribe loss must retire the receiver")
@@ -3219,8 +3221,8 @@ mod replacement_tests {
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn native_exact_reception_and_discovery_scopes_use_authoritative_source_facts() {
-        use crate::control::native::handoff;
         use crate::entity::{ParticipantId, TrackKind};
+        use pulsebeam_endpoint::client::native::handoff;
 
         let source_room = RoomId::new("source-authority").unwrap();
         let elsewhere = RoomId::new("subscriber-room").unwrap();
@@ -3287,18 +3289,19 @@ mod replacement_tests {
                         .unwrap();
                 }
             }
-            let track = crate::control::native::fixture::audio_track(crate::track::TrackMeta {
-                room: crate::entity::ProjectRoomKey::fixture(source_room),
-                id: crate::entity::fixture_publication_at(
-                    connection_id(1),
-                    TrackKind::Audio,
-                    "private-topic",
-                    std::num::NonZeroU64::new(1).unwrap(),
-                ),
-                origin: publisher,
-                connection_id: connection_id(1),
-                track_id: Some(crate::entity::TrackId::new("private-topic").unwrap()),
-            });
+            let track =
+                pulsebeam_endpoint::client::native::fixture::audio_track(crate::track::TrackMeta {
+                    room: crate::entity::ProjectRoomKey::fixture(source_room),
+                    id: crate::entity::fixture_publication_at(
+                        connection_id(1),
+                        TrackKind::Audio,
+                        "private-topic",
+                        std::num::NonZeroU64::new(1).unwrap(),
+                    ),
+                    origin: publisher,
+                    connection_id: connection_id(1),
+                    track_id: Some(crate::entity::TrackId::new("private-topic").unwrap()),
+                });
             let publisher_lease = authorization_lease(
                 u64::MAX,
                 UNIX_EPOCH,
@@ -3323,6 +3326,7 @@ mod replacement_tests {
                 crate::entity::fixture_authorization_expiry(),
             );
             let mut native = StateProtocolHandler::new(
+                crate::participant::Connection::execution_storage(),
                 subscriber,
                 room,
                 Some(pulsebeam_endpoint::client::rtp::capabilities()),
@@ -3449,7 +3453,7 @@ mod replacement_tests {
 
     #[test]
     fn native_handler_rearms_bounded_source_lookups_until_drained() {
-        use crate::control::native::handoff;
+        use pulsebeam_endpoint::client::native::handoff;
         use pulsebeam_proto::state::{self as wire, datagram};
 
         let connection = connection_id(37);
@@ -3462,15 +3466,20 @@ mod replacement_tests {
         let participant = crate::entity::fixture_participant_id();
         let room = RoomId::new("handler-room").unwrap();
         let mut handler = StateProtocolHandler::new(
+            crate::participant::Connection::execution_storage(),
             participant,
             Some(room),
             None,
             handoff,
-            crate::control::native::fixture::web_resources(),
+            crate::control::fixture::web_resources(),
         );
         handler
             .model
-            .authorization(10_000, 1, crate::control::native::fixture::permissions())
+            .authorization(
+                10_000,
+                1,
+                pulsebeam_endpoint::client::native::fixture::permissions(),
+            )
             .unwrap();
 
         let lookup = |request| wire::ControlSourceLookupRequest {
@@ -3491,7 +3500,7 @@ mod replacement_tests {
                         datagram::MAX_CONTROL_BYTES
                     )
                     .unwrap()
-                )
+                ) == pulsebeam_endpoint::client::native::handoff::InputStatus::Queued
             );
         }
         for id in 1..=3 {
@@ -3500,7 +3509,7 @@ mod replacement_tests {
             let mut calls = 0;
             handler
                 .service(
-                    &crate::control::native::fixture::owner(),
+                    &pulsebeam_endpoint::client::native::fixture::owner(),
                     1,
                     |_, _| None,
                     |address| {
@@ -3667,17 +3676,18 @@ mod replacement_tests {
                     wall,
                 )
                 .unwrap();
-            let (handoff, mut endpoint) = super::super::native::handoff::pair(
+            let (handoff, mut endpoint) = pulsebeam_endpoint::client::native::handoff::pair(
                 old,
                 actor.native_ready_tx.clone(),
                 crate::entity::fixture_authorization_expiry(),
             );
             let mut native = StateProtocolHandler::new(
+                crate::participant::Connection::execution_storage(),
                 participant,
                 Some(room),
                 None,
                 handoff,
-                crate::control::native::fixture::web_resources(),
+                crate::control::fixture::web_resources(),
             );
             native
                 .model
@@ -3701,7 +3711,7 @@ mod replacement_tests {
                         datagram::MAX_CONTROL_BYTES
                     )
                     .unwrap()
-                )
+                ) == pulsebeam_endpoint::client::native::handoff::InputStatus::Queued
             );
             actor.service_native_connections();
             if !blocked {
@@ -4169,8 +4179,8 @@ mod replacement_tests {
         connection: ConnectionId,
         participant_id: ParticipantId,
         room_id: RoomId,
-    ) -> super::super::native::handoff::EndpointHandoff {
-        let (handoff, endpoint) = super::super::native::handoff::pair(
+    ) -> pulsebeam_endpoint::client::native::handoff::EndpointHandoff {
+        let (handoff, endpoint) = pulsebeam_endpoint::client::native::handoff::pair(
             connection,
             actor.native_ready_tx.clone(),
             crate::entity::fixture_authorization_expiry(),
@@ -4179,11 +4189,12 @@ mod replacement_tests {
             connection,
             NativeService {
                 handler: StateProtocolHandler::new(
+                    crate::participant::Connection::execution_storage(),
                     participant_id,
                     Some(room_id),
                     None,
                     handoff,
-                    crate::control::native::fixture::web_resources(),
+                    crate::control::fixture::web_resources(),
                 ),
                 deadline: None,
             },
@@ -4410,8 +4421,7 @@ mod replacement_tests {
         };
         let config = |participant_id, connection_id, room_id| {
             let mut resources = crate::control::NegotiatedResources::default();
-            let handoff =
-                crate::control::native::fixture::execution_handoff(&mut resources, connection_id);
+            let handoff = crate::control::fixture::execution_handoff(&mut resources, connection_id);
             let (rtc, offer) =
                 crate::control::negotiator::application_only_test_connection_and_offer();
             (
@@ -5399,17 +5409,18 @@ mod replacement_tests {
                     SignalingProtocol::State,
                 )
                 .unwrap();
-            let (handoff, endpoint) = super::super::native::handoff::pair(
+            let (handoff, endpoint) = pulsebeam_endpoint::client::native::handoff::pair(
                 connection,
                 actor.native_ready_tx.clone(),
                 crate::entity::fixture_authorization_expiry(),
             );
             let handler = StateProtocolHandler::new(
+                crate::participant::Connection::execution_storage(),
                 participant,
                 Some(room_id),
                 None,
                 handoff,
-                crate::control::native::fixture::web_resources(),
+                crate::control::fixture::web_resources(),
             );
             actor.native_connections.insert(
                 connection,
@@ -5548,7 +5559,7 @@ mod replacement_tests {
         for _ in 0..2 {
             assert!(matches!(
                 endpoints[0].command().unwrap().into_action(),
-                crate::control::native::ExecutionAction::Cutoff {
+                pulsebeam_endpoint::client::native::ExecutionAction::Cutoff {
                     reference: 1,
                     success: true
                 }
@@ -5599,7 +5610,7 @@ mod replacement_tests {
         actor.service_native_connections();
         assert!(matches!(
             endpoints[1].command().unwrap().into_action(),
-            crate::control::native::ExecutionAction::Cutoff {
+            pulsebeam_endpoint::client::native::ExecutionAction::Cutoff {
                 reference: 2,
                 success: true
             }
@@ -5668,7 +5679,7 @@ mod replacement_tests {
         actor.service_native_connections();
         assert!(matches!(
             endpoints[0].command().unwrap().into_action(),
-            crate::control::native::ExecutionAction::Cutoff {
+            pulsebeam_endpoint::client::native::ExecutionAction::Cutoff {
                 reference: 4,
                 success: true
             }
@@ -5692,7 +5703,7 @@ mod replacement_tests {
         actor.service_native_connections();
         assert!(matches!(
             endpoints[0].command().unwrap().into_action(),
-            crate::control::native::ExecutionAction::Cutoff {
+            pulsebeam_endpoint::client::native::ExecutionAction::Cutoff {
                 reference: 3,
                 success: false
             }
@@ -6272,17 +6283,18 @@ mod replacement_tests {
             wall_now,
         )
         .unwrap();
-        let (handoff, _receiver_endpoint) = super::super::native::handoff::pair(
+        let (handoff, _receiver_endpoint) = pulsebeam_endpoint::client::native::handoff::pair(
             subscriber_connection,
             left.native_ready_tx.clone(),
             crate::entity::fixture_authorization_expiry(),
         );
         let handler = StateProtocolHandler::new(
+            crate::participant::Connection::execution_storage(),
             subscriber,
             Some(room),
             None,
             handoff,
-            crate::control::native::fixture::web_resources(),
+            crate::control::fixture::web_resources(),
         );
         left.native_connections.insert(
             subscriber_connection,
@@ -6959,7 +6971,7 @@ mod replacement_tests {
             ..endpoint
         };
         let publication = |source: Source, origin| {
-            PublicationFact::from_track(&crate::control::native::fixture::audio_track(
+            PublicationFact::from_track(&pulsebeam_endpoint::client::native::fixture::audio_track(
                 crate::track::TrackMeta {
                     room: endpoint.room,
                     id: source.publication,

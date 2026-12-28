@@ -16,9 +16,10 @@ fn pressure_and_terminal_failure_are_counted_once_with_bounded_labels() {
         let (mut controller, mut endpoint) = pair(
             connection,
             sender,
-            crate::entity::fixture_authorization_expiry(),
+            AuthorizationExpiry::from_unix_seconds(i64::MAX as u64),
         );
         let mut model = super::super::NativeSession::new(
+            super::super::fixture::STORAGE,
             std::num::NonZeroU64::MIN,
             std::num::NonZeroUsize::MIN,
             pulsebeam_proto::native::ResourceCarrier::Web,
@@ -73,16 +74,16 @@ fn datagram_pressure_preserves_independent_execution_and_connection_local_failur
     let (mut controller, mut endpoint) = pair(
         connection,
         ready.clone(),
-        crate::entity::fixture_authorization_expiry(),
+        AuthorizationExpiry::from_unix_seconds(i64::MAX as u64),
     );
     let (mut wakes, wake) = pulsebeam_runtime::rt::EndpointWake::pair();
     endpoint.bind_wake(&wake);
     let packet =
         |index| [u8::try_from(index).unwrap(); pulsebeam_proto::state::datagram::MAX_CONTROL_BYTES];
     for index in 0..INPUT_FRAMES {
-        assert!(endpoint.input_datagram(&packet(index)));
+        assert_eq!(endpoint.input_datagram(&packet(index)), InputStatus::Queued);
     }
-    assert!(endpoint.input_datagram(&[255]));
+    assert_eq!(endpoint.input_datagram(&[255]), InputStatus::Dropped);
     assert!(controller.output_datagram(vec![1]));
     assert!(wakes.take());
     assert!(!controller.output_datagram(vec![2]));
@@ -107,6 +108,7 @@ fn datagram_pressure_preserves_independent_execution_and_connection_local_failur
         Err(mailbox::TryRecvError::Empty)
     ));
     let mut model = super::super::NativeSession::new(
+        super::super::fixture::STORAGE,
         std::num::NonZeroU64::MIN,
         std::num::NonZeroUsize::MIN,
         pulsebeam_proto::native::ResourceCarrier::Web,
@@ -147,8 +149,12 @@ fn datagram_pressure_preserves_independent_execution_and_connection_local_failur
     assert!(!endpoint.fact(activity(u64::MAX)));
     assert!(controller.failed() && endpoint.failed());
     let other = ConnectionId::new();
-    let (mut independent, peer) = pair(other, ready, crate::entity::fixture_authorization_expiry());
-    assert!(peer.input_datagram(&[42]));
+    let (mut independent, peer) = pair(
+        other,
+        ready,
+        AuthorizationExpiry::from_unix_seconds(i64::MAX as u64),
+    );
+    assert_eq!(peer.input_datagram(&[42]), InputStatus::Queued);
     assert!(!independent.failed());
     assert_eq!(notices.try_recv().unwrap(), connection);
     assert_eq!(notices.try_recv().unwrap(), other);
