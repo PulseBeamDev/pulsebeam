@@ -1,5 +1,6 @@
 pub mod bits;
 pub mod evidence;
+pub mod fixed;
 pub mod model;
 pub mod output;
 pub mod read;

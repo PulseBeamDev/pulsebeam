@@ -100,6 +100,14 @@ impl DependencyDescriptorWriter {
             None => self.structure.as_deref().ok_or(DdWriteError::NoStructure)?,
         };
 
+        Self::encode_using(dd, active, out)
+    }
+
+    pub(crate) fn encode_using(
+        dd: &DependencyDescriptor,
+        active: &TemplateDependencyStructure,
+        out: &mut [u8],
+    ) -> Result<usize, DdWriteError> {
         validate(dd, active)?;
 
         let capacity = out.len().min(MAX_DD_LEN);

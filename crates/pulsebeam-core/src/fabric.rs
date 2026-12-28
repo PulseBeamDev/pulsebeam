@@ -7,6 +7,8 @@ use arrayvec::ArrayVec;
 pub const MAJOR: u8 = 1;
 pub const REGISTRY_REVISION: u8 = 1;
 pub const MAX_UDP_PAYLOAD_BYTES: u16 = 1_280 - 40 - 8;
+/// Protected receiver RTP and RTX, independently of the peer path ceiling.
+pub const MAX_CLIENT_RTP_BYTES: usize = 1_200;
 pub const SRTP_GCM_TAG_BYTES: usize = 16;
 pub const MAX_GCM_RTP_BYTES: usize = MAX_UDP_PAYLOAD_BYTES as usize - SRTP_GCM_TAG_BYTES;
 
@@ -17,9 +19,11 @@ pub enum Profile {
     Av1 = 97,
     Opaque = 98,
     H264 = 102,
-    // Local client codecs only. Their compatibility rows are not enabled.
+    // Assigned compatibility rows are not enabled on any peer association.
+    H264Independent = 104,
     Vp8 = 106,
     Vp9 = 108,
+    Av1Independent = 110,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -32,17 +36,30 @@ impl Profile {
     pub const fn default_service(self) -> PacketService {
         match self {
             Self::Opus => PacketService::LowDelay,
-            Self::H264 | Self::Av1 | Self::Vp8 | Self::Vp9 | Self::Opaque => PacketService::Normal,
+            Self::H264
+            | Self::Av1
+            | Self::Vp8
+            | Self::Vp9
+            | Self::H264Independent
+            | Self::Av1Independent
+            | Self::Opaque => PacketService::Normal,
         }
     }
 
     pub const fn clock_rate(self) -> u32 {
         match self {
             Self::Opus => 48_000,
-            Self::H264 | Self::Av1 | Self::Vp8 | Self::Vp9 | Self::Opaque => 90_000,
+            Self::H264
+            | Self::Av1
+            | Self::Vp8
+            | Self::Vp9
+            | Self::H264Independent
+            | Self::Av1Independent
+            | Self::Opaque => 90_000,
         }
     }
 
+    /// Resolve only primary rows enabled for peer associations.
     pub const fn from_pt(pt: u8) -> Result<Self, WireError> {
         match pt {
             96 => Ok(Self::Opus),
@@ -54,18 +71,38 @@ impl Profile {
     }
 
     pub const fn payload_types(self) -> Result<[u8; 2], WireError> {
+        match Self::from_pt(self as u8) {
+            Ok(profile) => Ok(profile.registered_payload_types()),
+            Err(error) => Err(error),
+        }
+    }
+
+    // The canonical packet codec also serves qualification before a row
+    // may be requested, bound to a peer or advertised.
+    const fn registered_payload_types(self) -> [u8; 2] {
         let rtx = match self {
             Self::Opus => 99,
             Self::Av1 => 100,
             Self::Opaque => 101,
             Self::H264 => 103,
-            Self::Vp8 | Self::Vp9 => return Err(WireError::PayloadType),
+            Self::H264Independent => 105,
+            Self::Vp8 => 107,
+            Self::Vp9 => 109,
+            Self::Av1Independent => 111,
         };
-        Ok([self as u8, rtx])
+        [self as u8, rtx]
     }
 
     pub const fn is_video(self) -> bool {
-        matches!(self, Self::H264 | Self::Av1 | Self::Vp8 | Self::Vp9)
+        matches!(
+            self,
+            Self::H264
+                | Self::Av1
+                | Self::Vp8
+                | Self::Vp9
+                | Self::H264Independent
+                | Self::Av1Independent
+        )
     }
 
     fn validate_payload(len: usize) -> Result<(), WireError> {
@@ -274,7 +311,48 @@ impl<P: AsRef<[u8]>> FabricPacket<P> {
 /// with different metadata and cutoff lifetimes.
 pub type OwnedPacket = FabricPacket<bytes::Bytes>;
 
+impl TryFrom<canonical::Original<'_>> for OwnedPacket {
+    type Error = WireError;
+
+    fn try_from(original: canonical::Original<'_>) -> Result<Self, WireError> {
+        let dd = (original.dd.count() != 0).then_some(Extension {
+            kind: ExtensionKind::DependencyDescriptor,
+            value: original.dd.bytes(),
+        });
+        let mut packet = FabricPacket::new(
+            Header {
+                profile: original.profile,
+                marker: original.marker,
+                position: original.position,
+                timestamp: original.timestamp,
+            },
+            dd.as_slice(),
+            bytes::Bytes::copy_from_slice(original.payload),
+        )?;
+        packet.target_count = original.dd.count();
+        Ok(packet)
+    }
+}
+
 impl OwnedPacket {
+    /// Replace only the publisher's qualified DD. Client transport measurements
+    /// still refer to the original authenticated input, not the expanded header.
+    pub fn normalized_dd(&self, targets: u8, raw: &[u8]) -> Result<Self, WireError> {
+        let mut extensions = ArrayVec::<_, 8>::new();
+        for mut ext in self.extensions() {
+            if ext.kind == ExtensionKind::DependencyDescriptor {
+                ext.value = raw;
+            }
+            extensions
+                .try_push(ext)
+                .map_err(|_| WireError::ExtensionLayout)?;
+        }
+        let mut image = Self::new(self.header, &extensions, self.shared_payload())?
+            .with_target_count(targets)?;
+        image.source_protected_bytes = self.source_protected_bytes;
+        Ok(image)
+    }
+
     pub fn shared_payload(&self) -> bytes::Bytes {
         self.payload.clone()
     }

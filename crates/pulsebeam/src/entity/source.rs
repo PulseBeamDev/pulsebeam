@@ -48,7 +48,7 @@ fn profile_kind(profile: Profile) -> Option<TrackKind> {
         Profile::Opus => Some(TrackKind::Audio),
         Profile::Av1 | Profile::H264 => Some(TrackKind::Video),
         Profile::Opaque => Some(TrackKind::Data),
-        Profile::Vp8 | Profile::Vp9 => None,
+        Profile::Vp8 | Profile::Vp9 | Profile::H264Independent | Profile::Av1Independent => None,
     }
 }
 

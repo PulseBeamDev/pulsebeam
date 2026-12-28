@@ -200,7 +200,13 @@ impl Budget {
     /// Validate a normalized original before spending admission or pacing state.
     pub fn packet_len(self, packet: Original<'_>, repair: bool) -> Result<usize, WireError> {
         packet.profile.payload_types()?;
-        if packet.profile == Profile::Opaque && !packet.marker {
+        self.registered_len(packet, repair)
+    }
+
+    // Registry vectors also exercise unqualified profiles. Publication
+    // and routing admission must use packet_len, not the wire layout alone.
+    fn registered_len(self, packet: Original<'_>, repair: bool) -> Result<usize, WireError> {
+        if packet.profile == Profile::Opaque && !packet.marker && packet.dd == Dependencies::NONE {
             return Err(WireError::Header);
         }
         self.protected_len(packet.dd, packet.payload.len(), repair)
@@ -282,7 +288,7 @@ pub struct Binding {
 
 impl Binding {
     fn stream(self, repair: bool) -> Result<(u32, u8), WireError> {
-        let [primary_pt, rtx_pt] = self.profile.payload_types()?;
+        let [primary_pt, rtx_pt] = self.profile.registered_payload_types();
         if self.repair == Some(self.primary) {
             return Err(WireError::RouteKey);
         }
@@ -308,7 +314,7 @@ impl Binding {
         let (ssrc, pt) = self.stream(repair)?;
         let dd = packet.dd;
         let size = budget
-            .packet_len(packet, repair)?
+            .registered_len(packet, repair)?
             .strict_sub(SRTP_GCM_TAG_BYTES);
         let length = u8::try_from(dd.bytes.len()).map_err(|_| WireError::ExtensionValue)?;
         let words =
@@ -370,9 +376,7 @@ impl Binding {
     ) -> Result<(Original<'_>, Transmission), WireError> {
         budget.check(bytes.len())?;
         let rtp = RtpPacket::parse(bytes).map_err(|_| WireError::Header)?;
-        if bytes.first() != Some(&0x90)
-            || !matches!(rtp.extension_profile(), Some(0xbede | 0x1000))
-            || self.profile == Profile::Opaque && !rtp.marker()
+        if bytes.first() != Some(&0x90) || !matches!(rtp.extension_profile(), Some(0xbede | 0x1000))
         {
             return Err(WireError::Header);
         }
@@ -402,6 +406,9 @@ impl Binding {
             (_, Some(value)) => Dependencies::new(count, value)?,
             _ => return Err(WireError::ExtensionValue),
         };
+        if self.profile == Profile::Opaque && !rtp.marker() && dd == Dependencies::NONE {
+            return Err(WireError::Header);
+        }
         let (osn, payload) = if repair {
             let (osn, payload) = split_rtx(rtp.payload()).ok_or(WireError::PayloadLength)?;
             (Some(osn), payload)

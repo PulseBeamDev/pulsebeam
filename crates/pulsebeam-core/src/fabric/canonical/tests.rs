@@ -208,6 +208,81 @@ fn literal_blocks_and_independent_sequences() {
 }
 
 #[test]
+fn described_application_fragments_keep_their_boundaries_on_primary_and_repair() {
+    let binding = Binding {
+        profile: Profile::Opaque,
+        ..BINDING
+    };
+    let (original, _) = BINDING.decode(MAX, IMAGE).unwrap();
+    let mut out = [0; 512];
+    for osn in [None, Some(u16::MAX)] {
+        let tx = Transmission { sequence: 7, osn };
+        for flags in [0x80, 0, 0x40] {
+            let raw = [flags, 0xff, 0xff, 0x26];
+            let packet = Original {
+                profile: Profile::Opaque,
+                marker: flags == 0x40,
+                dd: Dependencies::new(1, &raw).unwrap(),
+                ..original
+            };
+            let len = binding.write(MAX, packet, tx, &mut out).unwrap();
+            assert_eq!(binding.decode(MAX, &out[..len]), Ok((packet, tx)));
+        }
+        let bare = Original {
+            profile: Profile::Opaque,
+            marker: true,
+            dd: Dependencies::NONE,
+            ..original
+        };
+        let len = binding.write(MAX, bare, tx, &mut out).unwrap();
+        out[1] &= 0x7f;
+        assert_eq!(binding.decode(MAX, &out[..len]), Err(WireError::Header));
+        assert_eq!(
+            binding.write(
+                MAX,
+                Original {
+                    marker: false,
+                    ..bare
+                },
+                tx,
+                &mut out
+            ),
+            Err(WireError::Header)
+        );
+    }
+}
+
+#[test]
+fn cold_middle_fragment_keeps_its_identity_on_replacement_and_repair() {
+    let (original, _) = BINDING.decode(MAX, LONG).unwrap();
+    let replacement = Binding {
+        primary: 17,
+        repair: Some(18),
+        ..BINDING
+    };
+    let mut out = [0; 1232];
+    for tx in [
+        Transmission {
+            sequence: 4660,
+            osn: None,
+        },
+        Transmission {
+            sequence: 31,
+            osn: Some(4660),
+        },
+    ] {
+        let len = replacement.write(MAX, original, tx, &mut out).unwrap();
+        let (received, hop) = replacement.decode(MAX, &out[..len]).unwrap();
+        assert_eq!(hop, tx);
+        assert_eq!(received, original);
+        assert_eq!(received.dd.select(1).unwrap().priority, ShedFirst);
+        assert_eq!(received.dd.select(4).unwrap().priority, Protect);
+        assert_eq!(received.dd.select(2).unwrap().priority, Prune);
+        assert!(BINDING.decode(MAX, &out[..len]).is_err());
+    }
+}
+
+#[test]
 fn invalid_envelope_does_not_produce_an_original() {
     for (offset, value) in [
         (0, 0x80),
