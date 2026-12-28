@@ -69,7 +69,7 @@ impl EndpointChange {
     pub(crate) fn install(
         grant: Subscriber,
         source: crate::fabric::Source,
-        selected_encoding: Option<crate::fabric::RtpSourceEncoding>,
+        selected_encoding: Option<pulsebeam_endpoint::client::ingress::RtpSourceEncoding>,
     ) -> Self {
         Self::Install {
             input: if source.is_imported() {

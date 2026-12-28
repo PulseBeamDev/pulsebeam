@@ -109,7 +109,7 @@ pub(crate) struct Remote {
     interest: PreparedInterest,
     publication: Publication,
     pub(crate) format: ImportFormat,
-    stats: Option<crate::track::VideoStats>,
+    pricing: Option<super::ImportPricing>,
 }
 
 impl Remote {
@@ -127,7 +127,7 @@ impl Remote {
             owner,
             project,
             interest,
-            stats,
+            pricing,
             publication,
             format:
                 ImportFormat {
@@ -160,7 +160,7 @@ impl Remote {
                                         emission,
                                         incarnation,
                                         emission.portable_bytes.map(|_|pulsebeam_proto::data_endpoint::SCTP_PUBLISH_INITIAL_SEQUENCE),
-                                        stats.clone().map(super::RefreshSignal::Import),
+                                        pricing.clone().map(super::RefreshSignal::Import),
                                     )?
                                     .into(),
                             ),
@@ -437,7 +437,8 @@ impl Interests {
     pub(crate) fn route_remote(
         &self,
         registrar: &Registrar,
-        track: &crate::track::Track,
+        project: crate::entity::ProjectId,
+        pricing: Option<super::ImportPricing>,
         grant: &Subscriber,
         publication: &Publication,
         format: ImportFormat,
@@ -449,8 +450,8 @@ impl Interests {
             return None;
         }
         Some(Remote {
-            project: track.meta().room.project,
-            stats: track.stats().filter(|_| format.emission.spatial_targets()),
+            project,
+            pricing,
             interest: self.reserve(grant, |handle| registrar.prepare(handle))?,
             owner: RemoteOwner {
                 grant: grant.clone(),

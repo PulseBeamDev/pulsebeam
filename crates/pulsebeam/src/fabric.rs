@@ -49,7 +49,8 @@ pub(crate) use picture::PicturePublisher;
 pub(crate) mod subscriber;
 pub(crate) mod target_demand;
 
-pub(crate) use pulsebeam_endpoint::client::ingress::RtpSourceEncoding;
+/// Leading-edge debounce for keyframe requests forwarded upstream.
+pub(crate) const KEYFRAME_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(500);
 
 pub(crate) mod datagram;
 pub(crate) use pulsebeam_core::fabric::emission::Emission;
@@ -58,12 +59,13 @@ pub(crate) use pulsebeam_core::fabric::emission::Emission;
 mod emission_tests;
 mod history;
 mod repair;
+use history::History;
+pub(crate) use history::Measurement;
 #[cfg(test)]
 pub(crate) use history::spatial_filtered_marker;
-use history::{History, Measurement};
 pub(crate) use history::{dd_structure, final_spatial};
 #[cfg(test)]
-pub(crate) use pulsebeam_endpoint::client::monitor::{DecodeTargetRateContext, DecodeTargetSample};
+pub(crate) use pulsebeam_core::fabric::measurement::{DecodeTargetRateContext, DecodeTargetSample};
 pub(crate) use repair::{Request as RepairRequest, Waiters as RepairWaiters};
 
 // Queue, prefetch and reordering share slots. Reserve one for fanout and
@@ -910,9 +912,27 @@ impl RefreshSlot {
     }
 }
 
+pub(crate) type ImportMeter = Box<dyn FnMut(&Packet, Measurement) + Send>;
+#[derive(Clone)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "the registrar and each physical import share only the meter factory"
+)]
+pub(crate) struct ImportPricing(Arc<dyn Fn(Profile) -> ImportMeter + Send + Sync>);
+
+impl ImportPricing {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "allocate the factory once per interest, never on packet admission"
+    )]
+    pub(crate) fn new(start: impl Fn(Profile) -> ImportMeter + Send + Sync + 'static) -> Self {
+        Self(Arc::new(start))
+    }
+}
+
 pub(crate) enum RefreshSignal {
     Endpoint(EndpointSignal),
-    Import(crate::track::VideoStats),
+    Import(ImportPricing),
 }
 
 #[allow(
@@ -955,7 +975,7 @@ impl FabricRefresh {
     }
 
     pub(crate) fn request(&mut self, now: Instant, send: impl FnOnce(u32) -> bool) -> bool {
-        self.request_with_interval(now, crate::track::KEYFRAME_DEBOUNCE, send)
+        self.request_with_interval(now, KEYFRAME_DEBOUNCE, send)
     }
 
     pub(crate) fn request_with_interval(
@@ -2237,10 +2257,7 @@ impl Driver {
         // selection was authenticated for the routed subscription.
         let selection = packet.selection();
         if packet.remote() && source.emission().datagram_limit().is_some() {
-            let Some(client) = pulsebeam_endpoint::client::datagram::client_image(
-                source.emission(),
-                &packet.image,
-            ) else {
+            let Some(client) = datagram::client_image(source.emission(), &packet.image) else {
                 return;
             };
             SharedPacket::make_mut(&mut media.packet).image = client;
@@ -2348,9 +2365,7 @@ impl Driver {
         let needs_proof = !packet.remote() && selection.is_none();
         let mut datagram = None;
         if !packet.remote() && emission.datagram_limit().is_some() {
-            let Some(client) =
-                pulsebeam_endpoint::client::datagram::client_image(emission, &packet.image)
-            else {
+            let Some(client) = datagram::client_image(emission, &packet.image) else {
                 return;
             };
             let original =
@@ -2374,9 +2389,10 @@ impl Driver {
             now,
         );
         if described && (matches!(observed, Ok((None, false))) || gap && observed.is_err()) {
-            if publication.last_dd_refresh.is_none_or(|last| {
-                now.saturating_duration_since(last) >= crate::track::KEYFRAME_DEBOUNCE
-            }) {
+            if publication
+                .last_dd_refresh
+                .is_none_or(|last| now.saturating_duration_since(last) >= KEYFRAME_DEBOUNCE)
+            {
                 publication.last_dd_refresh = Some(now);
                 publication
                     .matches

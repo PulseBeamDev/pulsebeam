@@ -71,7 +71,7 @@ pub(crate) struct DirectRtpFixture {
     grants: crate::fabric::subscriber::Interests,
     publication: PublicationKey,
     source: crate::fabric::Source,
-    encoding: crate::fabric::RtpSourceEncoding,
+    encoding: pulsebeam_endpoint::client::ingress::RtpSourceEncoding,
 }
 
 impl DirectRtpFixture {

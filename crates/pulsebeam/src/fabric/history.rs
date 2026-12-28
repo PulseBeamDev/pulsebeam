@@ -1,5 +1,3 @@
-mod transit;
-
 use pulsebeam_core::{
     dd::{
         evidence::{FrameStatus, Frames, Qualified, SourceContext},
@@ -44,8 +42,8 @@ fn observe_descriptor(
 pub(crate) fn dd_structure(
     profile: Profile,
     qualified: &Qualified,
-) -> Option<crate::rtp::monitor::StreamFacts> {
-    use crate::rtp::monitor::{MAX_LADDER_TARGETS, StreamFacts};
+) -> Option<pulsebeam_core::fabric::measurement::StreamFacts> {
+    use pulsebeam_core::fabric::measurement::{MAX_LADDER_TARGETS, StreamFacts};
     let descriptor = &qualified.descriptor;
     let structure = descriptor.attached_structure.as_ref()?;
     if !descriptor.start_of_frame
@@ -111,7 +109,7 @@ pub(crate) fn spatial_filtered_marker(
     Some(descriptor.end_of_frame && descriptor.frame_dependencies.spatial_id == spatial)
 }
 
-use pulsebeam_endpoint::client::monitor::{DecodeTargetRateContext, DecodeTargetSample};
+use pulsebeam_core::fabric::measurement::{DecodeTargetRateContext, DecodeTargetSample};
 fn record_sample(
     sample: &mut DecodeTargetSample,
     position: u64,
@@ -141,7 +139,7 @@ fn record_sample(
         structure_origin: qualified.structure_origin,
         active_targets: qualified.active_targets.unwrap_or(0),
     };
-    use crate::rtp::monitor::MAX_LADDER_TARGETS;
+    use pulsebeam_core::fabric::measurement::MAX_LADDER_TARGETS;
     let (mut bytes, mut pictures) = match *sample {
         DecodeTargetSample::Measured {
             context: previous,
@@ -173,7 +171,7 @@ fn record_sample(
 
 #[derive(Default)]
 pub(crate) struct Measurement {
-    pub(crate) structure: Option<crate::rtp::monitor::StreamFacts>,
+    pub(crate) structure: Option<pulsebeam_core::fabric::measurement::StreamFacts>,
     pub(crate) sample: DecodeTargetSample,
 }
 
@@ -301,8 +299,7 @@ struct Input {
     context: SourceContext,
     frames: Frames,
     pending: Measurement,
-    imported: Option<Box<crate::rtp::monitor::StreamMonitor>>,
-    transit: Option<Box<transit::Transit>>,
+    imported: Option<super::ImportMeter>,
 }
 
 impl Input {
@@ -478,62 +475,9 @@ impl Input {
                 packet.image.payload().len(),
             );
 
-            if let Some(RefreshSignal::Import(stats)) = feedback {
-                // Price the authenticated import once, before local fanout.
-                // Declare carries no layer prices.
-                let monitor = self.imported.get_or_insert_with(|| {
-                    Box::new(crate::rtp::monitor::StreamMonitor::new(
-                        if profile == Profile::Opaque {
-                            crate::entity::TrackKind::Data
-                        } else {
-                            crate::entity::TrackKind::Video
-                        },
-                        String::new(),
-                        crate::rtp::monitor::StreamStats::new(false, 0, 0),
-                    ))
-                });
-                let measurement = std::mem::take(&mut self.pending);
-                if let Some(facts) = measurement.structure {
-                    monitor.apply_stream_facts(facts);
-                }
-                if profile == Profile::Av1
-                    && let Some(facts) = measurement.structure
-                {
-                    if facts.temporal_only == Some(false)
-                        && facts.decode_targets.is_some_and(|count| count > 1)
-                    {
-                        self.transit.get_or_insert_with(Default::default);
-                    } else {
-                        self.transit = None;
-                    }
-                }
-                monitor.measure_fabric_targets(packet.arrival, measurement.sample);
-                let ladder = monitor.measured_spatial_ladder().filter(|ladder| {
-                    self.transit.is_none()
-                        || ladder.fps.iter().enumerate().all(|(i, fps)| {
-                            ladder.context.active_targets & (1 << i) == 0 || *fps > 0
-                        })
-                });
-                let window = self.transit.as_mut().map(|path| {
-                    path.observe(
-                        packet.arrival,
-                        position,
-                        packet.image.header().timestamp,
-                        packet.image.payload().len(),
-                        ladder.is_some(),
-                    )
-                });
-                #[cfg(feature = "sim")]
-                if profile == Profile::Av1 && ladder.is_some() {
-                    crate::sim_metrics::record_routing_counter("fabric_import_av1_ladder");
-                }
-                let _published = stats.observe_import_ladder(ladder, window);
-                #[cfg(feature = "sim")]
-                if _published && matches!(window, Some(crate::track::ImportWindow::Restricted(_))) {
-                    crate::sim_metrics::record_routing_counter(
-                        "fabric_wan_spatial_budget_published",
-                    );
-                }
+            if let Some(RefreshSignal::Import(pricing)) = feedback {
+                let meter = self.imported.get_or_insert_with(|| (pricing.0)(profile));
+                meter(packet, std::mem::take(&mut self.pending));
             }
             if let Some((feedback, out)) = endpoint {
                 // A slow owner coalesces counters, never packet images or a backlog of observations.

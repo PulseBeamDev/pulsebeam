@@ -69,7 +69,10 @@ struct FabricRtpOutput {
 }
 
 type InstalledSources = arrayvec::ArrayVec<
-    (crate::fabric::RtpSourceEncoding, crate::fabric::Source),
+    (
+        pulsebeam_endpoint::client::ingress::RtpSourceEncoding,
+        crate::fabric::Source,
+    ),
     { crate::track::MAX_SIMULCAST_LAYERS },
 >;
 
@@ -270,11 +273,11 @@ pub(crate) struct EndpointTurn {
 
 pub(crate) enum DirectInput {
     Member(
-        Option<crate::fabric::RtpSourceEncoding>,
+        Option<pulsebeam_endpoint::client::ingress::RtpSourceEncoding>,
         Box<crate::fabric::subscriber::Attempt>,
     ),
     Import(crate::fabric::Match),
-    Local(Option<crate::fabric::RtpSourceEncoding>),
+    Local(Option<pulsebeam_endpoint::client::ingress::RtpSourceEncoding>),
     Link,
 }
 
@@ -1395,7 +1398,7 @@ impl Connection {
         &self,
         output: VideoOutput,
         publication: PublicationKey,
-        encoding: Option<crate::fabric::RtpSourceEncoding>,
+        encoding: Option<pulsebeam_endpoint::client::ingress::RtpSourceEncoding>,
     ) -> Option<u8> {
         let (_, target) = self.downstream.video.selected_source(output, publication)?;
         self.direct_selected_allows(output, publication, encoding, target, false)
@@ -1425,7 +1428,7 @@ impl Connection {
         &self,
         output: VideoOutput,
         publication: PublicationKey,
-        encoding: Option<crate::fabric::RtpSourceEncoding>,
+        encoding: Option<pulsebeam_endpoint::client::ingress::RtpSourceEncoding>,
         target: u8,
         active: bool,
     ) -> bool {
@@ -1455,7 +1458,7 @@ impl Connection {
         &mut self,
         output: VideoOutput,
         authority: &crate::fabric::Match,
-        encoding: Option<crate::fabric::RtpSourceEncoding>,
+        encoding: Option<pulsebeam_endpoint::client::ingress::RtpSourceEncoding>,
         target: u8,
     ) {
         if self.downstream.video.note_source_admission(

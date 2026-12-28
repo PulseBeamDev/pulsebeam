@@ -1114,7 +1114,10 @@ async fn exercise_member_data_match(
     control: &mut crate::control::fixture::NativeControl,
     track: &crate::track::Track,
     (subscriber, channel): (&mut Pair, str0m::channel::ChannelId),
-    (source, encoding): (crate::fabric::Source, crate::fabric::RtpSourceEncoding),
+    (source, encoding): (
+        crate::fabric::Source,
+        pulsebeam_endpoint::client::ingress::RtpSourceEncoding,
+    ),
     mut send: impl FnMut(&mut crate::socket::bindings::FabricRtpFixture, u16, &[u8]),
 ) {
     use crate::cluster::fabric::{
@@ -2605,7 +2608,7 @@ async fn prove_native_video_refresh(
     // Drain any feedback from the loss exercises and allow the refresh debounce to expire.
     let quiet_until = endpoint
         .now
-        .checked_add(crate::track::KEYFRAME_DEBOUNCE)
+        .checked_add(crate::fabric::KEYFRAME_DEBOUNCE)
         .unwrap();
     while endpoint.now <= quiet_until {
         pump(publisher, endpoint).await;
@@ -8346,7 +8349,7 @@ async fn exercise_native_video(route: ChannelPath) {
                         path.receiver().direct_selected_target(
                             mid.into(),
                             publication,
-                            Some(crate::fabric::RtpSourceEncoding {
+                            Some(pulsebeam_endpoint::client::ingress::RtpSourceEncoding {
                                 primary: tx_ssrc.into(),
                                 payload_type: tx_pt.into(),
                                 rid: None
@@ -9073,7 +9076,7 @@ async fn direct_fabric_revalidates_held_dd_at_rtc_admission() {
             .clock
             .monotonic
             .max(pair.clock.monotonic)
-            .checked_add(crate::track::KEYFRAME_DEBOUNCE)
+            .checked_add(crate::fabric::KEYFRAME_DEBOUNCE)
             .unwrap();
         pair.clock.monotonic = at;
         tx.clock.monotonic = at;

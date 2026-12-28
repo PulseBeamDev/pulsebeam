@@ -17,7 +17,7 @@ pub(crate) type EndpointReport = (crate::entity::ConnectionId, EndpointEvent);
 pub(crate) enum EndpointEvent {
     LocalFabricRtpSourceReady {
         meta: crate::track::TrackMeta,
-        encoding: crate::fabric::RtpSourceEncoding,
+        encoding: pulsebeam_endpoint::client::ingress::RtpSourceEncoding,
         source: crate::fabric::Source,
     },
     TransportAuthenticated {
@@ -195,7 +195,7 @@ impl<'a> PipelineSinkRef<'a> {
     pub(crate) fn source_ready(
         &mut self,
         meta: TrackMeta,
-        encoding: crate::fabric::RtpSourceEncoding,
+        encoding: pulsebeam_endpoint::client::ingress::RtpSourceEncoding,
         source: crate::fabric::Source,
     ) {
         self.events

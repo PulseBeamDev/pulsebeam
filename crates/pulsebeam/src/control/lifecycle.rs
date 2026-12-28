@@ -5,6 +5,7 @@ use std::{
 };
 
 use pulsebeam_app::{SubscriptionSelector, policy::ResourcePermissions};
+use pulsebeam_endpoint::client::ingress::RtpSourceEncoding;
 use pulsebeam_runtime::sync::oneshot;
 use vstd::prelude::*;
 
@@ -19,10 +20,7 @@ use crate::{
     entity::{
         ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey, SourceName,
     },
-    fabric::{
-        RtpSourceEncoding,
-        subscriber::{Subscriber as Grant, Target},
-    },
+    fabric::subscriber::{Subscriber as Grant, Target},
     participant::ParticipantEffect,
     track::Track,
 };
@@ -1028,7 +1026,15 @@ impl TrackLifecycle {
                     if let Some(endpoint) = registry.control(grant.connection())
                         && let Some(remote) = self.fabric_subscribers.route_remote(
                             registrar,
-                            track,
+                            track.meta().room.project,
+                            track
+                                .stats()
+                                .filter(|_| format.emission.spatial_targets())
+                                .map(|stats| {
+                                    crate::fabric::ImportPricing::new(move |profile| {
+                                        crate::rtp::import::meter(profile, stats.clone())
+                                    })
+                                }),
                             &grant,
                             &publication,
                             format,

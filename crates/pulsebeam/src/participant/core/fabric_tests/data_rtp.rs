@@ -165,12 +165,10 @@ async fn sctp_snapshot_uses_member_repair_without_readmitting_duplicates() {
 }
 
 async fn exercise_channel_pressure(descriptor: bool, described: bool, route: Route) {
-    use crate::fabric::{
-        RtpSourceEncoding,
-        subscriber::{Interests, Target},
-    };
+    use crate::fabric::subscriber::{Interests, Target};
     use crate::participant::direct_rtp::DELIVERY_BATCH;
     use pulsebeam_core::fabric::{Extension, ExtensionKind};
+    use pulsebeam_endpoint::client::ingress::RtpSourceEncoding;
     use pulsebeam_proto::{data_endpoint as channel, state as wire};
     let sid = NonZeroU16::new(2).unwrap();
     let (mut peer, mut config, _, _, _, id) = endpoint_pair_with_control(

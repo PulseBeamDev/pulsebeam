@@ -1,5 +1,5 @@
 use super::MAX_LADDER_TARGETS;
-use pulsebeam_core::dd::{DecodeTargetIndication, TemplateDependencyStructure};
+use crate::dd::{DecodeTargetIndication, TemplateDependencyStructure};
 
 /// Sender declarations from a structure qualified by publication history.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +64,7 @@ mod tests {
 
     #[test]
     fn decode_target_output_heights_follow_spatial_templates() {
-        use pulsebeam_core::dd::{FrameDependencyTemplate, RenderResolution};
+        use crate::dd::{FrameDependencyTemplate, RenderResolution};
         let mut structure = TemplateDependencyStructure {
             decode_target_count: 3,
             ..TemplateDependencyStructure::default()

@@ -5,6 +5,7 @@ use crate::entity::{ParticipantId, TrackKind};
 use crate::track::{Track, TrackMeta};
 use pulsebeam_app::policy::ResourcePermissions;
 use pulsebeam_core::auth::grants::{Action, Grant, GrantSet, TrackKind as GrantKind};
+use pulsebeam_endpoint::client::ingress::RtpSourceEncoding;
 
 fn permissions(
     actions: Vec<Action>,
@@ -495,9 +496,7 @@ async fn closing_one_whip_withdraws_only_its_completed_selector_match() {
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn publisher_renewal_fences_held_writes_before_worker_cleanup() {
-    use crate::fabric::{
-        Control, Emission, RtpSourceEncoding, WritePermit, subscriber::Subscriber,
-    };
+    use crate::fabric::{Control, Emission, WritePermit, subscriber::Subscriber};
     use pulsebeam_runtime::rt::ManagedService;
     let mut actor = actor();
     let room = RoomId::new("sdp-scope").unwrap();

@@ -1,10 +1,11 @@
 use super::*;
 use crate::{
     cluster::fabric::{provision::Id, session::fixture::loopback_pair},
-    fabric::{Control, Emission, RtpSourceEncoding},
+    fabric::{Control, Emission},
 };
 use ownership::observations::{EndpointFact, PublicationFact};
 use pulsebeam_core::fabric::Profile;
+use pulsebeam_endpoint::client::ingress::RtpSourceEncoding;
 use pulsebeam_runtime::sync::CancellationToken;
 use std::num::{NonZeroU64, NonZeroUsize};
 use wire::{control_selector_page_result::Outcome, datagram};

@@ -6,7 +6,6 @@
 use arc_swap::ArcSwap;
 use std::fmt::{Debug, Display};
 use std::sync::Arc;
-use std::time::Duration;
 
 #[cfg(any(test, feature = "test-utils"))]
 use crate::client::media::Mid;
@@ -92,8 +91,6 @@ impl Display for SourceEncoding {
 
 pub type StreamId = (PublicationKey, SourceEncoding);
 
-/// Leading-edge debounce interval for keyframe requests forwarded upstream.
-pub const KEYFRAME_DEBOUNCE: Duration = Duration::from_millis(500);
 pub const MAX_SIMULCAST_LAYERS: usize = LayerQuality::RANKS.len();
 
 #[derive(Eq, PartialEq, Hash, Clone)]

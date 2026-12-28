@@ -9,11 +9,11 @@ use pulsebeam_rtc::RtcConnection;
 use pulsebeam_runtime::time::Instant;
 
 use crate::{
-    fabric::RtpSourceEncoding,
     fabric::{Dd, Delivery, final_spatial},
     participant::Connection,
 };
 use pulsebeam_endpoint::client::egress::{AdmissionError, OutputEvidence};
+use pulsebeam_endpoint::client::ingress::RtpSourceEncoding;
 
 use super::{Match, Output, VideoOutput, admit_channel, scope};
 

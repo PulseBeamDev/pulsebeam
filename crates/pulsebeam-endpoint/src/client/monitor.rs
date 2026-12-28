@@ -9,30 +9,11 @@ use crate::client::bitrate::Bitrate;
 use pulsebeam_runtime::time::Instant;
 use std::time::Duration;
 
+pub use pulsebeam_core::fabric::measurement::{
+    DecodeTargetRateContext, DecodeTargetSample, MAX_LADDER_TARGETS, MeasuredTargetLadder,
+    StreamFacts,
+};
 use pulsebeam_core::identity::TrackKind;
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DecodeTargetRateContext {
-    pub structure_origin: u64,
-    pub active_targets: u32,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum DecodeTargetSample {
-    #[default]
-    None,
-    Unknown {
-        through: u64,
-    },
-    Measured {
-        context: DecodeTargetRateContext,
-        through: u64,
-        bytes: [u64; MAX_LADDER_TARGETS],
-        pictures: [u64; MAX_LADDER_TARGETS],
-    },
-}
-mod structure;
-pub use structure::StreamFacts;
 
 mod target_rate;
 pub use target_rate::FABRIC_SAMPLE_WINDOW;
@@ -162,26 +143,6 @@ pub struct StreamStats {
     pub full_fps: u32,
     pub spatial_dd: bool,
     pub spatial_ladder: Option<MeasuredTargetLadder>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MeasuredTargetLadder {
-    pub context: crate::client::monitor::DecodeTargetRateContext,
-    pub through: u64,
-    pub heights: [u16; MAX_LADDER_TARGETS],
-    pub payload_bps: [u32; MAX_LADDER_TARGETS],
-    pub fps: [u16; MAX_LADDER_TARGETS],
-}
-
-impl MeasuredTargetLadder {
-    pub fn target(&self, index: usize) -> Option<(u16, u16, u32)> {
-        Some((
-            *self.heights.get(index)?,
-            *self.fps.get(index)?,
-            *self.payload_bps.get(index)?,
-        ))
-    }
 }
 
 impl Default for StreamStats {
@@ -336,10 +297,6 @@ impl StreamStats {
         self.full_fps = full_fps;
     }
 }
-
-/// Decode-target rungs the allocator ladder tracks per encoding (L1T3 tops out
-/// at three temporal targets).
-pub const MAX_LADDER_TARGETS: usize = 3;
 
 #[derive(Debug)]
 pub struct StreamMonitor {

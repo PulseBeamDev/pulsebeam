@@ -519,7 +519,7 @@ impl Inbox {
         &self,
         publication: PublicationKey,
         receiver: Option<u64>,
-        encoding: Option<crate::fabric::RtpSourceEncoding>,
+        encoding: Option<pulsebeam_endpoint::client::ingress::RtpSourceEncoding>,
     ) -> Option<&Binding> {
         self.bindings.values().find(|binding| {
             let grant = binding.authority.grant();

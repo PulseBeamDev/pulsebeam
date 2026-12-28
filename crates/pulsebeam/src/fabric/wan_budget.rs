@@ -1,4 +1,4 @@
-use crate::rtp::monitor::{MAX_LADDER_TARGETS, MeasuredTargetLadder};
+use pulsebeam_core::fabric::measurement::{MAX_LADDER_TARGETS, MeasuredTargetLadder};
 pub(crate) fn apply(ladder: MeasuredTargetLadder, bps: u32) -> MeasuredTargetLadder {
     let admitted = restrict(ladder, bps);
     #[cfg(feature = "sim")]

@@ -1789,7 +1789,7 @@ async fn missing_structure_requests_recovery_without_delivering_unproved_suffixe
     turn(&mut service);
     assert!(viewer.try_receive().is_none());
     assert!(!refresh.take(0, || false));
-    pulsebeam_runtime::time::sleep(crate::track::KEYFRAME_DEBOUNCE).await;
+    pulsebeam_runtime::time::sleep(crate::fabric::KEYFRAME_DEBOUNCE).await;
     publisher.publish(packet(4, Some(&[0xc0, 0, 4])));
     turn(&mut service);
     assert!(!refresh.take(0, || false));
@@ -1800,7 +1800,7 @@ async fn missing_structure_requests_recovery_without_delivering_unproved_suffixe
     publisher.publish(packet(6, Some(&[0xc0, 0, 6, 0x80, 0, 0x3b, 0x40, 0])));
     turn(&mut service);
     assert_eq!(viewer.try_receive().unwrap().dd.unwrap().frame, 6);
-    pulsebeam_runtime::time::sleep(crate::track::KEYFRAME_DEBOUNCE).await;
+    pulsebeam_runtime::time::sleep(crate::fabric::KEYFRAME_DEBOUNCE).await;
     publisher.publish(packet(7, Some(&[0xc0, 0, 7])));
     turn(&mut service);
     assert_eq!(viewer.try_receive().unwrap().dd.unwrap().frame, 7);
