@@ -526,8 +526,8 @@ fn endpoint_pair_at(
                     },
                     repair: burst_repair || profile == Profile::Vp8,
                 }],
-                extensions: crate::control::rtp::transport_capabilities(
-                    &crate::control::rtp::capabilities(),
+                extensions: pulsebeam_endpoint::client::rtp::transport_capabilities(
+                    &pulsebeam_endpoint::client::rtp::capabilities(),
                 )
                 .unwrap()
                 .extensions,
@@ -578,8 +578,10 @@ fn endpoint_pair_at(
             Some(Profile::H264 | Profile::Vp9 | Profile::Av1)
         ) {
         Some(
-            crate::control::rtp::transport_capabilities(&crate::control::rtp::capabilities())
-                .unwrap(),
+            pulsebeam_endpoint::client::rtp::transport_capabilities(
+                &pulsebeam_endpoint::client::rtp::capabilities(),
+            )
+            .unwrap(),
         )
     } else {
         capabilities
@@ -2780,7 +2782,10 @@ fn native_loopback_admission(
         media,
         |config, offer, now| {
             let capabilities = av1.then(|| {
-                use crate::control::rtp::{bootstrap_capabilities, transport_capabilities};
+                use pulsebeam_endpoint::client::{
+                    rtp::transport_capabilities,
+                    webrtc::pulsebeam_endpoint::client::webrtc::rtp::bootstrap_capabilities,
+                };
                 use pulsebeam_rtc::{PacketFeedbackKind, SdpOffer, ValidatedOffer};
                 let without_ccfb = offer.as_str().replace("ack ccfb", "invalid-feedback");
                 let without_ccfb = ValidatedOffer::parse(SdpOffer::new(without_ccfb)).unwrap();
@@ -4220,7 +4225,7 @@ async fn exercise_native_opus(route: AudioPath) {
     let publication = source.id();
     let (mut rx, mut config, _, _, _, _) =
         endpoint_pair_with_control(MediaKind::Audio, Direction::RecvOnly, true, None, true);
-    let capabilities = crate::control::rtp::capabilities();
+    let capabilities = pulsebeam_endpoint::client::rtp::capabilities();
     crate::control::rtp::initialize(&mut config.rtc.connection, &capabilities).unwrap();
     let mut control = fabric_native_control_with_capabilities(&mut config, Some(capabilities));
     let mut path = DirectRtpFixture::new(origin, config, publication);
@@ -4739,19 +4744,20 @@ fn ranked_publisher(
             .into(),
         }
     } else {
-        let mut parameters =
-            crate::control::rtp::transport_capabilities(&crate::control::rtp::capabilities())
-                .unwrap()
-                .codecs
-                .into_iter()
-                .map(|codec| codec.parameters)
-                .find(|params| {
-                    params
-                        .name
-                        .as_deref()
-                        .is_some_and(|value| value.eq_ignore_ascii_case(name))
-                })
-                .unwrap();
+        let mut parameters = pulsebeam_endpoint::client::rtp::transport_capabilities(
+            &pulsebeam_endpoint::client::rtp::capabilities(),
+        )
+        .unwrap()
+        .codecs
+        .into_iter()
+        .map(|codec| codec.parameters)
+        .find(|params| {
+            params
+                .name
+                .as_deref()
+                .is_some_and(|value| value.eq_ignore_ascii_case(name))
+        })
+        .unwrap();
         parameters.feedback = ["transport-cc".into(), "nack".into(), "nack pli".into()].into();
         parameters
     };
@@ -7913,7 +7919,7 @@ async fn exercise_native_video(route: ChannelPath) {
             id[10..12].copy_from_slice(&u16::MAX.to_be_bytes());
         }
         receiver.connection_id = entity::ConnectionId::from_bytes(id);
-        let caps = crate::control::rtp::capabilities();
+        let caps = pulsebeam_endpoint::client::rtp::capabilities();
         let format = caps
             .codecs
             .iter()

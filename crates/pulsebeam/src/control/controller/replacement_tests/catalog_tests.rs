@@ -124,7 +124,7 @@ fn register_viewer_at(
     let mut native = StateProtocolHandler::new(
         participant,
         Some(viewer_room),
-        Some(crate::control::rtp::capabilities()),
+        Some(pulsebeam_endpoint::client::rtp::capabilities()),
         controller,
         resources,
     );

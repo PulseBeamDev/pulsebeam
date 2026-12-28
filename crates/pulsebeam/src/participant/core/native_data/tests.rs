@@ -213,7 +213,7 @@ impl NativeParticipant {
 }
 
 fn participant() -> NativeParticipant {
-    participant_with_capabilities(crate::control::rtp::capabilities())
+    participant_with_capabilities(pulsebeam_endpoint::client::rtp::capabilities())
 }
 pub(in crate::participant::core) fn participant_with_capabilities(
     capabilities: wire::RtpCapabilities,

@@ -228,7 +228,9 @@ impl StateProtocolHandler {
                     let (profile, budget) = self.profiles.resolve(request).map_err(|_| Invalid)?;
                     match (carrier, binding, named, &request.attachment) {
                         (ResourceCarrier::Native, None, None, Some(Attachment::Native(cold))) => {
-                            crate::control::rtp::native::resolve_media(profile, intent, cold)
+                            pulsebeam_endpoint::client::native::rtp::resolve_media(
+                                profile, intent, cold,
+                            )
                         }
                         (ResourceCarrier::Native, Some(spec), Some(named), None)
                             if resource == named =>
@@ -238,14 +240,14 @@ impl StateProtocolHandler {
                             else {
                                 return Err(Invalid);
                             };
-                            crate::control::rtp::native::resolve_media(
+                            pulsebeam_endpoint::client::native::rtp::resolve_media(
                                 profile,
                                 intent,
                                 &native_instance(parameters).ok_or(Invalid)?,
                             )
                         }
                         (ResourceCarrier::Web, None, None, Some(Attachment::Sctp(attached))) => {
-                            crate::control::rtp::web::resolve_sctp(
+                            pulsebeam_endpoint::client::webrtc::rtp::resolve_sctp(
                                 profile,
                                 budget,
                                 intent,
@@ -254,7 +256,7 @@ impl StateProtocolHandler {
                             )
                         }
                         (ResourceCarrier::Web, None, None, Some(Attachment::Web(attached))) => {
-                            crate::control::rtp::web::resolve_media(
+                            pulsebeam_endpoint::client::webrtc::rtp::resolve_media(
                                 profile,
                                 intent,
                                 Some(attached),
@@ -266,7 +268,7 @@ impl StateProtocolHandler {
                         {
                             match transport(spec).ok_or(Invalid)? {
                                 wire::track_binding::Transport::Sctp(installed) => {
-                                    crate::control::rtp::web::resolve_sctp(
+                                    pulsebeam_endpoint::client::webrtc::rtp::resolve_sctp(
                                         profile,
                                         budget,
                                         intent,
@@ -275,7 +277,7 @@ impl StateProtocolHandler {
                                     )
                                 }
                                 wire::track_binding::Transport::Rtp(installed) => {
-                                    crate::control::rtp::web::resolve_media(
+                                    pulsebeam_endpoint::client::webrtc::rtp::resolve_media(
                                         profile,
                                         intent,
                                         None,

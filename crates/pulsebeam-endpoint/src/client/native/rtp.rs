@@ -7,16 +7,19 @@ use pulsebeam_proto::{
 };
 use pulsebeam_rtc::{PacketFeedbackKind, RtpCapabilities, RtpCodecCapability};
 
-pub(in crate::control) const MID_EXTENSION_ID: u8 = 1;
+pub const MID_EXTENSION_ID: u8 = 1;
 
-pub(crate) fn select(
+pub fn select(
     offer: &DirectionalCapabilities,
 ) -> Result<(ProfileTable, RtpCapabilities), InvalidProfile> {
     offer.validate()?;
     use wire::RtpScalabilityMode::{L1t1, L1t3};
-    let mut edge = super::capabilities();
-    edge.codecs
-        .push(super::video_capability("video/vp8", CCFB, [L1t1, L1t3]));
+    let mut edge = crate::client::rtp::capabilities();
+    edge.codecs.push(crate::client::rtp::video_capability(
+        "video/vp8",
+        CCFB,
+        [L1t1, L1t3],
+    ));
     let mut profiles = Vec::new();
     let mut rtc = RtpCapabilities {
         codecs: Vec::new(),
@@ -81,7 +84,8 @@ pub(crate) fn select(
             }) else {
                 continue;
             };
-            let mut parameters = super::codec_parameters(format).map_err(|_| InvalidProfile)?;
+            let mut parameters =
+                crate::client::rtp::codec_parameters(format).map_err(|_| InvalidProfile)?;
             let repair = supported.rtx_supported
                 && codec.rtx_supported
                 && codec
@@ -170,7 +174,7 @@ fn h264_levels_are_selected_independently_in_each_direction() {
     use pulsebeam_proto::native::DirectionCapabilities;
 
     let offer = |level: u32| {
-        let mut codec = super::video_capability("video/h264", CCFB, []);
+        let mut codec = crate::client::rtp::video_capability("video/h264", CCFB, []);
         codec.format = Some(wire::CodecFormat::from(wire::codec_format::Codec::H264(
             wire::H264Parameters {
                 profile_level_id: Some(0x42e000 | level),
@@ -213,7 +217,7 @@ fn h264_levels_are_selected_independently_in_each_direction() {
     }
 }
 
-pub(crate) fn media_capabilities(table: &ProfileTable) -> wire::RtpCapabilities {
+pub fn media_capabilities(table: &ProfileTable) -> wire::RtpCapabilities {
     let mut codecs: Vec<wire::RtpCodecCapability> = Vec::new();
     let mut header_extensions = std::collections::BTreeSet::new();
     let mut rtcp_modes = std::collections::BTreeSet::new();
@@ -248,7 +252,7 @@ pub(crate) fn media_capabilities(table: &ProfileTable) -> wire::RtpCapabilities 
     }
 }
 
-pub(crate) fn resolve_media(
+pub fn resolve_media(
     profile: &RtpProfile,
     intent: &wire::ControlIntent,
     instance: &wire::NativeRtpInstance,

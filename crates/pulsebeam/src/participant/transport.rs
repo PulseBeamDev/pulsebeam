@@ -70,7 +70,7 @@ impl SdpSender {
         use pulsebeam_rtc::CodecProfile;
         match self.codec.profile {
             CodecProfile::Opaque | CodecProfile::Av1 { .. } => None,
-            codec => crate::control::rtp::packet_profile(codec),
+            codec => pulsebeam_endpoint::client::rtp::packet_profile(codec),
         }
     }
 }
@@ -779,7 +779,7 @@ impl RtcDriver {
         profile: pulsebeam_core::fabric::Profile,
     ) -> Option<(Mid, u32, pulsebeam_rtc::CodecProfile)> {
         let codec = self.rtc.rtp_egress_profile(mid.as_str(), Some(primary))?;
-        let matches = crate::control::rtp::packet_profile(codec) == Some(profile)
+        let matches = pulsebeam_endpoint::client::rtp::packet_profile(codec) == Some(profile)
             || codec
                 .independent_video(u16::MAX, u16::MAX)
                 .is_some_and(|video| video.profile() == profile);

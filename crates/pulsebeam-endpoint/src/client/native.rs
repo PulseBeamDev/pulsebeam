@@ -3,6 +3,7 @@ use pulsebeam_proto::state as wire;
 
 pub mod operation;
 pub mod replay;
+pub mod rtp;
 use pulsebeam_app::{Component, SubscriptionSelector};
 pub fn selector(
     spec: &pulsebeam_proto::state::SubscriptionSelectorSpec,

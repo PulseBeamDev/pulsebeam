@@ -6,7 +6,7 @@ use crate::track::{Track, TrackMeta};
 use pulsebeam_proto::state as wire;
 
 fn opus() -> wire::CodecFormat {
-    crate::control::rtp::capabilities().codecs[0]
+    pulsebeam_endpoint::client::rtp::capabilities().codecs[0]
         .format
         .clone()
         .unwrap()

@@ -209,7 +209,7 @@ fn subscriptions_require_resolved_filters_but_no_discovery_projection() {
             .prepare_execution(
                 &work,
                 100,
-                Some(&crate::control::rtp::capabilities()),
+                Some(&pulsebeam_endpoint::client::rtp::capabilities()),
                 |_| Some(&track),
             )
             .unwrap()

@@ -172,7 +172,8 @@ impl RtpIngress {
     /// Bind an encoding that must not deliver media without negotiated DD.
     pub(crate) fn bind_dd_encoding(binding: pulsebeam_rtc::RtpReceiveBinding<'_>) -> Option<Self> {
         let form = binding.extension_form();
-        let profile = crate::control::rtp::packet_profile(binding.primary_codec.profile?)?;
+        let profile =
+            pulsebeam_endpoint::client::rtp::packet_profile(binding.primary_codec.profile?)?;
         if !profile.is_video() {
             return None;
         }
@@ -270,7 +271,7 @@ impl RtpIngress {
         let codec = &binding.codec;
         let profile = codec
             .profile
-            .and_then(crate::control::rtp::packet_profile)
+            .and_then(pulsebeam_endpoint::client::rtp::packet_profile)
             .ok_or(BindError::Codec)?;
         if codec.channels != (profile == Profile::Opus).then_some(2)
             || if profile == Profile::Opaque {

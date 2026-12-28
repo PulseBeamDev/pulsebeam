@@ -2238,8 +2238,8 @@ impl ControllerActor {
             .authorization
             .native_expiry()
             .map_err(|_| ControllerError::AuthorizationRejected)?;
-        let capabilities = super::rtp::bootstrap_capabilities(&offer);
-        let transport = super::rtp::transport_capabilities(&capabilities)
+        let capabilities = pulsebeam_endpoint::client::webrtc::rtp::bootstrap_capabilities(&offer);
+        let transport = pulsebeam_endpoint::client::rtp::transport_capabilities(&capabilities)
             .map_err(|_| NegotiatorError::InvalidResources)?;
         self.stage_rtc(state, Default::default(), |actor, state, _, creds, at| {
             let (mut rtc, answer, mut resources) =
@@ -2273,7 +2273,7 @@ impl ControllerActor {
                         _ => ControllerError::ServiceUnavailable,
                     })?,
             );
-            let profiles = super::rtp::web::bootstrap(
+            let profiles = pulsebeam_endpoint::client::webrtc::rtp::bootstrap(
                 state.connection_id,
                 std::mem::take(&mut rtc.rtp_templates),
                 rtc.connection
@@ -2306,8 +2306,9 @@ impl ControllerActor {
         lease
             .native_expiry()
             .map_err(|_| ControllerError::AuthorizationRejected)?;
-        let (profiles, capabilities) = super::rtp::native::select(&request.capabilities)
-            .map_err(|_| NegotiatorError::InvalidResources)?;
+        let (profiles, capabilities) =
+            pulsebeam_endpoint::client::native::rtp::select(&request.capabilities)
+                .map_err(|_| NegotiatorError::InvalidResources)?;
         self.stage_rtc(state, Default::default(), |actor, state, _, creds, at| {
             let (rtc, association, control, resources) =
                 actor
@@ -2389,7 +2390,9 @@ impl ControllerActor {
                         })
                         .map(|applied| {
                             (
-                                super::rtp::native::media_capabilities(&bootstrap.profiles),
+                                pulsebeam_endpoint::client::native::rtp::media_capabilities(
+                                    &bootstrap.profiles,
+                                ),
                                 applied,
                             )
                         }),
@@ -3415,7 +3418,7 @@ mod replacement_tests {
             let mut native = StateProtocolHandler::new(
                 subscriber,
                 room,
-                Some(crate::control::rtp::capabilities()),
+                Some(pulsebeam_endpoint::client::rtp::capabilities()),
                 controller,
                 receiver_resources(),
             );
@@ -5141,7 +5144,7 @@ mod replacement_tests {
             );
             assert_eq!(
                 state["rtp_capabilities"],
-                serde_json::to_value(crate::control::rtp::capabilities()).unwrap()
+                serde_json::to_value(pulsebeam_endpoint::client::rtp::capabilities()).unwrap()
             );
             assert_eq!(state["answer"], expected_answer);
             assert_eq!(state["resources"], expected_resources);

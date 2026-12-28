@@ -2300,8 +2300,8 @@ mod rtc_clock_tests {
                         crate::control::ufrag::test_credentials(),
                         Instant::now(),
                         control.then(|| {
-                            crate::control::rtp::transport_capabilities(
-                                &crate::control::rtp::capabilities(),
+                            pulsebeam_endpoint::client::rtp::transport_capabilities(
+                                &pulsebeam_endpoint::client::rtp::capabilities(),
                             )
                             .unwrap()
                         }),

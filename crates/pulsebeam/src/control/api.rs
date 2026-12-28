@@ -1345,7 +1345,8 @@ mod tests {
             panic!("expected WebRTC");
         };
         assert_eq!(validated.as_str(), offer);
-        let capabilities = crate::control::rtp::bootstrap_capabilities(&validated);
+        let capabilities =
+            pulsebeam_endpoint::client::webrtc::rtp::bootstrap_capabilities(&validated);
         let response_body = serde_json::to_value(WebRtcResponse::new(
             &authorization,
             message.state.connection_id,

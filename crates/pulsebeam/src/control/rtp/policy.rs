@@ -1,8 +1,9 @@
-use super::{Admission, negotiated_profile, publication_binding, receiving_binding};
+use super::{Admission, publication_binding, receiving_binding};
 use crate::entity::TrackId;
 use crate::media::{Mid, Rid};
 use crate::participant::policy::{ReceiverRtpConfiguration, VideoPolicy};
 use crate::track::Track;
+use pulsebeam_endpoint::client::rtp::negotiated_profile;
 use pulsebeam_proto::state::{self as wire, resource_spec};
 use pulsebeam_rtc::MediaKind;
 
@@ -166,7 +167,9 @@ fn publication_profile(
 }
 
 fn spatial_dd_mode(mode: Option<&str>) -> bool {
-    mode.is_some_and(|mode| super::spatial_dd_modes().any(|spatial| mode == spatial.as_str()))
+    mode.is_some_and(|mode| {
+        pulsebeam_endpoint::client::rtp::spatial_dd_modes().any(|spatial| mode == spatial.as_str())
+    })
 }
 
 pub(crate) fn receiver(
@@ -327,7 +330,7 @@ mod tests {
             panic!()
         };
         audio.format = Some(wire::CodecFormat::stereo_opus());
-        let capabilities = super::super::capabilities();
+        let capabilities = pulsebeam_endpoint::client::rtp::capabilities();
         let admit = |format: wire::CodecFormat| {
             let parameters = wire::RtpParameters {
                 mid: "voice".into(),
@@ -386,7 +389,7 @@ mod tests {
 
     #[test]
     fn opaque_admission_uses_installed_facts_and_not_clock_or_label() {
-        use super::super::native;
+        use pulsebeam_endpoint::client::native::rtp as native;
         use pulsebeam_proto::native::{
             CCFB, Direction, DirectionCapabilities, DirectionalCapabilities, ExtensionForm,
             OpaqueCapability, OpaqueClock,
@@ -558,7 +561,7 @@ mod tests {
 
     #[test]
     fn h264_rejects_multiple_encodings_even_with_dd() {
-        let capabilities = super::super::capabilities();
+        let capabilities = pulsebeam_endpoint::client::rtp::capabilities();
         let publish = |encodings: usize, dd: bool| {
             let mut extensions = vec![
                 Extension::RtpHeaderExtensionMid,

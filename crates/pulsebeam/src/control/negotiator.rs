@@ -490,7 +490,7 @@ impl Negotiator {
             edge: [edge_primary, edge_repair],
             payload_type: ControlBinding::PRIMARY_PT,
             repair_payload_type: ControlBinding::REPAIR_PT,
-            mid_extension_id: super::rtp::native::MID_EXTENSION_ID,
+            mid_extension_id: pulsebeam_endpoint::client::native::rtp::MID_EXTENSION_ID,
         };
         let connection = bootstrap
             .connect_with_control(
@@ -844,7 +844,7 @@ mod tests {
 
     #[test]
     fn web_opus_template_selects_one_exact_format_in_both_directions() {
-        use crate::control::rtp;
+        use pulsebeam_endpoint::client::rtp;
         use pulsebeam_rtc::{MID_EXTENSION, MediaDirection, TWCC_EXTENSION};
         let (session, transport) = bootstrap_transport("a=group:BUNDLE v a");
         let shared = format!(
@@ -860,7 +860,8 @@ mod tests {
         };
         let accept = |sdp| {
             let validated = Negotiator::parse_webrtc_offer(sdp)?;
-            let capabilities = rtp::bootstrap_capabilities(&validated);
+            let capabilities =
+                pulsebeam_endpoint::client::webrtc::rtp::bootstrap_capabilities(&validated);
             let transport = rtp::transport_capabilities(&capabilities).unwrap();
             negotiator().answer_validated(
                 validated,
@@ -923,7 +924,7 @@ mod tests {
 
     #[test]
     fn web_av1_without_fmtp_binds_stock_parameters_and_exact_repair() {
-        use crate::control::rtp;
+        use pulsebeam_endpoint::client::rtp;
         use pulsebeam_rtc::{MID_EXTENSION, TWCC_EXTENSION};
         let (session, transport) = bootstrap_transport("a=group:BUNDLE v");
         let offer = |direction, source| {
@@ -936,8 +937,10 @@ mod tests {
         };
         let accept = |sdp| {
             let validated = Negotiator::parse_webrtc_offer(sdp)?;
-            let caps =
-                rtp::transport_capabilities(&rtp::bootstrap_capabilities(&validated)).unwrap();
+            let caps = rtp::transport_capabilities(
+                &pulsebeam_endpoint::client::webrtc::rtp::bootstrap_capabilities(&validated),
+            )
+            .unwrap();
             negotiator().answer_validated(validated, test_credentials(), Instant::now(), Some(caps))
         };
         for sdp in [
@@ -1024,8 +1027,10 @@ mod tests {
             )
         );
         let validated = Negotiator::parse_offer(offer.clone()).unwrap();
-        let capabilities = crate::control::rtp::bootstrap_capabilities(&validated);
-        let transport = crate::control::rtp::transport_capabilities(&capabilities).unwrap();
+        let capabilities =
+            pulsebeam_endpoint::client::webrtc::rtp::bootstrap_capabilities(&validated);
+        let transport =
+            pulsebeam_endpoint::client::rtp::transport_capabilities(&capabilities).unwrap();
         assert_eq!(
             transport.feedback,
             pulsebeam_rtc::PacketFeedbackKind::TransportWide

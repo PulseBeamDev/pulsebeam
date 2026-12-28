@@ -9,7 +9,7 @@ use pulsebeam_proto::{
 };
 use pulsebeam_rtc::{MediaDirection, RtpTemplate};
 
-pub(crate) fn resolve_media(
+pub fn resolve_media(
     profile: &RtpProfile,
     intent: &wire::ControlIntent,
     attached: Option<&wire::WebRtpInstance>,
@@ -82,7 +82,7 @@ pub(crate) fn resolve_media(
     })
 }
 
-pub(crate) fn resolve_sctp(
+pub fn resolve_sctp(
     profile: &RtpProfile,
     budget: std::num::NonZeroUsize,
     intent: &wire::ControlIntent,
@@ -144,8 +144,8 @@ pub(crate) fn resolve_sctp(
     })
 }
 
-pub(crate) fn bootstrap(
-    connection: crate::entity::ConnectionId,
+pub fn bootstrap(
+    connection: pulsebeam_core::identity::ConnectionId,
     templates: Vec<RtpTemplate>,
     channel_limit: usize,
 ) -> Result<WebResourceBootstrap, InvalidProfile> {
@@ -231,4 +231,38 @@ pub(crate) fn bootstrap(
     };
     bootstrap.applied_profiles()?;
     Ok(bootstrap)
+}
+
+use crate::client::rtp::{
+    capabilities, capabilities_with_opus, stock_av1_capability, transport_capabilities,
+};
+pub fn bootstrap_capabilities(offer: &pulsebeam_rtc::ValidatedOffer) -> wire::RtpCapabilities {
+    let av1 = av1_rfc8888_capabilities();
+    if transport_capabilities(&av1).is_ok_and(|caps| caps.matches_single_video_rfc8888_offer(offer))
+    {
+        av1
+    } else {
+        // Select one exact Opus envelope for both Web directions. The
+        // stereo preference is not interchangeable with stock minptime.
+        if let Some(fmtp) = offer.audio_template_fmtp() {
+            let stereo = wire::CodecFormat::stereo_opus();
+            if fmtp == stereo.parameter_map() {
+                return capabilities_with_opus(stereo);
+            }
+        }
+        capabilities()
+    }
+}
+
+fn av1_rfc8888_capabilities() -> wire::RtpCapabilities {
+    wire::RtpCapabilities {
+        codecs: vec![stock_av1_capability("ack ccfb")],
+        header_extensions: vec![
+            wire::RtpHeaderExtensionType::RtpHeaderExtensionMid.into(),
+            wire::RtpHeaderExtensionType::RtpHeaderExtensionDependencyDescriptor.into(),
+            wire::RtpHeaderExtensionType::RtpHeaderExtensionWebRtcDependencyDescriptor.into(),
+            wire::RtpHeaderExtensionType::RtpHeaderExtensionAbsoluteCaptureTime.into(),
+        ],
+        rtcp_modes: capabilities().rtcp_modes,
+    }
 }

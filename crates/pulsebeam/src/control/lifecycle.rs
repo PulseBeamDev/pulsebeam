@@ -1475,7 +1475,7 @@ mod tests {
                 Profile::Vp9 => CodecFormat::from(Codec::Vp9(Vp9Parameters {
                     profile_id: Some(0),
                 })),
-                Profile::Av1 => crate::control::rtp::capabilities()
+                Profile::Av1 => pulsebeam_endpoint::client::rtp::capabilities()
                     .codecs
                     .into_iter()
                     .filter_map(|cap| cap.format)

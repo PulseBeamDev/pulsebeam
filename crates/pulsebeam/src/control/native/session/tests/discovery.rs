@@ -47,7 +47,7 @@ fn withdrawing_discovery_preserves_the_exact_authorized_receiver() {
         .prepare_execution(
             &work,
             100,
-            Some(&crate::control::rtp::capabilities()),
+            Some(&pulsebeam_endpoint::client::rtp::capabilities()),
             |_| Some(&track),
         )
         .unwrap()

@@ -3,6 +3,7 @@ use pulsebeam_core::auth::{
 };
 
 pub mod native;
+pub mod rtp;
 pub mod timeline;
 pub mod webrtc;
 

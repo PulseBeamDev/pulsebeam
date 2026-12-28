@@ -94,7 +94,7 @@ fn opus() -> wire::CodecFormat {
 }
 
 fn capabilities() -> wire::RtpCapabilities {
-    let video = crate::control::rtp::capabilities()
+    let video = pulsebeam_endpoint::client::rtp::capabilities()
         .codecs
         .into_iter()
         .find(|codec| {
