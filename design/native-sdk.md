@@ -2,7 +2,7 @@
 
 Proposed interface contract for [#324](https://github.com/PulseBeamDev/pulsebeam/issues/324) • pre-v1 • supersedes the earlier port proposal. This is an interface specification. Acceptance requires running an external implementation. [Fabric packet rules](fabric-packet.md) and revision 01 govern the network.
 
-See [the Rust signatures](#low-level-rust-operations) and [the composition rules](#composition-without-a-graph-runtime). Treat this as a greenfield interface. Prior implementations impose no compatibility constraint.
+See [the Rust signatures](#low-level-rust-operations), [the composition rules](#composition-without-a-graph-runtime) and [the UniFFI exposure contract](#uniffi-exposure-contract). Treat this as a greenfield interface. Prior implementations impose no compatibility constraint.
 
 ## First test — can an external NetEq run unchanged?
 
@@ -158,6 +158,42 @@ A convenience publication retains its input pipe. Explicit pipes detach independ
 Validate kind at compile time and codec, clock, dependency, capacity, profile and control compatibility at attachment. Allow one producer per publication input. Prepare replacement before committing. On incompatibility preserve the old source. On success fence old work and replies. Keep identity only with verified continuity and immutable facts. Recheck current grant, budget, binding and deadline at network commit. Preserve logical intent on temporary loss. Distinguish explicit end from loss of coverage.
 
 Closing a pipe cancels only its attachment. Closing a publication releases its input. Independent capture survives. Final subscription release removes demand even with a watch active. Closing the Agent cancels all network resources. Separate bounded finish and drain from immediate cancellation. Wake all blocked owners. Expose completion without waiting for the current callback to return from inside itself.
+
+## UniFFI exposure contract
+
+Swift, Kotlin and Python MUST share the full application resource model through one thin Rust facade. Applications MUST be able to compose supported native media components through opaque handles. Processing extensibility stays in Rust. The browser uses WebRTC with the same observable resource semantics. React owns its hook lifetimes on top of the web API.
+
+### Application resources
+
+- Generate `AgentConfig`, `Agent`, `Room` and `Participant`. Connect, renew and close asynchronously. Expose typed selectors for each of Audio, Video and Data. For video these are `RoomVideo`, `ParticipantVideo`, `VideoTrack` and `RemoteVideoTrack`. Only a named room track may publish. Participant-scoped selectors can subscribe or watch.
+- For each kind generate concrete publication, subscription, receiver, watch and publication-reference types. A subscription owns a live collection. An exact reference follows one lifetime only. A watch adds no media demand. Preserve identity, allocation sharing, grant checks, coverage, paging, structured failures and cancellation across languages.
+- Generate configuration records, options, enums, typed errors, statistics, lifecycle on owning handles and cancellable `Observation` handles. Observe receivers through the subscription. Keep receiver readiness and binding internals private. Preserve complete data messages, `send(bytes)`, aggregate listeners, async reads and optional receiver-local latest bytes. An empty byte string and an uninitialized view MUST remain distinguishable.
+
+### Typed native composition
+
+| Representation | Producer | Consumer |
+| --- | --- | --- |
+| Raw video | `VideoSource` | `VideoSink` |
+| PCM audio | `AudioSource` | `AudioSink` |
+| Encoded video | `EncodedVideoSource` | `EncodedVideoSink` |
+| Encoded audio | `EncodedAudioSource` | `EncodedAudioSink` |
+
+Each handle identifies a native endpoint. The handle alone never exposes a memory pointer or a stream of foreign byte arrays. Use concrete methods for each supported pair. For example, `publish` accepts a raw source and `publishEncoded` accepts an encoded source. Keep generic dispatch inside Rust. Use default methods and distinct options methods where needed. Enforce kind and representation statically where possible, then verify the actual format, device, capabilities and lifetime before attachment. Incompatible attachment MUST leave existing work intact.
+
+A source connected to a compatible sink returns an owned `Pipe`. Retaining the pipe keeps that attachment active. Closing it releases only that attachment and fences late callbacks and feedback. A publication made from a source retains its own input pipe. Independent capture, publication, recorder and renderer lifetimes MUST remain separate. A shared encoder produces one encoded output that can feed publishing and recording independently. A stalled recording branch MUST NOT block live delivery.
+
+### Platform and release scope
+
+- Prioritize application resources, typed media handles, capture and playback for v1. Expose `Camera`, `Microphone`, `ScreenCapture`, `Speaker` and `VideoRenderer` on supported platforms. Expose `VideoEncoder`, `VideoDecoder`, `AudioEncoder`, `AudioDecoder` and `Recorder` as each is qualified. Platform availability is independent of language generation.
+- Publish a capability matrix by binding and platform covering packet, encoded, raw, device and processing access. Distinguish connecting native endpoints from reading or supplying media bytes. Omit unsupported operations or return a typed unsupported error before allocation. Never silently switch backend or transcode.
+- Keep `Push<T>`, `Pull<Q, B>`, `Writable<T>`, `PushError<T, E>`, custom Rust implementations, borrowed storage, device surfaces, buffer pools, leases, wakers, scheduling, raw RTP/RTCP, congestion control and generic feedback internal to Rust. No generated custom encoder, decoder or jitter-buffer interface. This restriction applies to the binding surface. Rust applications retain the processing interfaces.
+- Defer direct injection and extraction of media units. A future encoded input could offer `send(frame)` and an explicit reader could offer `next()`. These require separate ownership and copy rules, bounded queues, backpressure, cancellation, timestamps, error behavior and measured cost per binding. They are independent of native endpoint composition and ordinary data messages.
+
+### Execution and verification
+
+The facade MUST delegate to the same Native Agent. Export thread-safe proxies over single-owner components where necessary. Do not propagate binding constraints to processing traits. No handwritten SDK per language, second transport, negotiation loop, resource policy or protocol driver. The generated API MUST support standard pipelines without a foreign call per packet or frame. Keep buffers, feedback, scheduling and device callbacks on native paths. Dispatch application observations and data callbacks away from realtime work. Define execution context, explicit close and cancellation, including cancellation from a callback. Release callback references on teardown and fence stale completions.
+
+Verify the examples in #324 section C on each enabled binding. Exercise lifecycle parity, denial, revocation, observer cancellation and teardown. Verify type errors for wrong kinds and raw versus encoded connections where supported. Run capture, playback, watch-to-exact-subscription and data flows. For supported processing profiles prove one encode with a stalled recorder, independent detach and continued live progress. Confirm no mandatory packet or frame crossings, public low-level traits or production libwebrtc dependency in generated packages.
 
 ## Evidence required before freezing the interfaces
 
