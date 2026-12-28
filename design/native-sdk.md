@@ -1,6 +1,8 @@
 # Native SDK media interfaces
 
-Design candidate for [#324](https://github.com/PulseBeamDev/pulsebeam/issues/324) • pre-v1 • supersedes the earlier port proposal. This is an interface specification. Acceptance requires running an external implementation. [Fabric packet rules](fabric-packet.md) and revision 01 govern the network.
+Proposed interface contract for [#324](https://github.com/PulseBeamDev/pulsebeam/issues/324) • pre-v1 • supersedes the earlier port proposal. This is an interface specification. Acceptance requires running an external implementation. [Fabric packet rules](fabric-packet.md) and revision 01 govern the network.
+
+See [the Rust signatures](#low-level-rust-operations) and [the composition rules](#composition-without-a-graph-runtime). Treat this as a greenfield interface. Prior implementations impose no compatibility constraint.
 
 ## First test — can an external NetEq run unchanged?
 
@@ -27,12 +29,15 @@ Use the upstream [NetEq interface](https://webrtc.googlesource.com/src/+/refs/he
 
 **Completeness has two gates.** First prove that the public local interface can carry every operation and observation. Then verify which profiles actually supply them end to end. The current fabric packet model projects SSRC, sequence and PT and does not promise the sender's full original header. The tap promises the full admitted local view. Missing required information must cause a named unsupported capability. Do not synthesize sender facts, extend peer records or weaken admission for an adapter.
 
-## Minimal processing surface
+## Low-level Rust operations
 
-Two operations cover ownership transfer and synchronous demand into borrowed storage. They are implemented per port. A component can have any number of named ports, including several of the same type. No mandatory Source, Sink, Media, Processor, Transform, Feedback or scheduling base trait. A push producer holds a destination. A pull consumer holds a provider. A plain function or closure suffices inside a fused stage.
+Use **two transfer traits** and **one optional capability**. Name the operation at the processing boundary. Reserve `Source`, `Sink` and `Pipe` for application-facing composition roles. A camera may implement its source role by pushing into a destination. It need never support pulling. One transform may consume and produce through several independent ports, including multiple ports of the same type.
 
 ```rust
-pub enum Refusal<T, E> {
+use core::task::{Context, Poll};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PushError<T, E> {
     Full(T),
     Closed(T),
     Rejected(T, E),
@@ -40,25 +45,29 @@ pub enum Refusal<T, E> {
 
 pub trait Push<T> {
     type Error;
-    fn try_push(&mut self, item: T) -> Result<(), Refusal<T, Self::Error>>;
+    fn try_push(&mut self, item: T) -> Result<(), PushError<T, Self::Error>>;
 }
 
 pub trait Pull<Q, B: ?Sized> {
-    type Report;
+    type Output;
     type Error;
-    fn pull(&mut self, request: Q, dst: &mut B)
-        -> Result<Self::Report, Self::Error>;
+    fn pull(&mut self, request: Q, dst: &mut B) -> Result<Self::Output, Self::Error>;
+}
+
+pub trait Writable<T>: Push<T> {
+    fn poll_writable(&mut self, cx: &mut Context<'_>, item: &T) -> Poll<()>;
 }
 ```
 
-- Push transfers exactly one item on success. Failure returns the original item with no acceptance. A component that accepted then discarded a late packet reports a disposition separately. Full is transient. Only a component that owns the unaccepted item can retry it.
-- Pull makes one synchronous attempt. The report defines the initialized extent and metadata. An unavailable live audio input uses its declared concealment or silence policy. It never waits for the next packet. An offline reader can instead return a typed WouldBlock or End. Use a preallocated block or slice. A buffer lease can itself be a pushed item.
-- Both are dyn-compatible once parameters and associated types are fixed. Require Send only for objects transferred between threads and Sync only for shared access. The engine has one mutable owner. No hidden mutex, scheduler, queue, heap allocation or callback thread follows from implementing the traits.
-- A single generic call trait could encode both by putting a mutable borrow inside a lifetime-parameterized request. Keeping the borrow in Pull makes the buffer lifetime explicit and keeps ownership-on-refusal specific to Push. A third trait requires a demonstrated operation these two cannot express.
+- `Push<T>::try_push` makes one nonblocking offer. Success transfers ownership once and means local acceptance. Every `PushError<T, E>` returns the original unconsumed input. Only `Full(T)` is transient. `Closed(T)` ends this attachment. `Rejected(T, E)` states why the offered input cannot proceed. A failure after acceptance belongs on the completion path. Never invite a retry after partial commit.
+- `Pull<Q, B>::pull` makes one synchronous attempt into borrowed storage. `Output` describes the valid extent and metadata. Discard destination contents on error. A renderer must supply defined samples by its deadline, including concealment or silence. An offline reader can return WouldBlock or End.
+- `Writable<T>::poll_writable` is optional per input type. Implement it when another owner can free capacity. After Full, retain the same item and poll with a reference. One waiter per endpoint. Register the current waker and recheck atomically or use register-then-recheck. Pending requires a wake on progress or termination. Ready is advisory and reserves nothing. Retry to observe the current result, including closure. Race the wait with cancellation and expiry. Recheck authorization, size, path and deadline before commit. A permanently impossible size must be rejected.
+- Each port chooses its progress policy. A full codec may need its owner to drain output. An independent queue may wake its producer. A live tap may drop locally with a gap. Never wait for work only the blocked owner can perform. Never block urgent control behind frames. No busy polling.
+- All three traits are dyn-compatible with parameters and associated types bound. Prefer static dispatch for fixed chains. Use ordinary borrows for synchronous access and owned leases for deferred work. Require Send only for thread transfers and Sync only for shared access. These interfaces require no universal `'static` bound, allocator, async runtime, mutex, task, queue or copy. A single generic call trait obscures ownership on refusal and requires a lifetime-parameterized request for borrowed output.
 
 ### A concrete ownership check
 
-The following signatures are intended to compile together with the traits above. Domain structs here are deliberately reduced to exercise dispatch and borrowing. The table above defines the production fields.
+The following signatures compile together with the traits above. Domain structs here are deliberately reduced to exercise dispatch and borrowing. The table above defines the production fields.
 
 ```rust
 pub struct Arrival<P> { pub at_ns: u64, pub packet: P }
@@ -71,16 +80,16 @@ pub fn render<E, N>(
     pcm: &mut [i16],
 ) -> Result<Block, E>
 where
-    N: Pull<Tick, [i16], Report = Block, Error = E>,
+    N: Pull<Tick, [i16], Output = Block, Error = E>,
 {
-    let provider: &mut dyn Pull<Tick, [i16], Report = Block, Error = E> = engine;
+    let provider: &mut dyn Pull<Tick, [i16], Output = Block, Error = E> = engine;
     provider.pull(tick, pcm)
 }
 
 pub fn insert<P, E>(
     port: &mut dyn Push<Arrival<P>, Error = E>,
     packet: Arrival<P>,
-) -> Result<(), Refusal<Arrival<P>, E>> {
+) -> Result<(), PushError<Arrival<P>, E>> {
     port.try_push(packet)
 }
 ```
@@ -97,7 +106,7 @@ Implement Push for the external adapter by handing the reconstructed header, pay
 
 ## Composition without a graph runtime
 
-Use concrete typed handles for wiring. For example a push outlet attaches a destination implementing Push<T>. A pull inlet attaches a provider implementing Pull<Q, B>. A Pipe owns the successful attachment, its lifetime fence and any paired reverse path. These handles are SDK conveniences. Components can also directly own their neighbors. Two components that both only consume, both only produce or disagree on the clock need an explicit adapter.
+Use typed handles for wiring. A `Source` supplies media, a `Sink` consumes it and an owned `Pipe` connects them. A push outlet attaches a destination implementing `Push<T>`. A pull inlet attaches a provider implementing `Pull<Q, B>`. A `Pipe` owns the successful attachment, its lifetime fence and any paired reverse path. These handles are SDK conveniences. Components can also directly own their neighbors. Two components that both only consume, both only produce or disagree on the clock need an explicit adapter.
 
 | Pipeline | Driving event | Composition and control |
 | --- | --- | --- |
@@ -111,13 +120,15 @@ Use concrete typed handles for wiring. For example a push outlet attaches a dest
 
 ### Forward and reverse control
 
-Use the same transfer primitives in either direction. Give each port a concrete schema. For example a video encoder accepts Push<RawVideo> and Push<EncoderControl>, and owns an output destination for EncodedVideo. A packetizer consumes a payload ceiling and translates a target bitrate to the encoder. A packet source sees the byte budget directly. Audio playout never needs video requests.
+Use the same transfer primitives in either direction. Connect media and negotiated reverse control atomically. A video encoder can implement `Push<VideoFrame>`, optional `Writable<VideoFrame>`, `Push<BitrateTarget>` and `Push<KeyframeRequest>` independently. Its encoded output feeds a `Push<EncodedVideo>` destination. An exhausted frame slot cannot prevent a new rate or refresh action. Divide the connection estimate among publications before sending rate targets. Packetizers consume byte ceilings and forward bitrate guidance and eligible refresh requests. A packet source sees its byte budget directly.
 
 | Semantics | Storage and wake rule |
 | --- | --- |
 | State such as target bps, capture preference or packet ceiling | Keep a versioned snapshot per active branch. Seed on attach. Coalesce obsolete versions. Read before producing and wake on change even with no media. |
-| Actions such as video refresh, flush or reconfiguration | Bounded pending IDs scoped to the attachment. Explicitly reject overflow. Complete, expire, cancel or fail each. Merge equivalent refresh work while retaining the requesting branches. Only acknowledge branches that accepted the qualifying output. |
-| Backpressure | Full returns the item. For a queued adapter provide a concrete readiness handle with a race-free check, register and recheck protocol. Wake on capacity, cancellation or deadline. No polling loop and no writable obligation on a permanently synchronous component. |
+| Actions such as video refresh | Bounded pending IDs scoped to the attachment. Explicitly reject overflow. Complete, expire, cancel or fail each. Merge equivalent refresh work while retaining the requesting branches. Only acknowledge requests covered when the job started and accepted by the relevant output branch. |
+| Format, discontinuity, end | Order each boundary with its media. Drain accepted work on graceful end. |
+| Flush, revocation, cancellation | Bypass saturated queues. Fence stale completions, residual audio and replies before further output. Hardware resources remain leased until their last user and completion fence release them. |
+| Backpressure | Use `Writable<T>` only for externally driven progress. Keep congestion and local queue pressure separate. |
 | Observations | Typed snapshots or bounded event streams. A stats consumer cannot block a media or control path. Report local gaps, queue age, drops and stale work. |
 
 The adapter binds reverse controls to the exact connection, resource and attachment incarnation. Revalidate at apply time and on delayed completion. Do not retain a mutable borrow across asynchronous work. Never recursively call the producer while it is forwarding. Apply deferred controls at the next safe point. Hard cutoffs also gate the final submit or render.
@@ -125,6 +136,12 @@ The adapter binds reverse controls to the exact connection, resource and attachm
 Fan-out is a component. It owns a bounded set of destinations and forwards immutable shared units. If none accept, return the original with a reason. If any accept, consume the input once and report per-branch dispositions through a scoped report or completion path. Only a branch that retained its own unaccepted share can retry. No global retry after partial success. Limit retained units, bytes and age per branch. Drop with a gap or explicitly fail a recording that cannot keep up.
 
 For a single non-scalable rendition use the lowest active finite adapting target by default. With live targets 2 Mbps and 600 kbps plus a passive recorder, select 600 kbps. Detaching the second target restores 2 Mbps before smoothing. Its late 300 kbps notification has no effect. A passive recorder never contributes network control. A shared packet output obeys the tightest applicable payload ceiling. Separate packetizers can have distinct ceilings. Use the existing receiver preference rules for layer selection. Refuse incompatible hard constraints before activation.
+
+### Memory and timing at attachment
+
+Agree on the memory domain, layout, alignment, strides, modifiers and pool bounds. If the sides cannot share storage, require an explicit compatible adapter or reject attachment before disrupting live work. Separate device completion from logical cancellation. A passive recorder cannot hold scarce capture surfaces indefinitely.
+
+Keep sampling time, local arrival and device position distinct. Account for queue, resampler, lookahead and device delay once each. Intersect feasible presentation intervals only with valid clock mappings and uncertainty bounds. Report incompatible limits or lost anchors. The external synchronizer chooses playback policy. The audio engine consumes delay constraints.
 
 ## Agent boundary
 
@@ -143,6 +160,8 @@ Validate kind at compile time and codec, clock, dependency, capacity, profile an
 Closing a pipe cancels only its attachment. Closing a publication releases its input. Independent capture survives. Final subscription release removes demand even with a watch active. Closing the Agent cancels all network resources. Separate bounded finish and drain from immediate cancellation. Wake all blocked owners. Expose completion without waiting for the current callback to return from inside itself.
 
 ## Evidence required before freezing the interfaces
+
+The standalone Rust 1.100.1 design exercise passed 20 model tests at both optimization levels 0 and 3 with these names. Three negative compilation cases rejected a media type mismatch, an escaping borrow and simultaneous mutable owners. These results support the design only. The NetEq stand-in exercises call ordering and ownership. It supplies no codec, hardware, production runtime or interoperability evidence.
 
 - Compile the two Rust interface blocks together, then compile a downstream crate with a single-owner engine, dyn-dispatched ports, two same-type mixer inputs and independently completed hardware output. Verify wrong kinds fail to type-check. No SDK-private access, host pump or production libwebrtc dependency.
 - **Decisive NetEq comparison.** Run a pinned upstream engine directly and through an external adapter on identical deterministic packet, command and render traces. Use the same decoder, initialization, test clock and ordering. Compare insertion outcomes, exact engine input records, each 10 ms PCM block under deterministic settings, mute and metadata, playout timestamp, delay trajectory and statistics at identical reads. Compare before device conversion. Do not compare two independent codecs bit-for-bit. Record the first divergence.
