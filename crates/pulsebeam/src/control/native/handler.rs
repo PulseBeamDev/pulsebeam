@@ -10,7 +10,7 @@ use pulsebeam_proto::{
 };
 
 use super::handoff::{ControllerHandoff, Fact};
-use super::{ExecutionCommand, InputError, NativeSession, OutputError, Refusal};
+use super::{ExecutionCommand, InputError, NativeSession, OutputError};
 use crate::{
     control::{
         lifecycle::SelectorPage,
@@ -20,6 +20,7 @@ use crate::{
     entity::{ParticipantId, PublicationKey, RoomId},
     participant::policy::ResourceObservation,
 };
+use pulsebeam_endpoint::client::native::replay::Refusal;
 
 const FACT_BUDGET: usize = 32;
 const PREPARATION_BUDGET: usize = 32;

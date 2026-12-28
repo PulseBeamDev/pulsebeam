@@ -12,7 +12,7 @@ use pulsebeam_proto::state::{
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Refusal {
+pub enum Refusal {
     Generation,
     Structure,
     Stale,
@@ -23,7 +23,7 @@ pub(crate) enum Refusal {
 
 /// An asynchronous effect may complete only the exact operation that issued it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Operation {
+pub struct Operation {
     generation: NonZeroU64,
     resource: u64,
     revision: u64,
@@ -31,17 +31,17 @@ pub(super) struct Operation {
 }
 
 impl Operation {
-    pub(super) fn resource(self) -> u64 {
+    pub fn resource(self) -> u64 {
         self.resource
     }
 
-    pub(super) fn revision(self) -> u64 {
+    pub fn revision(self) -> u64 {
         self.revision
     }
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) enum Evaluation<T> {
+pub enum Evaluation<T> {
     /// No execution change. Read the current result through `Reducer::result`.
     Replay,
     Apply(Operation, T),
@@ -63,14 +63,14 @@ enum Stage {
 
 /// Entries, including terminal lifetimes, live until the physical binding
 /// closes. The fixed cap and wire budget bound retained request memory.
-pub(super) struct Reducer {
+pub struct Reducer {
     generation: NonZeroU64,
     capacity: NonZeroUsize,
     entries: BTreeMap<u64, Entry>,
 }
 
 impl Reducer {
-    pub(super) fn new(generation: NonZeroU64, capacity: NonZeroUsize) -> Self {
+    pub fn new(generation: NonZeroU64, capacity: NonZeroUsize) -> Self {
         Self {
             generation,
             capacity,
@@ -80,7 +80,7 @@ impl Reducer {
 
     /// `validate` performs read-only grant, directional profile and attachment
     /// validation. Its output is the only value submitted to the effect owner.
-    pub(super) fn evaluate<T>(
+    pub fn evaluate<T>(
         &mut self,
         request: ResourceRequest,
         validate: impl FnOnce(&ResourceRequest) -> Result<T, FailureCode>,
@@ -166,13 +166,13 @@ impl Reducer {
         Ok(effect)
     }
 
-    pub(super) fn revision(&self, resource: u64) -> Option<u64> {
+    pub fn revision(&self, resource: u64) -> Option<u64> {
         self.entries
             .get(&resource)
             .map(|entry| entry.result.revision)
     }
 
-    pub(super) fn cutoff(&self, resource: u64) -> Option<Operation> {
+    pub fn cutoff(&self, resource: u64) -> Option<Operation> {
         let entry = self.entries.get(&resource)?;
         (entry.stage == Stage::Cutting).then_some(Operation {
             generation: self.generation,
@@ -184,11 +184,7 @@ impl Reducer {
 
     /// Project an authoritative owner fact after the carrier, grant and match
     /// have been checked. The owner must serialize these facts with cutoff.
-    pub(super) fn observe(
-        &mut self,
-        operation: Operation,
-        outcome: Outcome,
-    ) -> Result<(), Refusal> {
+    pub fn observe(&mut self, operation: Operation, outcome: Outcome) -> Result<(), Refusal> {
         let Some(entry) = self.exact(operation) else {
             return Ok(());
         };
@@ -210,7 +206,7 @@ impl Reducer {
 
     /// Fence pending completion before requesting a spontaneous writer cutoff.
     /// No Gone observation is exposed until the exact writer settles.
-    pub(super) fn revoke(
+    pub fn revoke(
         &mut self,
         resource: u64,
         code: FailureCode,
@@ -232,7 +228,7 @@ impl Reducer {
         }))
     }
 
-    pub(super) fn settled(&mut self, operation: Operation) -> bool {
+    pub fn settled(&mut self, operation: Operation) -> bool {
         let Some(entry) = self.exact(operation) else {
             return false;
         };
@@ -243,11 +239,11 @@ impl Reducer {
         true
     }
 
-    pub(in crate::control::native) fn generation(&self) -> NonZeroU64 {
+    pub fn generation(&self) -> NonZeroU64 {
         self.generation
     }
 
-    pub(super) fn result(&self, resource: u64) -> Option<&ControlResult> {
+    pub fn result(&self, resource: u64) -> Option<&ControlResult> {
         let entry = self.entries.get(&resource)?;
         (entry.stage != Stage::Cutting && entry.result.outcome.is_some()).then_some(&entry.result)
     }

@@ -3678,8 +3678,10 @@ dependencies = [
  "prost 0.14.6",
  "pulsebeam-agent-core",
  "pulsebeam-agent-native",
+ "pulsebeam-app",
  "pulsebeam-clock",
  "pulsebeam-core",
+ "pulsebeam-endpoint",
  "pulsebeam-link",
  "pulsebeam-membership",
  "pulsebeam-proto",
@@ -3780,6 +3782,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulsebeam-app"
+version = "0.3.2"
+dependencies = [
+ "pulsebeam-core",
+]
+
+[[package]]
 name = "pulsebeam-auth"
 version = "0.1.0"
 dependencies = [
@@ -3851,6 +3860,16 @@ dependencies = [
  "dimpl",
  "getrandom 0.4.4",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "pulsebeam-endpoint"
+version = "0.3.2"
+dependencies = [
+ "pulsebeam-app",
+ "pulsebeam-core",
+ "pulsebeam-proto",
+ "pulsebeam-rtc",
 ]
 
 [[package]]

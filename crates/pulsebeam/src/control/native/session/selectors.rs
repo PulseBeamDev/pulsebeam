@@ -81,7 +81,7 @@ impl NativeSession {
         match selector_spec(spec) {
             Some(selector) => self
                 .connection_identity
-                .zip(SubscriptionSelector::from_wire(selector))
+                .zip(pulsebeam_endpoint::client::native::selector(selector))
                 .is_some_and(|((project, _), selector)| {
                     self.permissions.admits_selector(project, selector)
                 }),
@@ -134,7 +134,7 @@ impl NativeSession {
             }
             Some((
                 reference,
-                SubscriptionSelector::from_wire(selector_spec(spec)?)?,
+                pulsebeam_endpoint::client::native::selector(selector_spec(spec)?)?,
             ))
         })
     }
@@ -199,7 +199,7 @@ impl NativeSession {
             return self.finish_selector(reference, wire::AbsenceReason::PermissionRevoked);
         }
         let selector = selector_spec(spec)
-            .and_then(SubscriptionSelector::from_wire)
+            .and_then(pulsebeam_endpoint::client::native::selector)
             .ok_or(OutputError::InvalidObservation)?;
         let Some(page) = scan(reference, &self.permissions, selector, after) else {
             return self.finish_selector(reference, wire::AbsenceReason::PermissionRevoked);

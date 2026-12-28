@@ -1,8 +1,8 @@
-use crate::entity::{ParticipantId, RoomId, TrackId};
+use pulsebeam_core::identity::{ParticipantId, RoomId, TrackId};
 use pulsebeam_rtc::MediaKind;
 
 #[derive(Clone)]
-pub(crate) struct MediaTracks<T> {
+pub struct MediaTracks<T> {
     audio: Option<T>,
     video: Option<T>,
 }
@@ -17,7 +17,7 @@ impl<T> Default for MediaTracks<T> {
 }
 
 impl<T> MediaTracks<T> {
-    pub(super) fn get(&self, kind: MediaKind) -> Option<&T> {
+    pub fn get(&self, kind: MediaKind) -> Option<&T> {
         match kind {
             MediaKind::Audio => self.audio.as_ref(),
             MediaKind::Video => self.video.as_ref(),
@@ -25,7 +25,7 @@ impl<T> MediaTracks<T> {
         }
     }
 
-    pub(super) fn insert(&mut self, kind: MediaKind, track: T) -> Result<(), InvalidQuery> {
+    pub fn insert(&mut self, kind: MediaKind, track: T) -> Result<(), InvalidQuery> {
         let slot = match kind {
             MediaKind::Audio => &mut self.audio,
             MediaKind::Video => &mut self.video,
@@ -38,7 +38,7 @@ impl<T> MediaTracks<T> {
         Ok(())
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = (MediaKind, &T)> {
+    pub fn iter(&self) -> impl Iterator<Item = (MediaKind, &T)> {
         [MediaKind::Audio, MediaKind::Video]
             .into_iter()
             .filter_map(|kind| self.get(kind).map(|track| (kind, track)))
@@ -46,14 +46,14 @@ impl<T> MediaTracks<T> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct SourceAddress {
-    pub(super) room: RoomId,
-    pub(super) participant: ParticipantId,
-    pub(super) track: TrackId,
+pub struct SourceAddress {
+    pub room: RoomId,
+    pub participant: ParticipantId,
+    pub track: TrackId,
 }
 
 #[derive(Clone)]
-pub(crate) enum Selection {
+pub enum Selection {
     Whip(MediaTracks<TrackId>),
     Whep(MediaTracks<SourceAddress>),
 }
@@ -67,7 +67,7 @@ impl std::fmt::Debug for Selection {
     }
 }
 
-pub(crate) fn codec_format(
+pub fn codec_format(
     codec: pulsebeam_rtc::CodecInfo,
 ) -> Option<pulsebeam_proto::state::CodecFormat> {
     use pulsebeam_proto::state::{
@@ -102,7 +102,7 @@ pub(crate) fn codec_format(
     Some(CodecFormat::from(codec))
 }
 
-pub(super) fn offered_format(
+pub fn offered_format(
     codec: pulsebeam_rtc::CodecInfo,
     fmtp: std::collections::BTreeMap<String, String>,
 ) -> Option<pulsebeam_proto::state::CodecFormat> {
@@ -116,7 +116,7 @@ pub(super) fn offered_format(
     Some(format)
 }
 
-pub(super) fn codec_compatible(
+pub fn codec_compatible(
     source: &pulsebeam_proto::state::CodecFormat,
     receiving: &pulsebeam_proto::state::CodecFormat,
 ) -> bool {
@@ -138,7 +138,7 @@ pub(super) fn codec_compatible(
 }
 
 #[derive(Debug)]
-pub(super) struct InvalidQuery;
+pub struct InvalidQuery;
 
 const MAX_QUERY_PARAMETERS: usize = 3;
 const MAX_QUERY_BYTES: usize = 1024;
@@ -189,9 +189,7 @@ fn media_kind(value: &str) -> Result<MediaKind, InvalidQuery> {
     }
 }
 
-pub(super) fn whip_query(
-    query: Option<&str>,
-) -> Result<(RoomId, MediaTracks<TrackId>), InvalidQuery> {
+pub fn whip_query(query: Option<&str>) -> Result<(RoomId, MediaTracks<TrackId>), InvalidQuery> {
     let mut room = None;
     let mut tracks = MediaTracks::default();
     for parameter in parameters(query)? {
@@ -211,7 +209,7 @@ pub(super) fn whip_query(
     Ok((room.ok_or(InvalidQuery)?, tracks))
 }
 
-pub(super) fn whep_query(query: Option<&str>) -> Result<MediaTracks<SourceAddress>, InvalidQuery> {
+pub fn whep_query(query: Option<&str>) -> Result<MediaTracks<SourceAddress>, InvalidQuery> {
     let mut tracks = MediaTracks::default();
     for parameter in parameters(query)? {
         let (key, value) = parameter?;

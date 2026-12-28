@@ -740,13 +740,20 @@ async fn create_sdp_profile(
     let (room, selection) = match profile {
         SignalingProtocol::Whip => {
             let (room, names) =
-                super::sdp::whip_query(request.uri().query()).map_err(invalid_selector)?;
-            (Some(room), super::sdp::Selection::Whip(names))
+                pulsebeam_endpoint::client::webrtc::whip_query(request.uri().query())
+                    .map_err(invalid_selector)?;
+            (
+                Some(room),
+                pulsebeam_endpoint::client::webrtc::Selection::Whip(names),
+            )
         }
         SignalingProtocol::Whep => {
-            let sources =
-                super::sdp::whep_query(request.uri().query()).map_err(invalid_selector)?;
-            (None, super::sdp::Selection::Whep(sources))
+            let sources = pulsebeam_endpoint::client::webrtc::whep_query(request.uri().query())
+                .map_err(invalid_selector)?;
+            (
+                None,
+                pulsebeam_endpoint::client::webrtc::Selection::Whep(sources),
+            )
         }
         SignalingProtocol::State => {
             return Err(ApiError::BadRequest(
@@ -1449,7 +1456,7 @@ mod tests {
     fn sdp_room_query_accepts_case_preserving_names_and_decodes_once() {
         let uri: Uri = "/whip?room=%53tage_9-A".parse().unwrap();
         assert_eq!(
-            super::super::sdp::whip_query(uri.query())
+            pulsebeam_endpoint::client::webrtc::whip_query(uri.query())
                 .unwrap()
                 .0
                 .as_str(),
@@ -1457,7 +1464,7 @@ mod tests {
         );
         for invalid in ["stage.main", "stage%2Fmain", "stage%252Fmain", "caf%C3%A9"] {
             let uri: Uri = format!("/whip?room={invalid}").parse().unwrap();
-            assert!(super::super::sdp::whip_query(uri.query()).is_err());
+            assert!(pulsebeam_endpoint::client::webrtc::whip_query(uri.query()).is_err());
         }
     }
 
@@ -1854,11 +1861,11 @@ mod tests {
                     panic!("expected create command")
                 };
                 match message.selection {
-                    super::super::sdp::Selection::Whip(_) => {
+                    pulsebeam_endpoint::client::webrtc::Selection::Whip(_) => {
                         assert_eq!(profile, SignalingProtocol::Whip);
                         assert_eq!(message.state.scope().room.unwrap().as_str(), ROOM);
                     }
-                    super::super::sdp::Selection::Whep(_) => {
+                    pulsebeam_endpoint::client::webrtc::Selection::Whep(_) => {
                         assert_eq!(profile, SignalingProtocol::Whep);
                         assert!(message.state.scope().room.is_none());
                     }

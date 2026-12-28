@@ -26,7 +26,7 @@ impl SourceLookupKey {
                 room: crate::entity::RoomId::new(&address.room).ok()?,
             },
             participant: ParticipantId::new(&address.participant_id).ok()?,
-            kind: crate::control::native::track_kind(address.kind)?,
+            kind: pulsebeam_endpoint::client::native::track_kind(address.kind)?,
             track_id: TrackId::new(&address.track_id).ok()?,
         })
     }

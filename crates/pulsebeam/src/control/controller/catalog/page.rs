@@ -127,7 +127,7 @@ pub(super) fn reject(
     request: &wire::ControlCatalogRequest,
     code: wire::FailureCode,
 ) {
-    let outcome = Outcome::Failure(crate::control::native::failure(code));
+    let outcome = Outcome::Failure(pulsebeam_endpoint::client::native::failure(code));
     send_result(controller, connection, response(request, outcome));
 }
 

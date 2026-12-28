@@ -175,7 +175,7 @@ impl NativeParticipant {
     pub(in crate::participant::core) fn gone(&mut self, index: u64, code: wire::FailureCode) {
         assert_eq!(
             self.outcome(index, index),
-            Outcome::Gone(crate::control::native::failure(code))
+            Outcome::Gone(pulsebeam_endpoint::client::native::failure(code))
         );
     }
 
@@ -758,7 +758,7 @@ fn repeated_retirement_keeps_the_receipt_and_does_not_erase_a_reused_channel_ind
         assert!(matches!(
             participant.submit_resolved(1, revision, None),
             Err(crate::control::native::InputError::Resource(
-                crate::control::native::Refusal::Settling
+                pulsebeam_endpoint::client::native::replay::Refusal::Settling
             ))
         ));
         assert!(participant.native_data.publications[&resource(1)].retiring);

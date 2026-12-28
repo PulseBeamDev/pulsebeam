@@ -14,6 +14,8 @@ workspace = true
 
 
 [dependencies]
+pulsebeam-app = { path = "../pulsebeam-app" }
+pulsebeam-endpoint = { path = "../pulsebeam-endpoint" }
 rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "aws_lc_rs", "pem"], optional = true }
 async-trait = "0.1"
 chitchat.workspace = true

@@ -30,7 +30,8 @@ pub(crate) fn publication(
     rtp: Admission<'_>,
     enabled: bool,
 ) -> Result<crate::control::native::RtpPublication, wire::FailureCode> {
-    use crate::control::native::{RtpPublication, track_kind};
+    use crate::control::native::RtpPublication;
+    use pulsebeam_endpoint::client::native::track_kind;
     use wire::FailureCode::Unsupported;
     let Some(resource_spec::Declaration::Publication(publication)) = &spec.declaration else {
         return Err(Unsupported);

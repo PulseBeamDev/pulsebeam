@@ -16,7 +16,7 @@ use pulsebeam_rtc::MediaScope;
 
 use super::fabric_ingress::{ExtensionForm, extension_kind};
 
-pub mod timeline;
+use pulsebeam_endpoint::client::timeline;
 
 /// Count only proved exclusions. Missing inputs and refused writes retain
 /// their positions on every carrier.

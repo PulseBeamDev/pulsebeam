@@ -320,7 +320,7 @@ impl AdmissionCommand {
 #[derive(Debug)]
 pub struct CreateParticipant {
     pub state: ParticipantState,
-    pub(super) selection: super::sdp::Selection,
+    pub(super) selection: pulsebeam_endpoint::client::webrtc::Selection,
     pub offer: pulsebeam_rtc::ValidatedOffer,
 }
 
@@ -452,7 +452,7 @@ struct PendingMaterialization {
     transport: crate::SocketBinding,
     scope: crate::entity::ConnectionScope,
     answer: StagedAnswer,
-    whep_bindings: super::sdp::MediaTracks<super::negotiator::WhepBinding>,
+    whep_bindings: pulsebeam_endpoint::client::webrtc::MediaTracks<super::negotiator::WhepBinding>,
     owned: Option<OwnedMaterialization>,
 }
 
@@ -2314,10 +2314,15 @@ impl ControllerActor {
 
     fn resolve_whep_sources(
         &self,
-        sources: &super::sdp::MediaTracks<super::sdp::SourceAddress>,
+        sources: &pulsebeam_endpoint::client::webrtc::MediaTracks<
+            pulsebeam_endpoint::client::webrtc::SourceAddress,
+        >,
         project: crate::entity::ProjectId,
         lease: &AuthorizationLease,
-    ) -> Result<super::sdp::MediaTracks<super::negotiator::WhepBinding>, ControllerError> {
+    ) -> Result<
+        pulsebeam_endpoint::client::webrtc::MediaTracks<super::negotiator::WhepBinding>,
+        ControllerError,
+    > {
         use pulsebeam_core::auth::grants::{Action, TrackKind};
         use pulsebeam_rtc::MediaKind;
         if !sources.iter().all(|(kind, source)| {
@@ -2336,7 +2341,7 @@ impl ControllerActor {
         }) {
             return Err(ControllerError::AuthorizationRejected);
         }
-        let mut bindings = super::sdp::MediaTracks::default();
+        let mut bindings = pulsebeam_endpoint::client::webrtc::MediaTracks::default();
         for (kind, source) in sources.iter() {
             let room = ProjectRoomKey {
                 project,
@@ -2395,7 +2400,7 @@ impl ControllerActor {
         &mut self,
         message: CreateParticipant,
     ) -> Result<PendingMaterialization, ControllerError> {
-        use super::sdp::Selection;
+        use pulsebeam_endpoint::client::webrtc::Selection;
         let CreateParticipant {
             state,
             selection,
@@ -2542,11 +2547,13 @@ impl ControllerActor {
     fn stage_rtc(
         &mut self,
         state: ParticipantState,
-        whep_bindings: super::sdp::MediaTracks<super::negotiator::WhepBinding>,
+        whep_bindings: pulsebeam_endpoint::client::webrtc::MediaTracks<
+            super::negotiator::WhepBinding,
+        >,
         bootstrap: impl FnOnce(
             &mut Self,
             &ParticipantState,
-            &super::sdp::MediaTracks<super::negotiator::WhepBinding>,
+            &pulsebeam_endpoint::client::webrtc::MediaTracks<super::negotiator::WhepBinding>,
             super::ufrag::IceCredentials,
             Instant,
         ) -> Result<
@@ -3534,7 +3541,7 @@ mod replacement_tests {
         actor.service_native_connections();
         assert_eq!(
             receiver_result(endpoint).outcome.unwrap(),
-            Outcome::Gone(crate::control::native::failure(
+            Outcome::Gone(pulsebeam_endpoint::client::native::failure(
                 FailureCode::PermissionDenied
             ))
         );

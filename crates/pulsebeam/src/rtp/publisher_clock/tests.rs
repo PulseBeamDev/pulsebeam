@@ -398,11 +398,11 @@ fn anchored_pair(at: Instant, base: u32) -> PublisherClock {
 
 #[test]
 fn related_publications_keep_source_time_when_only_video_changes_parent() {
-    use crate::rtp::fabric_egress::timeline::{Input, Progress, Timeline};
     use pulsebeam_core::fabric::{
         Profile,
         canonical::{Binding as Hop, Budget, Dependencies, Original, RtpAnchor, Transmission},
     };
+    use pulsebeam_endpoint::client::timeline::{Input, Progress, Timeline};
 
     // B.3 supplies the association and source anchors, not a common hop clock.
     let at = Instant::now();

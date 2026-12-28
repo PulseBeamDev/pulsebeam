@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
   "crates/pulsebeam",
+  "crates/pulsebeam-app",
+  "crates/pulsebeam-endpoint",
   "crates/pulsebeam-cli",
   "crates/pulsebeam-auth",
   "crates/pulsebeam-core",
@@ -35,6 +37,8 @@ members = [
 # Native C++ bindings and their test world are built by explicit Bazel interop targets.
 default-members = [
   "crates/pulsebeam",
+  "crates/pulsebeam-app",
+  "crates/pulsebeam-endpoint",
   "crates/pulsebeam-cli",
   "crates/pulsebeam-auth",
   "crates/pulsebeam-core",

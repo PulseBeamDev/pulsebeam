@@ -9,7 +9,6 @@ mod permissions;
 pub(crate) mod placement;
 mod registry;
 pub(crate) mod rtp;
-pub(crate) mod sdp;
 pub(crate) mod topology;
 pub(crate) mod ufrag;
 

@@ -1,73 +1,14 @@
-use crate::entity::{ParticipantId, ProjectId, RoomId, SourceName, TrackId};
+use crate::entity::{ProjectId, RoomId, SourceName};
 use crate::track::Track;
 use pulsebeam_core::auth::grants::{Action, GrantSet, TrackKind};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Component<T> {
-    Literal(T),
-    Any,
-}
+pub(crate) use pulsebeam_app::{Component, SubscriptionSelector, grant_kind};
 
-impl<T: Copy + Eq> Component<T> {
-    pub(super) fn literal(self) -> Option<T> {
-        match self {
-            Self::Literal(value) => Some(value),
-            Self::Any => None,
-        }
-    }
-
-    pub(super) fn matches(self, actual: T) -> bool {
-        self.literal().is_none_or(|expected| expected == actual)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct SubscriptionSelector {
-    pub project: Component<ProjectId>,
-    pub room: Component<RoomId>,
-    pub participant: Component<ParticipantId>,
-    pub kind: Component<crate::entity::TrackKind>,
-    pub track: Component<TrackId>,
-}
-
-impl SubscriptionSelector {
-    pub(super) fn pattern(self) -> crate::entity::TrackPattern {
-        crate::entity::TrackPattern {
-            participant: self.participant.literal(),
-            kind: self.kind.literal(),
-            track: self.track.literal(),
-        }
-    }
-    pub(super) fn from_wire(
-        spec: &pulsebeam_proto::state::SubscriptionSelectorSpec,
-    ) -> Option<Self> {
-        fn parse<T>(value: Option<&str>) -> Option<Component<T>>
-        where
-            T: std::str::FromStr,
-        {
-            match value {
-                Some(value) => value.parse().ok().map(Component::Literal),
-                None => Some(Component::Any),
-            }
-        }
-        Some(Self {
-            project: parse(spec.project_id.as_deref())?,
-            room: parse(spec.room.as_deref())?,
-            participant: parse(spec.participant_id.as_deref())?,
-            kind: match spec.kind {
-                Some(kind) => Component::Literal(super::native::track_kind(kind)?),
-                None => Component::Any,
-            },
-            track: parse(spec.track_id.as_deref())?,
-        })
-    }
-}
-
-pub(super) fn grant_kind(kind: crate::entity::TrackKind) -> TrackKind {
-    match kind {
-        crate::entity::TrackKind::Audio => TrackKind::Audio,
-        crate::entity::TrackKind::Video => TrackKind::Video,
-        crate::entity::TrackKind::Data => TrackKind::Data,
+pub(crate) fn pattern(selector: SubscriptionSelector) -> crate::entity::TrackPattern {
+    crate::entity::TrackPattern {
+        participant: selector.participant.literal(),
+        kind: selector.kind.literal(),
+        track: selector.track.literal(),
     }
 }
 
@@ -90,23 +31,11 @@ impl ResourcePermissions {
         project: ProjectId,
         selector: SubscriptionSelector,
     ) -> bool {
-        if !selector.project.matches(project) {
-            return false;
-        }
         match self {
             Self::Denied => false,
             #[cfg(test)]
-            Self::RoomBound => true,
-            Self::Grants { grants, .. } => grants.may_match_subscription(
-                selector.room.literal().as_ref().map(RoomId::as_str),
-                selector
-                    .participant
-                    .literal()
-                    .as_ref()
-                    .map(ParticipantId::as_str),
-                selector.kind.literal().map(grant_kind),
-                selector.track.literal().as_ref().map(TrackId::as_str),
-            ),
+            Self::RoomBound => selector.project.matches(project),
+            Self::Grants { grants, .. } => selector.admitted(project, grants),
         }
     }
 
@@ -116,18 +45,15 @@ impl ResourcePermissions {
         selector: SubscriptionSelector,
         source: SourceName,
     ) -> bool {
-        // Even Any project cannot escape the connection's authority.
+        let address = source.address();
         source.room.project == project
-            && selector.project.matches(project)
-            && selector.room.matches(source.room.room)
-            && selector.pattern().matches(&source)
-            && self.allows_at_room(
-                Action::Subscribe,
-                source.room.room.as_str(),
-                Some(source.participant.as_str()),
-                Some(grant_kind(source.kind)),
-                Some(source.track_id.as_str()),
-            )
+            && selector.matches(project, address)
+            && match self {
+                Self::Denied => false,
+                #[cfg(test)]
+                Self::RoomBound => true,
+                Self::Grants { grants, .. } => address.permitted(grants, Action::Subscribe),
+            }
     }
 
     pub(super) fn allows(
@@ -240,7 +166,8 @@ impl ResourcePermissions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entity::{ProjectRoomKey, TrackRefusal, TrackScope};
+    use crate::entity::{ParticipantId, ProjectRoomKey, TrackId, TrackScope};
+    use pulsebeam_app::interest::TrackRefusal;
 
     #[test]
     fn selector_wire_components_parse_as_typed_literals_or_any() {
@@ -255,7 +182,7 @@ mod tests {
             track_id: None,
         };
         assert_eq!(
-            SubscriptionSelector::from_wire(&spec),
+            pulsebeam_endpoint::client::native::selector(&spec),
             Some(SubscriptionSelector {
                 project: Component::Literal(project),
                 room: Component::Any,
@@ -282,7 +209,7 @@ mod tests {
                 ..spec
             },
         ] {
-            assert!(SubscriptionSelector::from_wire(&malformed).is_none());
+            assert!(pulsebeam_endpoint::client::native::selector(&malformed).is_none());
         }
     }
 
@@ -387,12 +314,13 @@ mod tests {
             joined_room: None,
             grants: grants.clone(),
         }));
-        let selector =
-            SubscriptionSelector::from_wire(&pulsebeam_proto::state::SubscriptionSelectorSpec {
+        let selector = pulsebeam_endpoint::client::native::selector(
+            &pulsebeam_proto::state::SubscriptionSelectorSpec {
                 participant_id: Some("Alice".into()),
                 ..Default::default()
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         assert!(policy.borrow().admits_selector(project, selector));
         let mut router = Routing::isolated(
             vec![room.fabric_namespace(), other.fabric_namespace()],
@@ -404,8 +332,7 @@ mod tests {
             connection: crate::entity::ConnectionId::new(),
             receiver: Some(NonZeroU64::MAX.get()),
         };
-        let grant = selector
-            .pattern()
+        let grant = crate::control::permissions::pattern(selector)
             .subscribe(
                 TrackScope::Room(room),
                 None,
@@ -454,7 +381,11 @@ mod tests {
             let p = PublicationKey::Video(id);
             assert!(name.publish(p, Profile::Opus).is_none());
             assert!(name.publish(p, Profile::Vp8).is_none());
-            assert!(selector.pattern().selector(room, Some(p)).is_none());
+            assert!(
+                crate::control::permissions::pattern(selector)
+                    .selector(room, Some(p))
+                    .is_none()
+            );
             let updates = router.submit(name.publish(p, profile).unwrap()).unwrap();
             let [
                 Output::Local(Change::Available(ticket)),

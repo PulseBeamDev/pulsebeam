@@ -8,6 +8,7 @@ use pulsebeam_proto::{prelude::Message as _, state as wire};
 use pulsebeam_rtc::{CompiledRtpBinding, MediaKind};
 
 use super::rtp::policy;
+use pulsebeam_endpoint::client::native::{failure, track_kind};
 
 #[cfg(test)]
 pub(crate) mod fixture;
@@ -22,7 +23,6 @@ pub(crate) use super::permissions::ResourcePermissions;
 pub(crate) use session::track_descriptor;
 pub(crate) use session::{
     ExecutionAction, ExecutionCommand, InputError, NativeSession, OutputError, Preparation,
-    Refusal, failure,
 };
 
 pub(crate) struct ReceiverTarget {
@@ -125,15 +125,6 @@ pub(crate) struct ReceiverPolicy {
 impl ReceiverPolicy {
     pub(crate) fn decode_target(&self) -> Option<pulsebeam_core::dd::evidence::DecodeTarget> {
         self.video?.exact_target
-    }
-}
-
-pub(crate) fn track_kind(kind: i32) -> Option<TrackKind> {
-    match wire::TrackKind::try_from(kind).ok()? {
-        wire::TrackKind::Audio => Some(TrackKind::Audio),
-        wire::TrackKind::Video => Some(TrackKind::Video),
-        wire::TrackKind::Data => Some(TrackKind::Data),
-        wire::TrackKind::Unspecified => None,
     }
 }
 

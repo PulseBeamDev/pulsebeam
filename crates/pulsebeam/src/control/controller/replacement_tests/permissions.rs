@@ -92,7 +92,7 @@ fn current_room_join_is_checked_before_preparation_and_commit() {
                     connection_id: connection_id(2),
                     authorization: lease.clone(),
                 },
-                selection: crate::control::sdp::Selection::Whip(Default::default()),
+                selection: pulsebeam_endpoint::client::webrtc::Selection::Whip(Default::default()),
                 offer: Negotiator::parse_offer(publishing_offer()).unwrap()
             }),
             Err(ControllerError::AuthorizationRejected)
@@ -159,11 +159,12 @@ async fn whip_checks_all_canonical_publications_before_materialization_and_retai
     );
     let refreshed = lease.refresh_at(wall, now).unwrap();
     assert_eq!(refreshed.permissions(), lease.permissions());
-    let (_, names) =
-        crate::control::sdp::whip_query(Some("room=sdp-scope&track=video.camera&track=audio.mic"))
-            .unwrap();
+    let (_, names) = pulsebeam_endpoint::client::webrtc::whip_query(Some(
+        "room=sdp-scope&track=video.camera&track=audio.mic",
+    ))
+    .unwrap();
     let message = |lease| CreateParticipant {
-        selection: crate::control::sdp::Selection::Whip(names.clone()),
+        selection: pulsebeam_endpoint::client::webrtc::Selection::Whip(names.clone()),
         state: ParticipantState {
             connection_id: connection_id(1),
             authorization: lease,
@@ -238,7 +239,7 @@ async fn whip_checks_all_canonical_publications_before_materialization_and_retai
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_publications() {
-    use crate::control::sdp::{self, Selection};
+    use pulsebeam_endpoint::client::webrtc::{self, Selection};
     let mut actor = actor();
     let socket = SocketId::new(0);
     actor.negotiator = Negotiator::new(vec![pulsebeam_rtc::LocalCandidate::Udp(
@@ -302,7 +303,7 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
         } else {
             pulsebeam_rtc::MediaKind::Video
         };
-        let format = sdp::codec_format(
+        let format = webrtc::codec_format(
             rtc.session
                 .senders
                 .iter()
@@ -353,7 +354,7 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
                 connection_id: listener_connection,
                 authorization: AuthorizationLease::from_verified(authorization, wall, now).unwrap(),
             },
-            selection: Selection::Whep(sdp::whep_query(Some(selector)).unwrap()),
+            selection: Selection::Whep(webrtc::whep_query(Some(selector)).unwrap()),
             offer: Negotiator::parse_offer(offer.clone()).unwrap(),
         }
     };

@@ -80,9 +80,11 @@ impl Read {
                         Some(room) => TrackScope::Room(ProjectRoomKey { project, room }),
                         None => TrackScope::Project(project, namespaces),
                     };
-                    selector
-                        .pattern()
-                        .pending(scope, &grants, move |_, _| live())?
+                    crate::control::permissions::pattern(selector).pending(
+                        scope,
+                        &grants,
+                        move |_, _| live(),
+                    )?
                 };
                 Ok(grant.with_view(move |revision, records| {
                     writer.send_replace(

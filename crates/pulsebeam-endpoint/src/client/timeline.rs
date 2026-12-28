@@ -31,7 +31,7 @@ pub struct Projected {
     pub sequence: u64,
     /// DD ordering history includes accepted proposals even when RTC later
     /// replaces their unprotected queue suffix.
-    pub(super) descriptor_sequence: u64,
+    pub descriptor_sequence: u64,
     pub timestamp: u32,
     pub clock: pulsebeam_rtc::RtpClockAnchor,
 }
@@ -93,7 +93,7 @@ impl<B: Copy + Eq> Timeline<B> {
 
     /// Insert another fragment of the same input at the live frontier.
     /// Never move an already projected suffix or alias an earlier input.
-    pub(super) fn extend_packet(&mut self, input: u64) -> Result<(), Rejected> {
+    pub fn extend_packet(&mut self, input: u64) -> Result<(), Rejected> {
         let epoch = self.epoch.as_mut().ok_or(Rejected::Stale)?;
         let distance = input
             .checked_sub(epoch.input_sequence)
@@ -109,7 +109,7 @@ impl<B: Copy + Eq> Timeline<B> {
         Ok(())
     }
 
-    pub(super) fn committed_source(&self) -> Option<B> {
+    pub fn committed_source(&self) -> Option<B> {
         self.epoch.map(|epoch| epoch.source)
     }
 

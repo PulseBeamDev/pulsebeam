@@ -171,8 +171,10 @@ impl Row {
 mod datagram;
 mod incident;
 pub(in crate::control) mod page;
-mod replay;
-pub(crate) use replay::Refusal;
+use pulsebeam_endpoint::client::native::{
+    failure,
+    replay::{self, Refusal},
+};
 mod revocation;
 mod selectors;
 mod source_wait;
@@ -1679,13 +1681,6 @@ pub(crate) fn track_descriptor(track: &crate::track::Track) -> Option<wire::Trac
         track_id: track.meta().track_id?.to_string(),
         kind: Some(kind),
     })
-}
-
-pub(crate) fn failure(code: wire::FailureCode) -> wire::Failure {
-    wire::Failure {
-        code: code as i32,
-        diagnostic: String::new(),
-    }
 }
 
 fn confirmed_bytes(value: &wire::ConfirmedState) -> usize {

@@ -682,7 +682,8 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
     let mut tx = Endpoint::new(Direction::SendOnly, input);
     let mut rx = Endpoint::new(Direction::RecvOnly, output);
     use crate::participant::direct_rtp::{admit_channel, whole};
-    use crate::rtp::fabric_egress::{Projection, timeline::Timeline};
+    use crate::rtp::fabric_egress::Projection;
+    use pulsebeam_endpoint::client::timeline::Timeline;
     let mut projection = Projection::new(Timeline::new(u16::MAX, 1_500, 90_000, 64).unwrap());
     let incoming = tx.connect(input);
     let outgoing = rx.connect(output);

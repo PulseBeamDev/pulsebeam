@@ -848,9 +848,9 @@ impl Connection {
     fn output_timeline(
         &self,
         clock_rate: u32,
-    ) -> Option<crate::rtp::fabric_egress::timeline::Timeline<pulsebeam_rtc::MediaScope>> {
+    ) -> Option<pulsebeam_endpoint::client::timeline::Timeline<pulsebeam_rtc::MediaScope>> {
         let [.., a, b, c, d, e, f] = *self.connection_id.as_bytes();
-        crate::rtp::fabric_egress::timeline::Timeline::new(
+        pulsebeam_endpoint::client::timeline::Timeline::new(
             u16::from_be_bytes([a, b]),
             u32::from_be_bytes([c, d, e, f]),
             clock_rate,
@@ -2086,7 +2086,7 @@ impl Connection {
                 .publish_audio
                 .as_deref()
                 .cloned()
-                .or_else(|| crate::control::sdp::codec_format(selected.codec));
+                .or_else(|| pulsebeam_endpoint::client::webrtc::codec_format(selected.codec));
             if let Some(layers) = layers {
                 let mut track = track::new_layered_encodings(meta, None, layers);
                 if let Track::Video(video) = &mut track.1 {

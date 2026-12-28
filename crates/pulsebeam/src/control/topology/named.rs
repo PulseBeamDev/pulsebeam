@@ -153,7 +153,7 @@ impl NamedSources {
                 track,
             };
             last = Some(name);
-            if pattern.matches(&name.in_project(project)) {
+            if pattern.matches(name.in_project(project).address()) {
                 visit(name);
             }
         }

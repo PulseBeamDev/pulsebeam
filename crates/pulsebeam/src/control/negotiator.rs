@@ -111,7 +111,7 @@ impl NegotiatedResources {
     pub(crate) fn name_whip_tracks(
         &mut self,
         session: &SessionInfo,
-        overrides: &super::sdp::MediaTracks<crate::entity::TrackId>,
+        overrides: &pulsebeam_endpoint::client::webrtc::MediaTracks<crate::entity::TrackId>,
     ) -> Result<(), NegotiatorError> {
         if self.media.is_empty()
             || overrides
@@ -156,7 +156,7 @@ impl NegotiatedResources {
 
     pub(super) fn bind_whep(
         &mut self,
-        bindings: &super::sdp::MediaTracks<WhepBinding>,
+        bindings: &pulsebeam_endpoint::client::webrtc::MediaTracks<WhepBinding>,
     ) -> Result<(), NegotiatorError> {
         if self.media.is_empty() || bindings.iter().count() != self.media.len() {
             return Err(NegotiatorError::InvalidResources);
@@ -271,7 +271,7 @@ impl Negotiator {
             crate::track::Track::Video(_) => MediaKind::Video,
             crate::track::Track::Data(_) => return Err(NegotiatorError::InvalidResources.into()),
         };
-        let mut bindings = super::sdp::MediaTracks::default();
+        let mut bindings = pulsebeam_endpoint::client::webrtc::MediaTracks::default();
         bindings
             .insert(
                 kind,
@@ -292,12 +292,12 @@ impl Negotiator {
         offer: ValidatedOffer,
         creds: IceCredentials,
         at: Instant,
-        bindings: &super::sdp::MediaTracks<WhepBinding>,
+        bindings: &pulsebeam_endpoint::client::webrtc::MediaTracks<WhepBinding>,
         resolve: impl Fn(&WhepBinding) -> Option<&'a crate::track::Track>,
     ) -> Result<(AcceptedConnection, String, NegotiatedResources), super::controller::ControllerError>
     {
         use super::controller::ControllerError;
-        let mut formats = super::sdp::MediaTracks::default();
+        let mut formats = pulsebeam_endpoint::client::webrtc::MediaTracks::default();
         let mut video = None;
         for (kind, binding) in bindings.iter() {
             let track = resolve(binding).ok_or(ControllerError::SourceUnavailable)?;
@@ -315,12 +315,13 @@ impl Negotiator {
                 .map_err(|_| NegotiatorError::InvalidResources)?;
         }
         let offer = offer.with_single_codec(move |codec, fmtp| {
-            let Some(receiving) = super::sdp::offered_format(codec, fmtp) else {
+            let Some(receiving) = pulsebeam_endpoint::client::webrtc::offered_format(codec, fmtp)
+            else {
                 return false;
             };
-            formats
-                .get(codec.profile.kind())
-                .is_some_and(|format| super::sdp::codec_compatible(format, &receiving))
+            formats.get(codec.profile.kind()).is_some_and(|format| {
+                pulsebeam_endpoint::client::webrtc::codec_compatible(format, &receiving)
+            })
         });
         let (rtc, answer, mut resources) = match self.answer_validated(offer, creds, at, None) {
             Err(NegotiatorError::Rtc(AcceptError::NoMatchingCodec)) => {
@@ -354,7 +355,9 @@ impl Negotiator {
                 .iter()
                 .any(|media| Direction::from(media.direction) == Direction::RecvOnly);
         let offer = if publishing {
-            offer.with_single_codec(|codec, fmtp| super::sdp::offered_format(codec, fmtp).is_some())
+            offer.with_single_codec(|codec, fmtp| {
+                pulsebeam_endpoint::client::webrtc::offered_format(codec, fmtp).is_some()
+            })
         } else {
             offer
         };
@@ -390,7 +393,7 @@ impl Negotiator {
                 let fmtp = offer
                     .codec_fmtp(media.media_index, codec.payload_type)
                     .map_err(NegotiatorError::from_accept)?;
-                let format = super::sdp::offered_format(*codec, fmtp)
+                let format = pulsebeam_endpoint::client::webrtc::offered_format(*codec, fmtp)
                     .ok_or(NegotiatorError::InvalidResources)?;
                 media.publish_audio = Some(Box::new(format));
             }

@@ -13,7 +13,7 @@ use crate::{
     entity::PublicationKey,
     fabric::{Delivery, InstallState, Match, Sink, Subscriber},
     media::Mid,
-    rtp::fabric_egress::{AdmissionError, OutputEvidence, Projection, timeline},
+    rtp::fabric_egress::{AdmissionError, OutputEvidence, Projection},
 };
 
 use super::downstream::VideoOutput;
@@ -457,7 +457,7 @@ pub(super) fn admit_channel(
     projection.admit(
         now.into(),
         timeline_source,
-        timeline::Progress::Sctp,
+        pulsebeam_endpoint::client::timeline::Progress::Sctp,
         image.header().timestamp,
         &evidence,
         |layout| {
