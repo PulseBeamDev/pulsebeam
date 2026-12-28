@@ -11,7 +11,7 @@ rust_library(
     srcs = ["src/lib.rs", "src/h264_fixture.rs"],
     edition = "2024",
     deps = ["//crates/pulsebeam-libwebrtc-sys:pulsebeam-webrtc-sys"],
-    visibility = ["//crates/pulsebeam:__pkg__", "//crates/pulsebeam-rtc:__pkg__", "//crates/pulsebeam-simulator:__pkg__"],
+    visibility = ["//agents/pulsebeam-agent-web:__pkg__", "//crates/pulsebeam:__pkg__", "//crates/pulsebeam-rtc:__pkg__", "//crates/pulsebeam-simulator:__pkg__"],
 )
 
 rust_test(
@@ -47,9 +47,15 @@ rust_test(
     # ControlledWorld exclusively owns process-global clock and randomness hooks.
     args = ["--test-threads=1"],
     crate_root = "tests/interop.rs",
-    srcs = ["tests/interop.rs", "tests/sdpless.rs"],
+    srcs = ["tests/interop.rs", "tests/sdpless.rs", "tests/staggered.rs"],
     edition = "2024",
-    deps = [":pulsebeam-rtc-simulation", "//crates/pulsebeam-libwebrtc-sys:pulsebeam-webrtc-sys", "//crates/pulsebeam-rtc:pulsebeam-rtc", "//agents/pulsebeam-agent-core:pulsebeam-agent-core"],
+    deps = [
+        ":pulsebeam-rtc-simulation",
+        "//agents/pulsebeam-agent-core",
+        "//crates/pulsebeam-core",
+        "//crates/pulsebeam-libwebrtc-sys:pulsebeam-webrtc-sys",
+        "//crates/pulsebeam-rtc",
+    ],
 )
 
 rust_clippy_test(name = "clippy", targets = [":pulsebeam-rtc-simulation", ":h264_fixture", ":packet_bridge", ":scream_differential", ":interop"])

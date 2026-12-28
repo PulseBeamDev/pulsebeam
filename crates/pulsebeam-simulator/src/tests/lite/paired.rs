@@ -10,6 +10,10 @@ const COUNT: u32 = 37;
 const LOST: u32 = 10;
 const CADENCE: Duration = Duration::from_millis(20);
 
+fn block_ticks(rate: u32) -> u32 {
+    rate / 50
+}
+
 fn samples(index: u32) -> Samples {
     // The first delta encodes 03 00 (invalid Opus frame count). Offset bytes
     // 8..10 are nonzero even in the first block, not a topic record start.
@@ -45,15 +49,15 @@ pub(in crate::tests) struct Wire {
 
 impl Wire {
     // A short capture of a single source primary, not a relay's projected sequence.
-    pub(in crate::tests) fn source_ticks(&self, position: u64) -> Option<u32> {
+    pub(in crate::tests) fn source_sample(&self, position: u64) -> Option<(u32, bool)> {
         let [(_, first)] = self.streams.as_slice() else {
             return None;
         };
         let [lo, hi, ..] = position.to_le_bytes();
         let offset = u16::from_le_bytes([lo, hi]).wrapping_sub(*first);
-        let mut matches = self.writes.iter().filter(|write| write.2 == offset);
-        let ticks = matches.next()?.3;
-        matches.next().is_none().then_some(ticks)
+        let &(_, _, sequence, ticks, marker, _) = self.writes.get(usize::from(offset))?;
+        (sequence == offset && self.writes.len() <= 65_536)
+            .then_some((self.origin?.wrapping_add(ticks), marker))
     }
 
     pub(in crate::tests) fn record(&mut self, bytes: &[u8]) {
@@ -252,15 +256,16 @@ impl Trace {
         Ok(())
     }
 
-    fn clock(&self) -> Result<(Instant, Instant, u64, u32)> {
+    fn clock(&self, rate: u32) -> Result<(Instant, Instant, u64)> {
         let [(first, ntp, ts), (last, end, stamp), ..] = self.reports[..] else {
             anyhow::bail!("missing sender reports")
         };
         let elapsed = end.checked_sub(ntp).context("backwards sender clock")?;
-        let ticks = (u128::from(elapsed) * 48_000) >> 32;
+        let rate = u128::from(rate);
+        let ticks = (u128::from(elapsed) * rate) >> 32;
         let delta = stamp.wrapping_sub(ts);
-        ensure!(ticks.abs_diff(48_000) <= 48 && ticks.abs_diff(u128::from(delta)) <= 1);
-        Ok((first, last, elapsed, delta))
+        ensure!(ticks.abs_diff(rate) <= rate / 1000 && ticks.abs_diff(u128::from(delta)) <= 1);
+        Ok((first, last, elapsed))
     }
 }
 
@@ -270,6 +275,7 @@ struct Pair {
     scopes: [MediaScope; 2],
     ssrcs: [u32; 2],
     ids: [String; 2],
+    rates: [u32; 2],
 }
 
 impl Pair {
@@ -277,6 +283,7 @@ impl Pair {
         client: &mut Client,
         stock: LiteResource,
         custom: LiteResource,
+        custom_rate: u32,
         budget: Duration,
     ) -> Result<Self> {
         let (left, stock_id, primary) = installed_within(client, &stock, budget).await?;
@@ -291,7 +298,7 @@ impl Pair {
         let b = &samples.rtp.codec.parameters;
         ensure!(
             a.clock_rate == 48_000
-                && b.clock_rate == a.clock_rate
+                && b.clock_rate == custom_rate
                 && a.feedback == b.feedback
                 && opus.instance.repair.is_none()
                 && samples.instance.repair.is_none()
@@ -300,13 +307,14 @@ impl Pair {
             scopes: [left, right],
             ssrcs: [primary, other],
             ids: [stock_id, custom_id],
+            rates: [a.clock_rate, b.clock_rate],
         })
     }
 
     fn submit(&self, tx: &mut Client, index: u32, offset: u32) -> Result<()> {
-        for (scope, custom) in self.scopes.into_iter().zip([false, true]) {
-            let mut packet = audio_packet(index, custom);
-            packet.timestamp += offset * 960;
+        for (lane, scope) in self.scopes.into_iter().enumerate() {
+            let mut packet = audio_packet(index, lane == 1);
+            packet.timestamp = (index + offset) * block_ticks(self.rates[lane]);
             tx.bindings_mut()?
                 .sender(scope)
                 .submit(Instant::now().into(), packet)?;
@@ -368,29 +376,45 @@ async fn exchange(path: Path, publisher: &str, viewer: &str, check_raw: bool) ->
     };
     publishing.publications.push(super::audio("voice"));
     reading.audio.selected.push(select("voice"));
+    // PT 98 has a fixed 90 kHz Fabric clock. The local pair also exercises
+    // the 48 kHz endpoint-only format without exporting it to the WAN.
+    let regional = !path.peers.is_empty();
+    let clock = if regional {
+        OpaqueClock::Khz90
+    } else {
+        OpaqueClock::Khz48
+    };
+    let custom_rate = u32::from(clock);
     let (opaque, selected) = packet_client::packet_track(
         &mut publishing,
         &mut reading,
         select("delta"),
-        OpaqueClock::Khz48,
+        clock,
         OpaqueRequirements {
             service: OpaqueService::LowDelay,
             ..Default::default()
         },
     );
-    let mut tx = join_at(
+    // Match Opus feedback so the induced loss tests both playout deadlines,
+    // rather than comparing one unrepaired stream to a repaired stream.
+    let mut offer = Client::offer(pulsebeam_proto::state::CodecFormat::stock_h264());
+    for capability in offer.opaque.iter_mut().filter(|c| c.clock_rate == clock) {
+        capability.rtx_supported = false;
+        capability.feedback.retain(|item| item == "ack ccfb");
+    }
+    let mut tx = join_with_offer(
         source.placement,
         path.client,
         publisher,
-        "video/h264",
+        offer.clone(),
         Forwarding::Whole,
         publishing.clone(),
     )
     .await?;
     ensure!(tx.bootstrap_peer == Some(source.edge));
     let stock = LiteResource::MediaPublication(MediaSlot::LocalAudio("voice".into()));
-    let sources = Pair::install(&mut tx, stock, opaque, Duration::from_secs(2)).await?;
-    let regional = !path.peers.is_empty();
+    let sources =
+        Pair::install(&mut tx, stock, opaque, custom_rate, Duration::from_secs(2)).await?;
     let mut offset = 0;
     // A live source anchors the regional windows before there is viewer demand.
     let mut rate = false;
@@ -410,11 +434,11 @@ async fn exchange(path: Path, publisher: &str, viewer: &str, check_raw: bool) ->
         }
     };
     let receive = async {
-        let mut rx = join_at(
+        let mut rx = join_with_offer(
             sink.placement,
             path.client,
             viewer,
-            "video/h264",
+            offer,
             Forwarding::Whole,
             reading.clone(),
         )
@@ -422,7 +446,7 @@ async fn exchange(path: Path, publisher: &str, viewer: &str, check_raw: bool) ->
         ensure!(rx.bootstrap_peer == Some(sink.edge));
         let audio = LiteResource::AudioSubscription(sources.ids[0].clone());
         let budget = Duration::from_secs(if regional { 6 } else { 2 });
-        let sinks = Pair::install(&mut rx, audio, selected, budget).await?;
+        let sinks = Pair::install(&mut rx, audio, selected, custom_rate, budget).await?;
         if regional {
             let mut seen = [false; 2];
             while seen.contains(&false) {
@@ -588,8 +612,12 @@ async fn compare_audio(
                     .get_or_insert((packet.position, packet.header.timestamp));
                 let index = trace.position(packet.position)?;
                 ensure!(
-                    packet.header.timestamp == ts.wrapping_add(index * 960)
-                        && packet.header.marker == (index == 0)
+                    packet.header.timestamp
+                        == ts.wrapping_add(index * block_ticks(sinks.rates[lane]))
+                        && packet.header.marker == (index == 0 || sinks.rates[lane] == 90_000),
+                    "lane {lane} block {index}: delta {} marker {}",
+                    packet.header.timestamp.wrapping_sub(ts),
+                    packet.header.marker
                 );
                 trace.arrivals.push((packet.arrival.into(), index));
                 ensure!(matches!(
@@ -690,30 +718,33 @@ async fn compare_audio(
                 "missing receiver progress: {rr:?}"
             );
         }
-        if hop < path.endpoints.len() {
-            assert_eq!(stock.writes, custom.writes, "client hop {hop}");
-        } else {
-            // Both carry 32 bytes of samples. The canonical primary costs
-            // 40 protected bytes; DATA also carries the 12-byte client header.
-            // Its marker ends a datagram and its admission clock is 90 kHz.
-            assert_eq!(stock.writes.len(), custom.writes.len());
-            for (index, (&opus, &data)) in stock.writes.iter().zip(&custom.writes).enumerate() {
-                let n = u16::try_from(index)?;
-                let i = u32::from(n);
-                assert_eq!(opus, (opus.0, 72, n, i * 960, i == 0, 0), "hop {hop}");
-                assert_eq!(data, (opus.0, 84, n, i * 1800, true, 0), "hop {hop}");
+        assert_eq!(stock.writes.len(), COUNT as usize, "hop {hop}");
+        assert_eq!(custom.writes.len(), COUNT as usize, "hop {hop}");
+        for (index, (a, b)) in stock.writes.into_iter().zip(custom.writes).enumerate() {
+            let [stock, custom] =
+                [a, b].map(|(at, bytes, seq, _, _, stream)| (at, bytes, seq, stream));
+            // The WAN datagram contains a complete client RTP message.
+            let inner_header = if hop < path.endpoints.len() { 0 } else { 12 };
+            assert_eq!(
+                (stock.0, stock.1 + inner_header, stock.2, stock.3),
+                custom,
+                "hop {hop}"
+            );
+            for ((_, _, seq, ticks, marker, _), rate) in [a, b].into_iter().zip(sources.rates) {
+                assert_eq!(usize::from(seq), index, "hop {hop}");
+                assert_eq!(ticks, u32::from(seq) * block_ticks(rate), "hop {hop}");
+                assert_eq!(
+                    marker,
+                    seq == 0 || (hop != 0 && rate == 90_000),
+                    "hop {hop}"
+                );
             }
         }
-        ensure!(
-            stock.writes.len() == COUNT as usize,
-            "hop {hop}: {} writes",
-            stock.writes.len()
-        );
     }
     let [stock, custom] = traces;
     assert_eq!(stock.arrivals, custom.arrivals);
     assert_eq!(stock.release, custom.release);
-    assert_eq!(stock.clock()?, custom.clock()?);
+    assert_eq!(stock.clock(sinks.rates[0])?, custom.clock(sinks.rates[1])?);
     ensure!(
         stock
             .release

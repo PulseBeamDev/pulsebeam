@@ -3887,11 +3887,14 @@ dependencies = [
  "futures-channel",
  "js-sys",
  "log",
+ "openh264",
+ "opus",
  "pulsebeam",
  "pulsebeam-agent-core",
  "pulsebeam-agent-lite",
  "pulsebeam-core",
  "pulsebeam-proto",
+ "pulsebeam-rtc-simulation",
  "pulsebeam-runtime",
  "pulsebeam-server",
  "pulsebeam-testdata",
@@ -4065,6 +4068,7 @@ version = "0.0.0"
 dependencies = [
  "pulsebeam-agent-core",
  "pulsebeam-cc",
+ "pulsebeam-core",
  "pulsebeam-rtc",
  "pulsebeam-webrtc-sys",
 ]

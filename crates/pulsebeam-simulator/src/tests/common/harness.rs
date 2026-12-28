@@ -1556,6 +1556,7 @@ impl ParticipantHandle {
 // ── Participant task ────────────────────────────────────────────────────────
 
 struct ParticipantTask {
+    h264_level_4: bool,
     ip: IpAddr,
     server_ip: IpAddr,
     config: Participant,
@@ -1571,6 +1572,7 @@ async fn run_participant(
     mut cmd_rx: mpsc::Receiver<ParticipantCmd>,
 ) -> anyhow::Result<()> {
     let ParticipantTask {
+        h264_level_4,
         ip,
         server_ip,
         config,
@@ -1595,6 +1597,7 @@ async fn run_participant(
         } else {
             SimClientBuilder::bind(ip, server_ip).await?
         }
+        .with_h264_level_4(h264_level_4)
         .with_participant_id(config.external_id)
         .with_bootstrap_hold(shared.bootstrap_hold.clone())
         .with_quality_references(shared.quality_references.clone())
@@ -6538,6 +6541,9 @@ impl LocalNodeSim {
         }
 
         for room in &self.rooms {
+            // The screen corpus carries a level 4.0 SPS. Provision the whole
+            // room up front, including viewers which join before the screen.
+            let h264_level_4 = room.participants.iter().any(|peer| peer.vbr.is_some());
             for participant in &room.participants {
                 let ip = name_to_ip[participant.name];
                 pulsebeam_runtime::net::shaper::set_gro_window(ip, self.link.gro_window);
@@ -6611,6 +6617,7 @@ impl LocalNodeSim {
 
                 assert!(passive_tcp_deadline.is_none() || participant.starts_disconnected);
                 let task = ParticipantTask {
+                    h264_level_4,
                     ip,
                     server_ip,
                     config: participant.clone(),

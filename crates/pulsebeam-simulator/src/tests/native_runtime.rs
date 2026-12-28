@@ -1346,6 +1346,9 @@ fn mixed_codec_slots(default_seed: u64) {
             anyhow::ensure!(Some(broad_entry.publication_id.as_str()) == h264.admission.publication_id.as_deref());
             let broad_camera = broad_entry.track.frames()?;
             let narrow_camera = narrow_entry.track.frames()?;
+            let broad_screen_entry = broad_entries.iter().find(|source| source.track_id == "screen").context("screen in wildcard set")?;
+            anyhow::ensure!(Some(broad_screen_entry.publication_id.as_str()) == av1.admission.publication_id.as_deref());
+            let broad_screen = broad_screen_entry.track.frames()?;
             camera.ready().await?;
             let screen_generation = compatible_session.generation.context("screen viewer generation")?.get();
             let camera_generation = late_session.generation.context("camera viewer generation")?.get();
@@ -1373,6 +1376,8 @@ fn mixed_codec_slots(default_seed: u64) {
             anyhow::ensure!(first_screen.receiver != first_wildcard.receiver);
             let first_narrow = mixed_decode(|| narrow_camera.next(), screen_generation, (320, 180), 0).await?;
             anyhow::ensure!(first_narrow == first_wildcard);
+            let shared_screen = mixed_decode(|| broad_screen.next(), screen_generation, (640, 360), 0).await?;
+            anyhow::ensure!(shared_screen == first_screen, "exact and wildcard created separate receivers");
             narrow.close();
             tokio::time::timeout(Duration::from_secs(2), async {
                 while narrow_camera.next().await?.is_some() {}
@@ -1401,6 +1406,11 @@ fn mixed_codec_slots(default_seed: u64) {
                 while broad_camera.next().await?.is_some() {}
                 anyhow::Ok(())
             }).await.context("last collection withdraws its camera output")??;
+            // Only the camera lost its last match. Require new content on the
+            // same exact screen receiver, not a buffered pre-release picture.
+            phase.set(0);
+            let remaining = mixed_decode(|| screen_frames.next(), screen_generation, (640, 360), 0).await?;
+            anyhow::ensure!(remaining == first_screen, "wildcard release replaced the exact receiver");
             anyhow::Ok((rejected_screen, updates))
             };
             let (_screen_subscription, updates) = tokio::select! { result = pump => result, result = scenario => result }?;

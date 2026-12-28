@@ -3,7 +3,7 @@
 load("@crates//:defs.bzl", "aliases", "crate_deps", "crate_edition")
 load("@rules_rust//rust:defs.bzl", "rust_test")
 
-def browser_test(name, source, assets, env, contracts = [], live = False, features = []):
+def browser_test(name, source, assets, env, contracts = [], live = False, features = [], host_crates = []):
     rust_test(
         name = name,
         crate_root = source,
@@ -14,17 +14,18 @@ def browser_test(name, source, assets, env, contracts = [], live = False, featur
         rustc_env_files = [":cargo_env"],
         lint_config = ":lints",
         aliases = aliases(normal = True, normal_dev = True, proc_macro = True, proc_macro_dev = True) | ({"//agents/pulsebeam-agent-core:pulsebeam-agent-core": "agent_core"} if live else {}),
-        deps = crate_deps(["serde", "serde_json", "thirtyfour", "tokio"]) + [
+        deps = crate_deps(["serde", "serde_json", "thirtyfour", "tokio"] + host_crates) + [
             "//crates/pulsebeam-core:pulsebeam-core",
-            "//crates/pulsebeam-proto:pulsebeam-proto",
             "//server/rust:pulsebeam-server",
         ] + ([
             "//agents/pulsebeam-agent-core:pulsebeam-agent-core",
             "//agents/pulsebeam-agent-lite",
             "//agents/pulsebeam-agent-lite:packet_client",
+            "//crates/pulsebeam-proto:pulsebeam-proto-json",
             "//crates/pulsebeam:lite_fixture",
             "//crates/pulsebeam:pulsebeam",
             "//crates/pulsebeam-runtime:pulsebeam-runtime",
+            "//crates/pulsebeam-rtc/simulation:pulsebeam-rtc-simulation",
             "//crates/pulsebeam-testdata",
         ] if live else []),
         data = assets + [

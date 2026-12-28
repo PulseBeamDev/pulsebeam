@@ -73,6 +73,11 @@ fn lite_h264_exchanges_with_webrtc_encoded_endpoints() {
 }
 
 #[test]
+fn lite_level_four_screen_decodes_across_workers() {
+    run_media_witness(|_| Scenario::ScreenH264);
+}
+
+#[test]
 fn lite_h264_same_worker() {
     run_media_witness(|host| Scenario::MixedH264 {
         host,
@@ -704,6 +709,7 @@ enum Scenario {
         host: std::net::IpAddr,
     },
     DescriptorH264,
+    ScreenH264,
     SpatialVp9 {
         target: u32,
     },
@@ -804,6 +810,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
     let workers = if matches!(
         scenario,
         Scenario::Topics { .. }
+            | Scenario::ScreenH264
             | Scenario::PairedAudio
             | Scenario::PairedVideo(..)
             | Scenario::MixedOpus { .. }
@@ -837,7 +844,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
                 None
             };
             let screen = if matches!(companion, SpatialCompanion::Screen) {
-                Some(dd_video::publish(whole_video::Endpoint{placement:address,edge},edge.ip(),&subscriber_token,SCREEN_TRACK,"video/h264",pulsebeam_agent_lite::bindings::Forwarding::Whole).await?)
+                Some(dd_video::publish(whole_video::Endpoint{placement:address,edge},edge.ip(),&subscriber_token,SCREEN_TRACK,whole_video::screen_format(),pulsebeam_agent_lite::bindings::Forwarding::Whole).await?)
             } else {
                 None
             };
@@ -867,6 +874,9 @@ async fn witness(scenario: Scenario) -> Result<()> {
                 super::lite::paired::Path::local(address, edge), &credential, &subscriber_token, dd_video::paired::SourceCase::Local(custom),
             ).await?;
             return completed.send(trace).map_err(|_| anyhow::anyhow!("video comparator closed"));
+        }
+        if let Scenario::ScreenH264 = scenario {
+            return whole_video::level_four_screen(address, edge, &credential, &subscriber_token).await;
         }
         if let Scenario::WholeVideo(capture) = scenario {
             let endpoint = whole_video::Endpoint { placement: address, edge };

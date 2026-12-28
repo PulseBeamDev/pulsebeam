@@ -256,15 +256,145 @@ pub(in crate::tests) async fn prove_whole_video(
     .with_context(|| format!("remote {name} encoded receive timed out"))?
 }
 
+pub(super) fn screen_format() -> pulsebeam_proto::state::CodecFormat {
+    use pulsebeam_proto::state::{CodecFormat, H264Parameters, codec_format};
+
+    // screen_f_vbr.h264 carries a Constrained Baseline level 4.0 SPS (42c028).
+    CodecFormat::from(codec_format::Codec::H264(H264Parameters {
+        profile_level_id: Some(0x42e028),
+        level_asymmetry_allowed: Some(true),
+    }))
+}
+
+pub(super) async fn level_four_screen(
+    address: SocketAddr,
+    edge: SocketAddr,
+    publisher_token: &str,
+    viewer_token: &str,
+) -> Result<()> {
+    use super::SCREEN_TRACK;
+    use lite_fixture::Client;
+    let format = screen_format();
+    let offer = Client::offer(format.clone());
+    let (mut sender, super::dd_video::Source { id, scope: source }) = super::dd_video::publish(
+        Endpoint {
+            placement: address,
+            edge,
+        },
+        edge.ip(),
+        publisher_token,
+        SCREEN_TRACK,
+        format.clone(),
+        Forwarding::Whole,
+    )
+    .await?;
+    let track = LiteResource::MediaPublication(MediaSlot::LocalVideo(SCREEN_TRACK.into()));
+    let mut receiver = lite::join_with_offer(
+        address,
+        edge.ip(),
+        viewer_token,
+        offer,
+        Forwarding::Whole,
+        DesiredState {
+            revision: 2,
+            connected: true,
+            video: vec![pinned_video(id.clone())],
+            rtp_sources: vec![pulsebeam_agent_core::RtpSource::new(
+                id.clone(),
+                "stage".into(),
+                format,
+            )],
+            ..Default::default()
+        },
+    )
+    .await?;
+    let output = LiteResource::VideoSubscription(0);
+    let (binding, observed, _) = lite::installed(&mut receiver, &output).await?;
+    ensure!(observed == id);
+    for (client, target) in [(&sender, &track), (&receiver, &output)] {
+        let (_, live) = client
+            .bindings()?
+            .live_target(target)
+            .context("missing screen binding")?;
+        let codec = &live.rtp.codec;
+        ensure!(
+            codec
+                .parameters
+                .fmtp
+                .get("profile-level-id")
+                .map(String::as_str)
+                == Some("42e028")
+                && codec.repair_payload_type.is_some(),
+            "unexpected screen envelope: {codec:?}"
+        );
+    }
+    timeout(Duration::from_secs(2), lite::refresh(&mut sender, source))
+        .await
+        .context("missing initial screen demand")??;
+    let receive = async {
+        let mut reader = packet_client::Encoded::whole(binding, Codec::H264);
+        let mut decoder = NativeDecoder::for_format(
+            VideoCodecFormat::new("H264")
+                .with_parameter("packetization-mode", "1")
+                .with_parameter("profile-level-id", "42e028")
+                .with_parameter("level-asymmetry-allowed", "1"),
+        )?;
+        // The recording starts with one SEI before the first in-band SPS.
+        // A cold receiver cannot establish the AU boundary from the SEI.
+        ensure!(matches!(
+            lite::encoded(&mut receiver, &mut reader).await?,
+            Event::Discontinuity(gap) if gap.cause == Cause::MissingBoundary
+                && gap.sequence.end == gap.sequence.start + 1
+        ));
+        let mut previous = None;
+        for _ in 0..3 {
+            let event = lite::encoded(&mut receiver, &mut reader).await?;
+            let Event::Unit(unit) = event else {
+                anyhow::bail!("incomplete screen access unit after {previous:?}: {event:?}");
+            };
+            ensure!(previous.is_some() || unit.access == Access::IndependentVideo);
+            let stamp = unit.rtp_time.context("screen timestamp")?;
+            if let Some(last) = previous {
+                ensure!(
+                    stamp.checked_sub(last) == Some(180_000),
+                    "screen cadence: {last} → {stamp}"
+                );
+            }
+            previous = Some(stamp);
+            ensure!(
+                decoder.decode(
+                    u32::try_from(stamp & u64::from(u32::MAX))?,
+                    unit.access,
+                    &unit.data
+                )? == (1878, 1056)
+            );
+        }
+        ensure!(pulsebeam::sim_metrics::routing_counter("direct_match_split_owners") > 0);
+        Ok(())
+    };
+    timeout(Duration::from_secs(10), async {
+        pulsebeam_runtime::select! {
+            result = super::replay_screen(&mut sender, source, Instant::now()) => result,
+            result = receive => result,
+        }
+    })
+    .await
+    .context("level 4.0 screen decode timed out")?
+}
+
 pub(super) struct NativeDecoder {
     decoder: OwnedVideoDecoder,
 }
 
 impl NativeDecoder {
     pub(super) fn new(name: &str) -> Result<Self> {
+        Self::for_format(VideoCodecFormat::new(name))
+    }
+
+    fn for_format(format: VideoCodecFormat) -> Result<Self> {
         let factory = VideoDecoderFactoryHandle::builtin()?;
         let environment = Environment::builder().build()?;
-        let decoder = factory.create_decoder(&environment, &VideoCodecFormat::new(name))?;
+        let decoder = factory.create_decoder(&environment, &format)?;
         Ok(Self { decoder })
     }
 

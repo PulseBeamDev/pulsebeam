@@ -506,13 +506,24 @@ async fn exercise(
         pulsebeam_proto::data_endpoint::SCTP_RTP_PAYLOAD_TYPE,
         pulsebeam_proto::data_endpoint::SCTP_RTP_PLAINTEXT_BYTES,
     )
+    .unwrap()
+    .with_metadata(
+        pulsebeam_proto::data_endpoint::SCTP_DD_ID,
+        pulsebeam_proto::data_endpoint::SCTP_ACT_ID,
+    )
     .unwrap();
+    let stream = message::ByteStream::from_rtp(channel).unwrap();
     let data_offset = Cell::new(None);
     let sender = RefCell::new(message::Sender::default());
-    let record = || (0u8..251).cycle().take(2051).collect::<Vec<_>>();
+    let record = || {
+        (0u8..251)
+            .cycle()
+            .take(stream.payload_budget() + 1)
+            .collect::<Vec<_>>()
+    };
     let receivers = [DataDelivery::Reliable, DataDelivery::Unreliable].map(|mode| {
         RefCell::new(message::Receiver::new(
-            message::ByteStream::from_rtp(channel).unwrap(),
+            stream,
             mode,
             Limits::for_rtp(Duration::from_millis(60), 64, 128, 128 * 1024).unwrap(),
             Duration::from_secs(1),
@@ -663,13 +674,14 @@ async fn exercise(
     let send = |publisher: &Ingress, n: u32| {
         if source.profile == Profile::Opaque {
             let mut datagram = Vec::with_capacity(channel.wire_budget());
-            let mut write = |timestamp, marker, payload: &[u8]| {
+            let mut write = |timestamp, marker, payload: &[u8], descriptor: Option<&[u8]>| {
                 assert!(channel.write(
                     ChannelPacket {
                         sequence: n.try_into().unwrap(),
                         timestamp,
                         marker,
                         payload,
+                        descriptor,
                         ..Default::default()
                     },
                     &mut datagram
@@ -684,7 +696,7 @@ async fn exercise(
                 };
                 let mut body = at.to_be_bytes().to_vec();
                 body.extend_from_slice(source.payload);
-                write(1234, true, &body);
+                write(1234, true, &body, None);
             } else {
                 let mut sender = sender.borrow_mut();
                 let now = elapsed();
@@ -699,8 +711,13 @@ async fn exercise(
                         .unwrap();
                 }
                 let step = sender
-                    .try_send(now, channel.payload_budget(), |fragment| {
-                        write(fragment.timestamp, fragment.marker, &fragment.payload);
+                    .try_send(now, stream.payload_budget(), |fragment| {
+                        write(
+                            fragment.timestamp,
+                            fragment.marker,
+                            &fragment.payload,
+                            Some(&fragment.descriptor),
+                        );
                         Ok::<_, ()>(())
                     })
                     .unwrap();

@@ -17,6 +17,24 @@ const MID: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
 const AUDIO_LEVEL: &str = "urn:ietf:params:rtp-hdrext:ssrc-audio-level";
 const TWCC: &str = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
 
+// Both protected Native Opus layouts carry 40 bytes of header and tag.
+pub(in crate::tests) const NATIVE_OPUS_PAYLOAD: usize =
+    pulsebeam_core::fabric::MAX_CLIENT_RTP_BYTES - 40;
+
+pub(in crate::tests) fn padded_opus(stock: &[u8], size: usize) -> Vec<u8> {
+    assert_eq!(stock[0] & 3, 0, "single-frame stock Opus");
+    let mut payload = vec![stock[0] | 3, 0x41];
+    let mut padding = size - stock.len() - 2;
+    while padding >= 255 {
+        payload.push(255);
+        padding -= 255;
+    }
+    payload.push(u8::try_from(padding).expect("remaining Opus padding"));
+    payload.extend_from_slice(&stock[1..]);
+    payload.resize(size, 0);
+    payload
+}
+
 pub(super) fn profile() -> client::Capabilities {
     client::Capabilities {
         codecs: vec![client::CodecCapability {
@@ -166,19 +184,6 @@ async fn push_payload(
     Ok(())
 }
 
-// The corpus generator gives each source two alternating, disjoint tone frequencies.
-const SOURCE_TONES: [[f64; 2]; 2] = [[697.0, 770.0], [941.0, 1209.0]];
-
-fn tone_energy(samples: &[i16], rate: u32, hz: f64) -> f64 {
-    let coefficient = 2.0 * (std::f64::consts::TAU * hz / f64::from(rate)).cos();
-    let (last, previous) = samples
-        .iter()
-        .fold((0.0, 0.0), |(last, previous), &sample| {
-            (f64::from(sample) + coefficient * last - previous, last)
-        });
-    last * last + previous * previous - coefficient * last * previous
-}
-
 const MEASURED_PCM_BLOCKS: usize = 40;
 const MIN_MATCHING_PCM_BLOCKS: usize = MEASURED_PCM_BLOCKS - 4;
 
@@ -193,11 +198,8 @@ async fn prove_source_pcm(
     // Allow 240 ms of receive buffering before judging a source's new signature.
     const WARMUP_BLOCKS: usize = 24;
     let mut clock = tokio::time::interval(BLOCK);
-    for (expected, corpus) in [QualityAudioSource::Zero, QualityAudioSource::One]
-        .into_iter()
-        .enumerate()
-    {
-        let corpus = quality_corpus_audio(corpus);
+    for expected in [QualityAudioSource::Zero, QualityAudioSource::One] {
+        let corpus = quality_corpus_audio(expected);
         let mut matching = 0;
         let mut last_match = WARMUP_BLOCKS - 1;
         for tick in 0..WARMUP_BLOCKS + MEASURED_PCM_BLOCKS {
@@ -230,14 +232,7 @@ async fn prove_source_pcm(
             if tick < WARMUP_BLOCKS {
                 continue;
             }
-            let energy = |index: usize| {
-                SOURCE_TONES[index]
-                    .into_iter()
-                    .map(|hz| tone_energy(&frame.samples, frame.sample_rate_hz, hz))
-                    .fold(0.0, f64::max)
-            };
-            let expected_energy = energy(expected);
-            let other_energy = energy(1 - expected);
+            let (expected_energy, other_energy) = expected.tone_energies(&frame.samples);
             anyhow::ensure!(
                 expected_energy >= other_energy * 2.0 || other_energy < 1.0e9,
                 "wrong source signature in native PCM at block {tick}: {expected_energy} vs {other_energy}"
@@ -425,17 +420,14 @@ impl WirePeer {
         assert_opus_gcm(&mut self.session, self.peer, &media.mid)?;
         let udp = self._host.observe_udp_rtp(server);
         // Opus code 3 padding fills the qualified endpoint layout with one 20 ms frame.
-        const UDP_PAYLOAD_CAP: usize = 1_232;
-        let mut payload = vec![0xfb, 0x41, 255, 255, 255, 255, 167, 0xff, 0xfe];
-        payload.resize(UDP_PAYLOAD_CAP - 40, 0);
+        const CAP: usize = pulsebeam_core::fabric::MAX_CLIENT_RTP_BYTES;
+        let payload = padded_opus(&[0xf8, 0xff, 0xfe], NATIVE_OPUS_PAYLOAD);
         push_payload(&mut self.session, source, 20, &payload).await?;
         let first = native.frames_with_payload(5, &payload)?;
         let peaks = udp.peaks();
         drop(udp);
         anyhow::ensure!(
-            [peaks.sent, peaks.received]
-                .into_iter()
-                .all(|bytes| (1_217..=UDP_PAYLOAD_CAP).contains(&bytes)),
+            peaks.sent == CAP && peaks.received == CAP,
             "boundary-size Native Opus exceeded a protected UDP limit or was not observed: {peaks:?}"
         );
         assert_decoded_opus(first)?;
@@ -690,9 +682,8 @@ pub(super) async fn prove_whip_whep_opus(
     );
     media_claims::assert_direct_delivery(cross_worker, before);
     anyhow::ensure!(
-        [udp.sent, udp.received]
-            .into_iter()
-            .all(|bytes| (31..=1_232).contains(&bytes)),
+        (31..=usize::from(pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES)).contains(&udp.sent)
+            && (31..=pulsebeam_core::fabric::MAX_CLIENT_RTP_BYTES).contains(&udp.received),
         "protected WHIP/WHEP Opus exceeded the UDP limit or was not observed: {udp:?}",
     );
 

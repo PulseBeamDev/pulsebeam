@@ -367,7 +367,12 @@ fn subscription(
     })
 }
 
-fn push_stock(session: &mut Native, source: SessionSourceId, frame: u32) -> anyhow::Result<()> {
+fn push_stock(
+    session: &mut Native,
+    source: SessionSourceId,
+    frame: u32,
+    stamp: bool,
+) -> anyhow::Result<()> {
     const WIDTH: usize = 1280;
     const HEIGHT: usize = 720;
     let mut pixels = vec![128; WIDTH * HEIGHT * 3 / 2];
@@ -379,6 +384,16 @@ fn push_stock(session: &mut Native, source: SessionSourceId, frame: u32) -> anyh
             } else {
                 172
             };
+        }
+    }
+    if stamp {
+        // A flat checkerboard can fit in one packet. Add a detailed tile for
+        // fragmentation and a bright corner unique to this one input frame.
+        for (y, row) in rows.iter_mut().take(72).enumerate() {
+            row[..48].fill(230);
+            for (x, pixel) in row[64..136].iter_mut().enumerate() {
+                *pixel = u8::try_from((x * 29 + y * 149 + x * y * 13) % 220 + 16)?;
+            }
         }
     }
     session.push_raw_video(
@@ -420,7 +435,7 @@ pub(in crate::tests) async fn prove_stock_av1_dd_to_lite(
             if frame % 32 == 0 {
                 publisher.session.generate_sender_keyframe(sender, &[])?;
             }
-            push_stock(&mut publisher.session, source, frame)?;
+            push_stock(&mut publisher.session, source, frame, false)?;
             at += Duration::from_millis(34);
         }
         Ok(())
@@ -495,7 +510,7 @@ async fn session(
             // downlink. Keep the startup bound, then drive the stock encoder
             // through one refresh interval without forcing a keyframe.
             for frame in 0..24_u32 {
-                push_stock(&mut publisher.session, source, frame)?;
+                push_stock(&mut publisher.session, source, frame, false)?;
                 tokio::time::sleep(Duration::from_millis(34)).await;
                 while let Some(picture) = viewer.session.try_raw_video_frame(sink)? {
                     assert_eq!((picture.width, picture.height), (1280, 720));
@@ -650,7 +665,7 @@ async fn session(
         offsets.sort_unstable();
         assert!(offsets.iter().copied().eq(0..u16::try_from(leg.len())?));
     }
-    const UDP_PAYLOAD_CAP: usize = 1_232;
+    const UDP_PAYLOAD_CAP: usize = pulsebeam_core::fabric::MAX_CLIENT_RTP_BYTES;
     assert!(
         proof
             .output
@@ -693,6 +708,7 @@ pub(in crate::tests) async fn prove_warm_wan_av1(
     let counter = pulsebeam::sim_metrics::routing_counter;
     let wan_before = counter("fabric_rtp_av1_wan_enqueued");
     let dd_before = counter("fabric_rtp_av1_dd_enqueued");
+    let stamp = std::cell::Cell::new(false);
     let replay = async {
         for frame in 0.. {
             match &source {
@@ -702,7 +718,7 @@ pub(in crate::tests) async fn prove_warm_wan_av1(
                     if frame % 30 == 0 {
                         publisher.session.generate_sender_keyframe(sender, &[])?;
                     }
-                    push_stock(&mut publisher.session, *source, frame)?;
+                    push_stock(&mut publisher.session, *source, frame, stamp.take())?;
                 }
                 Source::Encoded(source) => publisher.session.push_video(
                     *source,
@@ -754,6 +770,62 @@ pub(in crate::tests) async fn prove_warm_wan_av1(
                 "stale remote AV1 frame"
             );
             previous = Some(picture.rtp_timestamp);
+        }
+        if dd {
+            use pulsebeam::sim_metrics::wan_repair;
+            // The stock sender paces the stamped frame. Following pictures
+            // can reach fanout while its interior fragment is still missing.
+            wan_repair::arm_av1_interior(((ingress, 7443).into(), (egress, 7443).into()));
+            stamp.set(true);
+            let mut repaired = None;
+            let delta = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    while let Some(picture) = viewer.session.try_raw_video_frame(sink)? {
+                        let bright = picture.buffer.as_bytes()[0] > 205;
+                        if let Some(timestamp) = repaired {
+                            anyhow::ensure!(!bright, "duplicate AV1 stamp");
+                            return Ok::<_, anyhow::Error>(
+                                picture.rtp_timestamp.wrapping_sub(timestamp),
+                            );
+                        }
+                        if bright {
+                            repaired = Some(picture.rtp_timestamp);
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .with_context(|| {
+                format!(
+                    "missing decoded repair or successor: {repaired:?} {:?}",
+                    wan_repair::report()
+                )
+            })??;
+            // The delayed original follows the authenticated RTX on the
+            // wire. Its observation need not precede the decoded successor.
+            let report = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if let Some(report) = wan_repair::report()
+                        && report.late_original_offers.is_some()
+                    {
+                        return report;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .with_context(|| format!("missing delayed AV1 original: {:?}", wan_repair::report()))?;
+            anyhow::ensure!(
+                report.successor_before_repair
+                    == Some(report.live_wire_timestamp.wrapping_add(delta))
+                    && delta != 0
+                    && report.late_original_matches == Some(true)
+                    && report.late_original_offers == Some(0)
+                    && report.repair_offers == 1
+                    && report.rtc_enqueues == 1,
+                "whole AV1 repair did not precede the queued successor: {report:?}, decoded delta={delta}"
+            );
         }
         anyhow::ensure!(
             counter("fabric_rtp_av1_wan_enqueued") > wan_before,

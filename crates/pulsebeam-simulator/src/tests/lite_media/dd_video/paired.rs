@@ -62,6 +62,17 @@ pub(in crate::tests) fn compare_before_loss(miss: &Trace, hit: &Trace) {
         !miss.pictures.iter().any(|picture| picture.1 == ticks),
         "incomplete picture {ticks} was decoded"
     );
+    let downlink = |trace: &Trace| {
+        let offset = ticks.checked_sub(trace.pictures[0].1).unwrap();
+        trace.wire[1]
+            .writes
+            .iter()
+            .filter(|write| write.3 == offset)
+            .count()
+    };
+    assert_eq!(downlink(miss), 0, "partial picture reached the client");
+    assert!(downlink(hit) > 0);
+    assert!(miss.pictures.iter().any(|picture| picture.1 > ticks));
     let cutoff = miss.pictures[29].0;
     assert_eq!(miss.wire.len(), hit.wire.len());
     for (a, b) in miss.wire.iter().zip(&hit.wire) {
@@ -86,7 +97,7 @@ pub(in crate::tests) struct Trace {
 fn pixels(timestamp: u32, layer: u8, offset: usize, len: usize) -> impl Iterator<Item = u8> {
     (offset..offset + len).map(move |column| {
         let [x, y, ..] = column.to_le_bytes();
-        let [a, ..] = (timestamp / 3000 % CAPTURE_PICTURES).to_le_bytes();
+        let [a, ..] = (timestamp / 3000).to_le_bytes();
         let b = layer.wrapping_add(77);
         x.wrapping_mul(73).wrapping_add(y) ^ a.wrapping_mul(19) ^ b
     })
@@ -124,7 +135,14 @@ impl Encoder {
             if let Some(limit) = self.portable_payload {
                 payload.truncate(limit);
             }
-            let colors = pixels(ticks, frame.spatial_id(), self.offset, payload.len());
+            // The SCTP receiver joins a periodic capture at any GOP. The
+            // relay loss probe instead distinguishes repeated source pictures.
+            let sample = if self.portable_payload.is_some() {
+                ticks % (CAPTURE_PICTURES * 3000)
+            } else {
+                ticks
+            };
+            let colors = pixels(sample, frame.spatial_id(), self.offset, payload.len());
             for (byte, pixel) in payload.iter_mut().zip(colors) {
                 *byte = pixel;
             }
@@ -465,12 +483,26 @@ pub(in crate::tests) async fn exchange(
         path.client,
         rx.carrier(rx.active()?)?.socket.local_addr().port(),
     );
+    // The outer datagram uses admission time, not the inner picture
+    // timestamp. Its original N and timestamp survive every hop and RTX.
+    let mut datagrams = std::collections::BTreeMap::new();
     let guard = SendWatch::start(move |from, to, bytes| {
         let Some((hop, ssrc)) = route(path.endpoints, from, to, bytes) else {
             if let Some(i) = peers.iter().position(|&hop| hop == (from, to))
                 && rtp(bytes)
             {
-                capture.borrow_mut()[3 + i].record(bytes);
+                let mut wires = capture.borrow_mut();
+                let position = pulsebeam::sim_metrics::wan_repair::original_position(bytes)
+                    .expect("missing original position");
+                wires[0].source_sample(position).expect("unknown original");
+                let timestamp = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+                assert_eq!(
+                    *datagrams.entry(position).or_insert(timestamp),
+                    timestamp,
+                    "N={position}"
+                );
+                assert_ne!(bytes[1] & 0x80, 0, "N={position}");
+                wires[3 + i].record(bytes);
             }
             return;
         };
@@ -619,11 +651,12 @@ pub(in crate::tests) async fn exchange(
                             );
                             needs_entry = false;
                         }
-                        // The local allocator first enters at picture 24. The
-                        // measured regional ladder admits the opening picture.
-                        let first_ticks = if regional { 0 } else { 24 * 3000 };
-                        let highest = decoder.decode(timestamp + first_ticks, picture)?;
-                        trace.pictures.push((now, timestamp, highest));
+                        // The regional viewer receives the opening picture.
+                        // The local allocator first enters at picture 24.
+                        let first = if regional { 0 } else { 24 };
+                        let ticks = timestamp + first * 3000;
+                        let highest = decoder.decode(ticks, picture)?;
+                        trace.pictures.push((now, ticks, highest));
                         if u32::from(highest) == target {
                             decoded += 1;
                         }
@@ -682,9 +715,11 @@ pub(in crate::tests) async fn exchange(
             .with_context(|| format!("missing relay loss: {loss:?} anchor={anchor:?}"))?;
         trace.dropped_offset = dropped.checked_sub(anchor.context("missing loss anchor")?);
         ensure!(loss.parent_position == Some(dropped));
-        // The Fabric timestamp is the datagram admission time. Locate the
-        // application picture by original position on the client uplink.
-        trace.probe_ticks = wire.borrow()[0].source_ticks(dropped);
+        // Observation starts at subscriber installation, possibly mid-capture.
+        let first = encoder.origin.context("missing source clock")?;
+        trace.probe_ticks = wire.borrow()[0]
+            .source_sample(dropped)
+            .map(|(timestamp, _)| timestamp.wrapping_sub(first));
         if let Some(offset) = repair_offset {
             ensure!(
                 trace.dropped_offset == Some(offset)
@@ -740,14 +775,8 @@ pub(in crate::tests) async fn exchange(
             })
             && trace.refresh.is_empty() == regional
             && if regional {
-                // A lost original can remove a whole picture. A released gap
-                // invalidates the assembler immediately, without an expiry.
-                trace.pictures.len() > 30
-                    && (repair_offset.is_some()
-                        || trace.gaps.iter().any(|(at, _)| {
-                            *at >= trace.pictures[29].0
-                                && trace.pictures.iter().any(|(decoded, ..)| decoded > at)
-                        }))
+                // An incomplete picture consumes no client sequence numbers.
+                trace.pictures.len() > 30 && trace.gaps.is_empty() && trace.expired.is_empty()
             } else {
                 rtx.writes.len() == 1 && trace.expired.len() == 1
             },

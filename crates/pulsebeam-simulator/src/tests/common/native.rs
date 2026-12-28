@@ -411,11 +411,27 @@ impl NativeHost {
         Rc<RuntimeLease>,
         pulsebeam_rtc_simulation::Session<ManagedRuntime>,
     )> {
+        self.media_session_with_receiver(video_format, false)
+    }
+
+    pub fn media_session_with_receiver(
+        &self,
+        video_format: Option<pulsebeam_rtc_simulation::VideoCodecFormat>,
+        level_four: bool,
+    ) -> anyhow::Result<(
+        Rc<RuntimeLease>,
+        pulsebeam_rtc_simulation::Session<ManagedRuntime>,
+    )> {
         use pulsebeam_rtc_simulation::{Session, SessionConfig};
         let (runtime, lease) = self.runtime()?;
-        let session = Session::with_runtime(runtime, SessionConfig { video_format })
-            .encoded_audio()
-            .build()?;
+        let session =
+            Session::with_runtime(runtime, SessionConfig { video_format }).encoded_audio();
+        let session = if level_four {
+            session.receive_h264_level_4()
+        } else {
+            session
+        }
+        .build()?;
         Ok((lease, session))
     }
 

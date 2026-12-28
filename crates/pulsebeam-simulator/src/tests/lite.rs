@@ -111,7 +111,28 @@ pub(super) async fn join_at(
     forwarding: Forwarding,
     intent: DesiredState,
 ) -> Result<Box<Client>> {
-    let mut client = Client::join_with_video(
+    let video =
+        pulsebeam_proto::state::CodecFormat::stock(mime).context("unsupported stock format")?;
+    join_with_offer(
+        address,
+        local,
+        token,
+        Client::offer(video),
+        forwarding,
+        intent,
+    )
+    .await
+}
+
+pub(super) async fn join_with_offer(
+    address: SocketAddr,
+    local: std::net::IpAddr,
+    token: &str,
+    offer: pulsebeam_agent_lite::native_lite::DirectionCapabilities,
+    forwarding: Forwarding,
+    intent: DesiredState,
+) -> Result<Box<Client>> {
+    let mut client = Client::join_with_offer(
         &Placement,
         AgentConfig {
             endpoint: format!("https://{address}"),
@@ -122,7 +143,8 @@ pub(super) async fn join_at(
         "stage",
         local,
         JoinCheck::Ordinary,
-        pulsebeam_proto::state::CodecFormat::stock(mime).context("unsupported stock format")?,
+        offer,
+        Client::SINGLE_PACKET_QUEUE,
     )
     .await?;
     client.video_forwarding = forwarding;
@@ -341,7 +363,7 @@ fn start_fragmented(
             .submit_message(now.into(), elapsed, sender),
         Ok(message::SendStep::Admitted { marker: false })
     ));
-    ensure!(sender.enqueue(vec![], elapsed, deadline) == Err(message::SendRefused::Busy));
+    ensure!(sender.enqueue(vec![1], elapsed, deadline) == Err(message::SendRefused::Busy));
     Ok(())
 }
 
@@ -695,7 +717,7 @@ async fn raw_tracks(
                     ensure!(
                         input.scope == sink
                             && input.packet.payload == packet.payload
-                            && !input.packet.header.marker
+                            && input.packet.header.marker
                             && packet
                                 .extensions
                                 .iter()

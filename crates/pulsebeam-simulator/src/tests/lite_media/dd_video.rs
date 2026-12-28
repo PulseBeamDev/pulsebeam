@@ -13,9 +13,7 @@ use pulsebeam_agent_lite::{
     bindings::{Forwarding, MediaScope, RtpExtension, RtpPayload},
     media::descriptor::WEBRTC_URI,
 };
-use pulsebeam_core::dd::{
-    DecodeTargetIndication, DependencyDescriptor, DependencyDescriptorReader,
-};
+use pulsebeam_core::dd::DependencyDescriptorReader;
 use pulsebeam_runtime::time::{Instant, sleep_until, timeout};
 use pulsebeam_testdata::wire_capture::{Cursor, PacketKind, descriptor_rtp};
 
@@ -58,7 +56,7 @@ impl Graph {
         }
     }
 
-    fn capture(self, picture_offset: u32) -> (&'static [u8], &'static str, u16) {
+    fn capture(self) -> (&'static [u8], &'static str, u16) {
         match self {
             Self::InterLayer => (WIRE, INDEX, 3),
             Self::H264Temporal => (
@@ -92,12 +90,6 @@ impl Graph {
                 3,
             ),
             Self::Independent => (INDEPENDENT_WIRE, INDEPENDENT_INDEX, 3),
-            // Two opening epochs leave time for the cold subscription to attach.
-            Self::TemporalReplacement if picture_offset < 2 * CAPTURE_PICTURES => (
-                include_bytes!("../../../../pulsebeam-testdata/fixtures/vp9-v1/L1T2/wire.bin"),
-                include_str!("../../../../pulsebeam-testdata/fixtures/vp9-v1/L1T2/wire.tsv"),
-                1,
-            ),
             Self::Temporal | Self::TemporalReplacement => (
                 include_bytes!("../../../../pulsebeam-testdata/fixtures/vp9-v1/L1T3/wire.bin"),
                 include_str!("../../../../pulsebeam-testdata/fixtures/vp9-v1/L1T3/wire.tsv"),
@@ -264,7 +256,7 @@ pub(in crate::tests) async fn prove_dd_cadence(
     let phases: &[_] = if whole {
         &[(0, frame_ticks, Some(0))]
     } else if replace_structure {
-        &[(1, 3_000, Some(1)), (1, 6_000, Some(2))]
+        &[(1, 6_000, Some(2)), (1, 6_000, Some(2))]
     } else if spatial {
         &[
             (0, frame_ticks, None),
@@ -293,6 +285,7 @@ pub(in crate::tests) async fn prove_dd_cadence(
     .await?;
     let mut reader = packet_client::Encoded::new(current, codec);
     let mut last_decoded = None::<u32>;
+    let mut original_rows = None;
     for (index, &(target, ticks, expected_structure)) in phases.iter().enumerate() {
         let initial_phase = index == 0;
         if !initial_phase && !replace_structure {
@@ -440,6 +433,22 @@ pub(in crate::tests) async fn prove_dd_cadence(
                     {
                         continue;
                     }
+                    if replace_structure {
+                        let structure = dd
+                            .attached_structure
+                            .as_ref()
+                            .context("missing replacement")?;
+                        ensure!(structure.decode_target_count == 3);
+                        let rows = structure.templates.len();
+                        if let Some(original) = original_rows {
+                            if rows == original {
+                                continue;
+                            }
+                            ensure!(rows == original + 1);
+                        } else {
+                            original_rows = Some(rows);
+                        }
+                    }
                     awaiting_entry = false;
                 }
                 ensure!(
@@ -510,7 +519,7 @@ pub(in crate::tests) async fn connect_dd_publisher(
         local,
         publisher_token,
         TRACK,
-        mime,
+        pulsebeam_proto::state::CodecFormat::stock(mime).context("missing stock format")?,
         Forwarding::DescriptorRequired,
     )
     .await
@@ -521,7 +530,7 @@ pub(super) async fn publish(
     local: std::net::IpAddr,
     token: &str,
     track: &str,
-    mime: &str,
+    format: pulsebeam_proto::state::CodecFormat,
     forwarding: Forwarding,
 ) -> Result<(Box<Client>, Source)> {
     let intent = DesiredState {
@@ -535,8 +544,15 @@ pub(super) async fn publish(
         }],
         ..Default::default()
     };
-    let mut publisher =
-        lite::join_at(endpoint.placement, local, token, mime, forwarding, intent).await?;
+    let mut publisher = lite::join_with_offer(
+        endpoint.placement,
+        local,
+        token,
+        Client::offer(format),
+        forwarding,
+        intent,
+    )
+    .await?;
     let (scope, id, _) = lite::installed_within(
         &mut publisher,
         &LiteResource::MediaPublication(MediaSlot::LocalVideo(track.into())),
@@ -565,44 +581,6 @@ pub(in crate::tests) enum Replay<'a> {
     OnRefresh(Graph),
     /// Record generation independently of delivery. The observer may hold a base picture.
     ObserveH264(&'a mut dyn FnMut(H264BasePicture) -> Duration),
-}
-
-// Fabric fixes the target slots for the lifetime of a publication. The
-// opening L1T2 capture leaves T2 inactive until the L1T3 keyframe. Give
-// the two structures disjoint template IDs, including on continuations.
-fn replacement_descriptor(
-    reader: &mut DependencyDescriptorReader,
-    bytes: &[u8],
-) -> Result<DependencyDescriptor> {
-    let mut dd = reader.read(bytes).context("VP9 replacement DD")?;
-    let structure = reader.structure().context("VP9 replacement structure")?;
-    ensure!(structure.templates.len() <= 32);
-    let opening = structure.decode_target_count == 2;
-    let offset = match structure.decode_target_count {
-        2 => 0,
-        3 => 32,
-        _ => anyhow::bail!("unexpected VP9 target count"),
-    };
-    dd.template_id = offset + u8::try_from(structure.template_index(dd.template_id))?;
-    if let Some(attached) = dd.attached_structure.as_mut() {
-        attached.template_id_offset = offset;
-        if opening {
-            attached.decode_target_count = 3;
-            for row in &mut attached.templates {
-                row.dtis.push(DecodeTargetIndication::NotPresent);
-            }
-            if attached.chain_count != 0 {
-                attached.decode_target_protected_by.push(0);
-            }
-            dd.active_decode_targets.get_or_insert(0b011);
-        }
-    }
-    if opening {
-        dd.frame_dependencies
-            .dtis
-            .push(DecodeTargetIndication::NotPresent);
-    }
-    Ok(dd)
 }
 
 pub(in crate::tests) async fn replay(
@@ -659,7 +637,7 @@ pub(in crate::tests) async fn replay(
         let mut pictures_sent = 0;
         let mut capture_dd = DependencyDescriptorReader::new();
         let mut writer = pulsebeam_core::dd::DependencyDescriptorWriter::new();
-        let (wire, index, layers) = graph.capture(picture_offset);
+        let (wire, index, layers) = graph.capture();
         let mut capture =
             Cursor::new(wire, index).map_err(|_| anyhow::anyhow!("VP9 capture index"))?;
         while let Some(record) = capture.next_due(Duration::MAX) {
@@ -677,6 +655,19 @@ pub(in crate::tests) async fn replay(
                 .wrapping_add(picture_offset.wrapping_mul(3000));
             let mut base_entry = None;
             if last_picture != Some(rtp.timestamp) {
+                // The H264 capture includes a second IDR at 800 ms. Only a
+                // new refresh may start another independently decodable run.
+                if wait_for_refresh
+                    && capture_dd
+                        .read(rtp.descriptor)?
+                        .frame_dependencies
+                        .frame_diffs
+                        .is_empty()
+                    && pictures_sent != 0
+                {
+                    picture_offset += pictures_sent;
+                    continue 'stream;
+                }
                 // Finish the current picture before answering a real refresh.
                 // Start the next capture at its keyframe without resetting RTP.
                 if interrupt && pictures_sent != 0 && std::mem::take(&mut refresh_pending) {
@@ -709,23 +700,33 @@ pub(in crate::tests) async fn replay(
                 "capture sequence discontinuity"
             );
             captured_next = Some(rtp.sequence.wrapping_add(1));
-            let descriptor = if matches!(graph, Graph::TemporalReplacement) {
-                Some(replacement_descriptor(&mut capture_dd, rtp.descriptor)?)
-            } else if explicit {
+            // Captures can use template DTIs. This publisher advertises the
+            // actual vector on every fragment so even a cold relay can select.
+            let mut dd = if matches!(graph, Graph::TemporalReplacement)
+                && picture_offset >= 2 * CAPTURE_PICTURES
+            {
+                // Keep the three target meanings and coded cadence fixed. Reuse
+                // the publisher's offset with an extra row for the top layer.
                 let mut descriptor = capture_dd.read(rtp.descriptor).context("capture DD")?;
-                // A selected base stream has gaps in N between pictures.
-                // Repeat the fixed structure at base entry so the existing
-                // receiving edge can resume without assuming loss was pruning.
-                if descriptor.start_of_frame && descriptor.spatial_id() == 0 {
+                if let Some(structure) = descriptor.attached_structure.as_mut() {
+                    let last = structure.templates.last().context("empty table")?.clone();
+                    structure.templates.push(last);
+                }
+                let mut bytes = [0; 255];
+                let len = writer.write(&descriptor, &mut bytes)?;
+                bytes[..len].to_vec()
+            } else if explicit || wait_for_refresh && matches!(graph, Graph::Av1Spatial) {
+                let mut descriptor = capture_dd.read(rtp.descriptor).context("capture DD")?;
+                // Announce on base entries, not on every delta. Normalized
+                // IDs survive filtering and the repeated table can make a
+                // full-sized delta exceed the negotiated path budget.
+                if descriptor.start_of_frame
+                    && descriptor.spatial_id() == 0
+                    && descriptor.frame_dependencies.frame_diffs.is_empty()
+                {
                     descriptor.attached_structure = capture_dd.structure().cloned().map(Box::new);
                 }
-                // A cold relay needs the actual vector on every fragment.
                 descriptor.fields.set_custom_dtis(true);
-                Some(descriptor)
-            } else {
-                None
-            };
-            let mut dd = if let Some(descriptor) = descriptor {
                 let mut bytes = [0; 255];
                 let len = writer.write(&descriptor, &mut bytes)?;
                 bytes[..len].to_vec()

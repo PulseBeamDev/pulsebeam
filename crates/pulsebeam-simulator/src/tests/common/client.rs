@@ -77,6 +77,7 @@ pub struct SimClientBuilder {
     publishes_video: bool,
     /// When set, publish with a variable-bitrate source instead of the constant-rate looper.
     vbr_profile: Option<VbrProfile>,
+    h264_level_4: bool,
     solid_picture: Option<Arc<super::media::SolidVideoInput>>,
     native_video_fixture: Option<Arc<super::media::NativeVideoFixture>>,
     /// Request an actual stock-encoder temporal fixture. Zero disables DD.
@@ -258,6 +259,7 @@ impl SimClientBuilder {
             audio_rx: None,
             publishes_video: false,
             vbr_profile: None,
+            h264_level_4: false,
             solid_picture: None,
             native_video_fixture: None,
             temporal_dd: None,
@@ -329,6 +331,11 @@ impl SimClientBuilder {
     }
 
     /// Publish with a VBR source (see [`VbrProfile`]) rather than the constant-rate looper.
+    pub fn with_h264_level_4(mut self, enabled: bool) -> Self {
+        self.h264_level_4 = enabled;
+        self
+    }
+
     pub fn with_vbr(mut self, profile: VbrProfile) -> Self {
         self.vbr_profile = Some(profile);
         self
@@ -729,6 +736,11 @@ impl SimClientBuilder {
             admission: self.admission.clone(),
             bootstrap_hold: self.bootstrap_hold,
         }));
+        let host = if self.h264_level_4 {
+            host.with_h264_level_4()
+        } else {
+            host
+        };
         let runtime = move || self.native_host.runtime();
         let (agent, actor) = if let Some(fixture) = publication.filter(|_| simulcast) {
             let (agent, actor) =

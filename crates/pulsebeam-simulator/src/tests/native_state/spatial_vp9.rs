@@ -74,6 +74,7 @@ async fn connect_viewer(
     host: NativeHost,
     subject: &str,
     codec_names: &[&str],
+    level_four: bool,
 ) -> anyhow::Result<(WirePeer, Vec<(wire::TrackBinding, SessionReceiverId)>)> {
     let mut transceivers = Vec::with_capacity(codec_names.len());
     let (mut viewer, _) = WirePeer::connect_with_peer(
@@ -82,10 +83,11 @@ async fn connect_viewer(
         subject,
         "stage",
         None,
-        MediaBootstrap::Vp9Receiver,
+        MediaBootstrap::Vp9Receiver { level_four },
         |session, peer| {
             let source = session.create_raw_video_source()?;
-            let codecs = session.get_rtp_sender_capabilities(MediaType::Video)?;
+            let codecs = session.get_rtp_receiver_capabilities(MediaType::Video)?;
+            let profile = if level_four { b"42e028" } else { b"42e01f" };
             let codec = |name: &[u8]| {
                 codecs
                     .iter()
@@ -94,7 +96,7 @@ async fn connect_viewer(
                             && (name != b"H264"
                                 || (codec.parameters().iter().any(|parameter| {
                                     parameter.key == b"profile-level-id"
-                                        && parameter.value == b"42e01f"
+                                        && parameter.value == profile.as_slice()
                                 }) && codec.parameters().iter().any(|parameter| {
                                     parameter.key == b"packetization-mode"
                                         && parameter.value == b"1"
@@ -113,7 +115,7 @@ async fn connect_viewer(
                 let receiver = session.publish_video(
                     peer,
                     source,
-                    "vp9",
+                    "spatial",
                     RtpTransceiverDirection::ReceiveOnly,
                     &[],
                 )?;
@@ -135,7 +137,7 @@ async fn connect_viewer(
         .session
         .descriptions(viewer.peer)?
         .current_remote
-        .context("applied VP9 answer")?;
+        .context("applied video answer")?;
     let requests = client::inspect(&answer.sdp)?
         .into_iter()
         .filter(|section| section.kind == client::Kind::Video)
@@ -152,7 +154,7 @@ async fn connect_viewer(
                 payload_type: codec.payload_type,
                 publication: None,
                 reception: Some(client::MediaOwner {
-                    key: client::MediaKey(format!("vp9-slot-{index}")),
+                    key: client::MediaKey(format!("video-slot-{index}")),
                     group: None,
                 }),
             })
@@ -165,7 +167,7 @@ async fn connect_viewer(
         .adopt_bootstrap_media(&requests)?;
     anyhow::ensure!(
         adopted.receptions.len() == codec_names.len(),
-        "missing negotiated VP9 receive slots"
+        "missing negotiated video receive slots"
     );
     let outputs = transceivers
         .into_iter()
@@ -328,13 +330,26 @@ pub(in crate::tests) async fn receive(
         )
         .await;
     }
+    // An exact RTP binding is single-use. Reserve a second negotiated receive
+    // slot so logical recovery does not require reopening the PeerConnection.
+    let slots = if matches!(check, Check::WanRepair { .. }) {
+        2
+    } else {
+        1
+    };
     let codec = if matches!(check, Check::ColdStart { .. } | Check::WanRepair { .. }) {
         "av1"
     } else {
         "vp9"
     };
-    let (mut viewer, outputs) =
-        connect_viewer(address, host, &format!("{codec}-viewer"), &[codec]).await?;
+    let (mut viewer, outputs) = connect_viewer(
+        address,
+        host,
+        &format!("{codec}-viewer"),
+        &vec![codec; slots],
+        false,
+    )
+    .await?;
     let mut outputs = outputs.into_iter();
     let (binding, sink) = outputs.next().context("missing initial video slot")?;
     let reference = 1;
@@ -743,7 +758,7 @@ async fn check_resize_with_screen(
     start_replay: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let (mut viewer, mut outputs) =
-        connect_viewer(address, host, "vp9-viewer", &["vp9", "h264"]).await?;
+        connect_viewer(address, host, "vp9-viewer", &["vp9", "h264"], true).await?;
     let (screen_binding, screen_sink) = outputs.pop().context("missing screen decoder")?;
     let (camera_binding, camera_sink) = outputs.pop().context("missing camera decoder")?;
     let video =
@@ -823,7 +838,7 @@ async fn check_contention(
     use pulsebeam_runtime::net::shaper::{reset_stats_for, set_downlink, stats};
 
     let (mut viewer, mut outputs) =
-        connect_viewer(address, host, "vp9-viewer", &["vp9"; 2]).await?;
+        connect_viewer(address, host, "vp9-viewer", &["vp9"; 2], false).await?;
     let (protected_binding, protected) = outputs.pop().context("missing protected decoder")?;
     let (focused_binding, focused) = outputs.pop().context("missing focused decoder")?;
     let subscription = |publication: &str, binding, priority, min_height| wire::ResourceSpec {
@@ -1176,7 +1191,8 @@ pub(in crate::tests) async fn check_viewer_isolation(
 
     let udp = host.observe_udp_rtp(server.ip());
     let connect = async |subject: &str, max_height| {
-        let (mut viewer, outputs) = connect_viewer(server, host.clone(), subject, &["av1"]).await?;
+        let (mut viewer, outputs) =
+            connect_viewer(server, host.clone(), subject, &["av1"], false).await?;
         let (binding, sink) = outputs.into_iter().next().context("AV1 receive slot")?;
         let Some(wire::track_binding::Transport::Rtp(rtp)) = &binding.transport else {
             anyhow::bail!("AV1 viewer did not bind RTP");
@@ -1417,7 +1433,7 @@ pub(in crate::tests) async fn open_logical_h264(
     track: &str,
     publication: &str,
 ) -> anyhow::Result<(WirePeer, SessionReceiverId)> {
-    let (mut viewer, mut outputs) = connect_viewer(server, host, subject, &["h264"]).await?;
+    let (mut viewer, mut outputs) = connect_viewer(server, host, subject, &["h264"], false).await?;
     let (binding, sink) = outputs.pop().context("missing H264 receive slot")?;
     tokio::time::timeout(Duration::from_secs(8), async {
         viewer

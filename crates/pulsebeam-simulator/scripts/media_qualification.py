@@ -101,7 +101,7 @@ EXECUTED_WITNESSES = {
     "wan-opus-exact-repair": (
         witness("direct-wan", "media_fast", REGIONAL_CASE + "provisioned_wan_opus_direct_repair_reaches_listener", 1,
                 source="native-rtc", receiver="native-rtc", codec="opus", structure="stereo", capability="audio",
-                predicate="exact-source-position-repaired", grade="encoded", fault="delayed-original-and-first-repair-loss"),
+                predicate="exact-source-position-repaired", grade="encoded", fault="lost-rtx-then-distinct-delayed-original"),
     ),
     "whep-opus-identified-pcm": tuple(
         witness(path, owner, NATIVE_CASE + "native_opus_resource_lifetime" + suffix, 36,

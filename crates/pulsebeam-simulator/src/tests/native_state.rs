@@ -18,6 +18,7 @@ use super::common::{
 };
 
 mod audio;
+pub(in crate::tests) use audio::{NATIVE_OPUS_PAYLOAD, padded_opus};
 pub(super) mod av1;
 mod bytes;
 mod control;
@@ -46,7 +47,7 @@ enum MediaBootstrap {
     Ownership,
     EncodedAv1 { remap_payload_types: bool },
     Stock,
-    Vp9Receiver,
+    Vp9Receiver { level_four: bool },
 }
 
 impl WirePeer {
@@ -119,14 +120,15 @@ impl WirePeer {
         let media = !matches!(bootstrap, MediaBootstrap::Ownership);
         let format = matches!(bootstrap, MediaBootstrap::EncodedAv1 { .. })
             .then(|| VideoCodecFormat::new("AV1"));
-        let (lease, mut session) = host.media_session(format)?;
+        let level_four = matches!(bootstrap, MediaBootstrap::Vp9Receiver { level_four: true });
+        let (lease, mut session) = host.media_session_with_receiver(format, level_four)?;
         let mut configuration = PeerConfiguration::default();
         if media {
             configuration.srtp = pulsebeam_rtc_simulation::SrtpPreference::GcmFirst;
         }
         let trials = match bootstrap {
             MediaBootstrap::AudioResources | MediaBootstrap::Ownership => "",
-            MediaBootstrap::Vp9Receiver => "WebRTC-DependencyDescriptorAdvertised/Enabled/",
+            MediaBootstrap::Vp9Receiver { .. } => "WebRTC-DependencyDescriptorAdvertised/Enabled/",
             MediaBootstrap::EncodedAv1 { .. } => {
                 "WebRTC-RFC8888CongestionControlFeedback/Enabled,offer:true/"
             }

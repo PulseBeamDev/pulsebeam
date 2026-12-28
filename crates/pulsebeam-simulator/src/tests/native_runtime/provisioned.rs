@@ -15,7 +15,7 @@ use pulsebeam::node::SimStandbyControl;
 use pulsebeam_agent_native::{NativeReceiverInfo, ffi::VideoFrames};
 use pulsebeam_core::identity::NodeId;
 use serde_json::{Value, json};
-use tracing_subscriber::{Layer, layer::SubscriberExt};
+use tracing_subscriber::layer::SubscriberExt;
 
 use crate::tests::{
     common::media_claims::{self, MediaClaim},
@@ -178,7 +178,8 @@ fn provisioned_av1_warm_whole_without_dd_decodes_over_low_latency_wan_link() -> 
 
 #[test]
 fn provisioned_av1_warm_whole_with_dd_decodes_over_wan() -> anyhow::Result<()> {
-    prove_provisioned_av1(true, Duration::from_millis(5))
+    // Keep a following picture in flight before an interior repair can return.
+    prove_provisioned_av1(true, Duration::from_millis(12))
 }
 
 #[test]
@@ -1742,19 +1743,21 @@ fn prove_provisioned_cluster(
         Ok(())
     })?;
     let mut logs = tempfile::tempfile()?;
-    let subscriber = tracing_subscriber::registry().with(
-        tracing_subscriber::fmt::layer()
-            .json()
-            .with_current_span(false)
-            .with_span_list(false)
-            .with_writer(logs.try_clone()?)
-            .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
-                meta.target() == "pulsebeam::incident"
-                    || meta.target().starts_with("pulsebeam::link::wan_host")
-                    || meta.target()
-                        == "pulsebeam::control::controller::peer_ownership::provisioned"
-            })),
-    );
+    // Filter the entire subscriber. A standalone enabled! probe can leave
+    // per-layer filtering state that hides the next relay lifetime event.
+    let subscriber = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .json()
+                .with_current_span(false)
+                .with_span_list(false)
+                .with_writer(logs.try_clone()?),
+        )
+        .with(tracing_subscriber::filter::filter_fn(|meta| {
+            meta.target() == "pulsebeam::incident"
+                || meta.target().starts_with("pulsebeam::link::wan_host")
+                || meta.target() == "pulsebeam::control::controller::peer_ownership::provisioned"
+        }));
     if let Err(error) = tracing::subscriber::with_default(subscriber, || {
         let result = run_sim_or_timeout(&mut sim, Duration::from_secs(35));
         drop(sim);
@@ -2579,18 +2582,9 @@ async fn prove_wan_opus_repair(
         .clone();
     anyhow::ensure!(original.payload[0] & 3 == 0, "single-frame stock Opus");
     // Fill the qualified Native UDP layout without changing the decoded audio.
-    const UDP_CAP: usize = 1_232;
-    const NATIVE_OPUS_PAYLOAD: usize = UDP_CAP - 40;
-    let mut payload = vec![original.payload[0] | 3, 0x41];
-    let mut remaining = NATIVE_OPUS_PAYLOAD - original.payload.len() - 1;
-    while remaining > 255 {
-        payload.push(255);
-        remaining -= 255;
-    }
-    payload.push(u8::try_from(remaining - 1)?);
-    payload.extend_from_slice(&original.payload[1..]);
-    payload.resize(NATIVE_OPUS_PAYLOAD, 0);
-    original.payload = payload;
+    use crate::tests::native_state::{NATIVE_OPUS_PAYLOAD, padded_opus};
+    use pulsebeam_core::fabric::{MAX_CLIENT_RTP_BYTES, canonical};
+    original.payload = padded_opus(&original.payload, NATIVE_OPUS_PAYLOAD);
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             tokio::select! {
@@ -2623,9 +2617,13 @@ async fn prove_wan_opus_repair(
     // Only this one Opus packet shape is in flight during the observation window.
     let wan = wan_opus_wire_peak();
     anyhow::ensure!(
-        ([wire.sent, wire.received, wan])
-            .into_iter()
-            .all(|bytes| (1_217..=UDP_CAP).contains(&bytes)),
+        wire.sent == MAX_CLIENT_RTP_BYTES
+            && wire.received == MAX_CLIENT_RTP_BYTES
+            && canonical::Budget::MAX.protected_len(
+                canonical::Dependencies::NONE,
+                NATIVE_OPUS_PAYLOAD,
+                false
+            ) == Ok(wan),
         "boundary-size Opus must fit each protected UDP leg: endpoints={wire:?}, WAN={wan}"
     );
 
@@ -2688,7 +2686,7 @@ async fn prove_wan_opus_repair(
                     {
                         let first = report.dropped_repair.ok_or_else(|| anyhow::anyhow!("missing first repair fault"))?;
                         let repaired = report.opened_repair.ok_or_else(|| anyhow::anyhow!("next repair did not authenticate"))?;
-                        anyhow::ensure!(report.primary_bytes + 2 <= UDP_CAP && report.nack_reports > 0, "expected a repairable primary and authenticated NACK: {report:?}");
+                        anyhow::ensure!(report.primary_bytes + 2 <= canonical::Budget::MAX.bytes() && report.nack_reports > 0, "expected a repairable primary and authenticated NACK: {report:?}");
                         anyhow::ensure!(first.0 < report.position && report.lost_attempts == 1 && report.repair_attempts == 1, "expected one RTX for each distinct primary: {report:?}");
                         anyhow::ensure!(repaired.0 == first.1 && repaired.0 != report.live && (1..32768).contains(&repaired.1.wrapping_sub(first.2)), "repair must advance on its negotiated RTX SSRC: {report:?}");
                         anyhow::ensure!(report.late_original_matches == Some(true), "repair changed the source image: {report:?}");
@@ -2725,7 +2723,7 @@ async fn prove_wan_opus_repair(
     anyhow::ensure!(
         [wire.sent, wire.received]
             .into_iter()
-            .all(|bytes| (31..=UDP_CAP).contains(&bytes)),
+            .all(|bytes| (31..=MAX_CLIENT_RTP_BYTES).contains(&bytes)),
         "expected protected Native Opus within the stock endpoint envelope during WAN repair: {wire:?}"
     );
     if repair_edges.len() == 1 {
@@ -2817,8 +2815,12 @@ fn check_relay_lifetimes(
         );
         if installed {
             anyhow::ensure!(
-                intervals.insert(key) && active.is_none(),
-                "overlapping or reused receive interval"
+                active.is_none(),
+                "receive interval {key:?} from {peer} overlaps {active:?}"
+            );
+            anyhow::ensure!(
+                intervals.insert(key),
+                "receive interval {key:?} reused by {peer} after {peers:?}"
             );
             active = Some((key, peer.clone()));
             peers.push(peer);

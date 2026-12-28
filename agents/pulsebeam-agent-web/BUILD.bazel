@@ -276,6 +276,7 @@ py_binary(
 browser_test(
     name = "web_runtime_browser",
     source = "tests/browser.rs",
+    host_crates = ["openh264", "opus"],
     features = ["browser-tests"],
     contracts = glob(["tests/contracts/*.js"]),
     # Firefox resolves its runtime beside the launcher in remote runfiles.
