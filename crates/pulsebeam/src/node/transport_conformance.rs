@@ -401,6 +401,30 @@ async fn publisher_ready(sender: &DataPublication) -> Result<()> {
     bail!("DATA publisher closed before installation");
 }
 
+async fn publisher_denied(sender: &DataPublication) -> Result<()> {
+    use webrtc_peer::agent_core::ffi::{ErrorCode, PublicationAdmissionStatus};
+
+    let updates = sender
+        .updates()
+        .map_err(|_| anyhow!("DATA publisher observer limit"))?;
+    while let Some(state) = updates
+        .next()
+        .map_err(|_| anyhow!("concurrent DATA publisher observation"))?
+        .await
+    {
+        if let Some(error) = &state.error {
+            ensure!(
+                error.code == ErrorCode::PermissionDenied
+                    && state.admission == PublicationAdmissionStatus::Rejected
+                    && state.execution != PublicationExecution::Installed,
+                "unexpected publication refusal: {state:?}"
+            );
+            return Ok(());
+        }
+    }
+    bail!("DATA publisher closed without a refusal")
+}
+
 struct DataLeg {
     sender: DataPublication,
     receiver: DataReceiver,
@@ -657,7 +681,7 @@ fn config(endpoint: &str, participant: &str) -> Result<Config> {
         token: pulsebeam_server::sign_participant_token(
             &pulsebeam_server::insecure_dev_api_key()?,
             &serde_json::from_value(
-                serde_json::json!([{"rooms":["dual-stack-transport"],"allow":["join","publish","discover","subscribe"]}]),
+                serde_json::json!([{"rooms":["dual-stack-transport"],"allow":["publish","discover","subscribe"]}]),
             )?,
             participant,
             expiry,
@@ -679,6 +703,39 @@ struct DualStackData {
 }
 
 impl DualStackData {
+    async fn restrict_publisher(&self, agent: &Agent) -> Result<()> {
+        use pulsebeam_core::auth::grants::{Action, Grant, GrantSet};
+
+        let grants = GrantSet::new(vec![Grant::new(
+            vec![ROOM.into()],
+            vec![Action::Subscribe],
+            None,
+            None,
+            None,
+        )?])?;
+        let expiry = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 120;
+        let token = pulsebeam_server::sign_participant_token(
+            &pulsebeam_server::insecure_dev_api_key()?,
+            &grants,
+            &self.sender_a,
+            expiry,
+        )?;
+        let mut snapshots = agent.snapshots();
+        agent.renew(token.token)?;
+        while snapshots.borrow().accepted_credential_revision != Some(1) {
+            snapshots.changed().await?;
+        }
+        publisher_denied(&self.data_a.sender).await?;
+        let denied = agent
+            .data("denied".into(), DataDelivery::Unreliable)?
+            .publish()?;
+        publisher_denied(&denied).await?;
+
+        let retained = b"retained subscription after grant cutoff";
+        self.data_b.sender.send(retained.to_vec()).await?;
+        self.data_a.received(&self.sender_b, retained).await
+    }
+
     async fn exchange(&self) -> Result<()> {
         pulsebeam_runtime::try_join!(
             self.data_a.sender.send(A_TO_B.to_vec()),
@@ -912,6 +969,9 @@ async fn witness(
             ready(a, pair_a.remote, Some(pair_a), protocol),
             ready(b, pair_b.remote, Some(pair_b), protocol)
         )?;
+        if matches!(candidate, DataWitness::WithNative(_)) {
+            data.restrict_publisher(a).await.context("WebRTC grant cutoff")?;
+        }
         for (agent, pair) in [(a, pair_a), (b, pair_b)] {
             let snapshot = agent.snapshot();
             live_generation(

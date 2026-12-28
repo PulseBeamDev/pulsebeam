@@ -297,6 +297,36 @@ pub(super) async fn witness<M: Future<Output = Result<()>>>(
         tx.client.bindings_mut()?.apply(change)?;
     }
 
+    let changes = tx.change_desired(|desired| {
+        desired.topics.publishers.push(TopicPublisher {
+            topic: "denied".into(),
+            mode: DataDelivery::Unreliable,
+        });
+    })?;
+    let [change] = changes
+        .try_into()
+        .map_err(|_| anyhow!("expected one cold publication"))?;
+    let (resource, _, _) = tx.client.prepare_change(change)?;
+    let denied = tx.await_result(resource, 1).await?;
+    ensure!(
+        matches!(denied.outcome, Some(Outcome::Failure(error)) if error.code() == wire::FailureCode::PermissionDenied)
+            && tx.client.bindings()?.live(resource).is_none()
+    );
+
+    let cleanup = tx.change_desired(|desired| {
+        desired
+            .topics
+            .publishers
+            .retain(|item| item.topic != "denied");
+    })?;
+    for change in cleanup {
+        ensure!(
+            matches!(change, BindingChange::Retire { resource: id, .. } if id == resource),
+            "denied publication affected another binding: {change:?}"
+        );
+        tx.client.bindings_mut()?.apply(change)?;
+    }
+
     // Leave a full raw packet waiting for the writer at the withdrawal barrier.
     let blocked = check_raw_admission(tx.client.bindings_mut()?, voice_source.scope)?;
     for installed in [voice_source, byte_source] {
@@ -417,16 +447,13 @@ impl Peer {
     async fn restrict_publication(&mut self, http: &reqwest::Client, keep: &str) -> Result<()> {
         use pulsebeam_core::auth::grants::{Action, Grant, GrantSet, TrackKind};
 
-        let grants = GrantSet::new(vec![
-            Grant::new(vec![ROOM.into()], vec![Action::Join], None, None, None)?,
-            Grant::new(
-                vec![ROOM.into()],
-                vec![Action::Publish],
-                None,
-                Some(TrackKind::Audio),
-                Some(keep.into()),
-            )?,
-        ])?;
+        let grants = GrantSet::new(vec![Grant::new(
+            vec![ROOM.into()],
+            vec![Action::Publish],
+            None,
+            Some(TrackKind::Audio),
+            Some(keep.into()),
+        )?])?;
         let expiry = SystemTime::now()
             .duration_since(UNIX_EPOCH)?
             .as_secs()
