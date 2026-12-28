@@ -1377,7 +1377,9 @@ impl Connection {
         } else {
             self.native_receivers.video_source(output, publication)?
         };
-        source.stats()?.wan_allowed_targets()
+        source
+            .stats()?
+            .wan_allowed_targets(crate::fabric::wan_budget::apply)
     }
 
     pub(super) fn direct_selected_target(

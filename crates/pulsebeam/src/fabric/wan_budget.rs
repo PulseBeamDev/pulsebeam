@@ -1,5 +1,5 @@
 use crate::rtp::monitor::{MAX_LADDER_TARGETS, MeasuredTargetLadder};
-pub(super) fn apply(ladder: MeasuredTargetLadder, bps: u32) -> MeasuredTargetLadder {
+pub(crate) fn apply(ladder: MeasuredTargetLadder, bps: u32) -> MeasuredTargetLadder {
     let admitted = restrict(ladder, bps);
     #[cfg(feature = "sim")]
     if let Some(cost) = (0..MAX_LADDER_TARGETS)

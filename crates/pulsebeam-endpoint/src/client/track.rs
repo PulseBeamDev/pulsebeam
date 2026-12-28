@@ -8,16 +8,43 @@ use std::fmt::{Debug, Display};
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(test)]
-use crate::entity::ParticipantId;
-use crate::entity::PublicationKey;
-use crate::entity::{TrackId, TrackKind};
-#[cfg(test)]
-use crate::media::Mid;
-use crate::media::{Rid, Ssrc};
-use crate::rtp::monitor::{StreamFacts, StreamMonitor, StreamStats};
+#[cfg(any(test, feature = "test-utils"))]
+use crate::client::media::Mid;
+use crate::client::media::{Rid, Ssrc};
+use crate::client::monitor::{StreamFacts, StreamMonitor, StreamStats};
+#[cfg(any(test, feature = "test-utils"))]
+use pulsebeam_core::identity::ParticipantId;
+use pulsebeam_core::identity::PublicationKey;
+use pulsebeam_core::identity::{ProjectId, RoomId};
+use pulsebeam_core::identity::{TrackId, TrackKind};
 pub use pulsebeam_core::simulcast::LayerQuality;
 use pulsebeam_runtime::time::Instant;
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProjectRoomKey {
+    pub project: ProjectId,
+    pub room: RoomId,
+}
+
+impl std::fmt::Debug for ProjectRoomKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProjectRoomKey")
+            .field("project", &self.project)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProjectRoomKey {
+    pub fn fabric_namespace(self) -> String {
+        pulsebeam_app::interest::namespace(self.project, self.room)
+    }
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn fixture(room: RoomId) -> Self {
+        Self {
+            project: *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID,
+            room,
+        }
+    }
+}
 
 /// A prepared encoding selector, scoped to one track. SSRC lanes do not invent
 /// wire RIDs; the real optional RID remains transport metadata.
@@ -59,11 +86,11 @@ pub const MAX_SIMULCAST_LAYERS: usize = LayerQuality::RANKS.len();
 
 #[derive(Eq, PartialEq, Hash, Clone)]
 pub struct TrackMeta {
-    pub room: crate::entity::ProjectRoomKey,
-    pub id: crate::entity::PublicationKey,
-    pub origin: crate::entity::ParticipantId,
+    pub room: crate::client::track::ProjectRoomKey,
+    pub id: pulsebeam_core::identity::PublicationKey,
+    pub origin: pulsebeam_core::identity::ParticipantId,
     /// The connection incarnation that published this track.
-    pub connection_id: crate::entity::ConnectionId,
+    pub connection_id: pulsebeam_core::identity::ConnectionId,
     pub track_id: Option<TrackId>,
 }
 
@@ -131,7 +158,7 @@ impl UpstreamTrackLayer {
 /// Declared target bitrate (bps) for simulcast stream `idx` in a Video Layers
 /// Allocation: the highest cumulative temporal bitrate across its spatial
 /// layers. `None` when the stream is absent or declared inactive.
-pub(crate) fn vla_stream_target_bps(
+pub fn vla_stream_target_bps(
     vla: &pulsebeam_core::vla::VideoLayersAllocation,
     idx: usize,
 ) -> Option<u64> {
@@ -146,7 +173,7 @@ pub(crate) fn vla_stream_target_bps(
 
 /// Declared frame height (px) for simulcast stream `idx`: the tallest spatial
 /// layer that carries a resolution. `None` when absent (VLA omits resolution).
-pub(crate) fn vla_stream_height_px(
+pub fn vla_stream_height_px(
     vla: &pulsebeam_core::vla::VideoLayersAllocation,
     idx: usize,
 ) -> Option<u32> {
@@ -161,7 +188,7 @@ pub(crate) fn vla_stream_height_px(
 /// Cumulative bitrate (kbps) per decode target for simulcast stream `idx`, from
 /// its first spatial layer's temporal ladder — the per-temporal costs the SFU
 /// allocates each decode target against. Empty when the sender declared none.
-pub(crate) fn vla_stream_temporal_cumulative_kbps(
+pub fn vla_stream_temporal_cumulative_kbps(
     vla: &pulsebeam_core::vla::VideoLayersAllocation,
     idx: usize,
 ) -> Vec<u64> {
@@ -179,7 +206,7 @@ pub(crate) fn vla_stream_temporal_cumulative_kbps(
 
 /// Declared full frame rate for simulcast stream `idx`: the highest framerate any
 /// of its spatial layers reports. `None` when the VLA omits resolution/framerate.
-pub(crate) fn vla_stream_framerate(
+pub fn vla_stream_framerate(
     vla: &pulsebeam_core::vla::VideoLayersAllocation,
     idx: usize,
 ) -> Option<u32> {
@@ -266,11 +293,11 @@ impl TrackMonitor {
         }
     }
 
-    pub(crate) fn measure_spatial_dd(&mut self) {
+    pub fn measure_spatial_dd(&mut self) {
         self.measure_spatial_dd = true;
     }
 
-    pub(crate) fn restart_fabric_loss_window(&mut self, ssrc: Ssrc, now: Instant) {
+    pub fn restart_fabric_loss_window(&mut self, ssrc: Ssrc, now: Instant) {
         if let Some(layer) = self
             .encodings
             .iter_mut()
@@ -280,13 +307,13 @@ impl TrackMonitor {
         }
     }
 
-    pub(crate) fn measure_fabric_dd(
+    pub fn measure_fabric_dd(
         &mut self,
         ssrc: Ssrc,
         rid: Option<Rid>,
         now: Instant,
         facts: Option<StreamFacts>,
-        sample: crate::fabric::DecodeTargetSample,
+        sample: crate::client::monitor::DecodeTargetSample,
     ) {
         if let Some(encoding) = self
             .encodings
@@ -303,7 +330,7 @@ impl TrackMonitor {
     /// Measure the authenticated primary stream for allocation. Fabric owns
     /// dependency qualification and delivery independently of these samples.
     /// Returns whether this live encoding still needs a geometry declaration.
-    pub(crate) fn measure_fabric(
+    pub fn measure_fabric(
         &mut self,
         rid: Option<Rid>,
         packet: &pulsebeam_rtc::RtpPacket,
@@ -400,15 +427,15 @@ pub enum Track {
 #[derive(Debug, Clone)]
 pub struct AudioTrack {
     pub meta: TrackMeta,
-    pub(crate) format: Option<pulsebeam_proto::state::CodecFormat>,
+    pub format: Option<pulsebeam_proto::state::CodecFormat>,
 }
 
 #[derive(Debug, Clone)]
 pub struct VideoTrack {
     pub meta: TrackMeta,
-    pub(crate) guarantees_video_dd: bool,
-    pub(crate) av1_whole_source: bool,
-    pub(crate) format: Option<pulsebeam_proto::state::CodecFormat>,
+    pub guarantees_video_dd: bool,
+    pub av1_whole_source: bool,
+    pub format: Option<pulsebeam_proto::state::CodecFormat>,
     pub layers: Vec<TrackLayer>,
     stats: VideoStats,
 }
@@ -416,12 +443,12 @@ pub struct VideoTrack {
 #[derive(Debug, Clone)]
 pub struct DataTrack {
     pub meta: TrackMeta,
-    pub(crate) fabric_source: Option<std::num::NonZeroU64>,
-    pub(crate) facts: pulsebeam_proto::state::DataTrack,
+    pub fabric_source: Option<std::num::NonZeroU64>,
+    pub facts: pulsebeam_proto::state::DataTrack,
     layers: Option<Box<(Vec<TrackLayer>, VideoStats)>>,
 }
 
-mod wan_budget;
+use crate::client::monitor::MeasuredTargetLadder;
 
 #[derive(Debug, Clone, Default)]
 struct VideoStatsSnapshot {
@@ -429,13 +456,13 @@ struct VideoStatsSnapshot {
     import: Option<ImportWindow>,
 }
 impl VideoTrack {
-    pub(crate) fn whole_height(&self, encoding: SourceEncoding) -> Option<u32> {
+    pub fn whole_height(&self, encoding: SourceEncoding) -> Option<u32> {
         let snapshot = self.stats.0.load();
         let (_, layer) = snapshot.layers.iter().find(|(id, _)| *id == encoding)?;
         (layer.observed_height != 0).then_some(layer.observed_height)
     }
 
-    pub(crate) fn uses_spatial_dd(&self) -> bool {
+    pub fn uses_spatial_dd(&self) -> bool {
         self.guarantees_video_dd
             && self.format.as_ref().is_some_and(|format| {
                 format.mime_type.eq_ignore_ascii_case("video/vp9")
@@ -445,7 +472,7 @@ impl VideoTrack {
 
     // An attachment gives the allocator heights, not prices. Without a
     // measured spatial ladder only the lowest spatial choice is admissible.
-    pub(crate) fn observe_import_structure(&self, facts: StreamFacts) {
+    pub fn observe_import_structure(&self, facts: StreamFacts) {
         if !self.guarantees_video_dd
             || self.uses_spatial_dd() != (facts.temporal_only == Some(false))
         {
@@ -469,7 +496,7 @@ impl VideoTrack {
 }
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
-pub(crate) enum ImportWindow {
+pub enum ImportWindow {
     #[default]
     Acquire,
     Normal,
@@ -477,7 +504,7 @@ pub(crate) enum ImportWindow {
 }
 
 impl VideoStats {
-    pub(crate) fn needs_spatial_sample(&self, ceiling: u32) -> bool {
+    pub fn needs_spatial_sample(&self, ceiling: u32) -> bool {
         let snapshot = self.0.load();
         let [(_, stats)] = snapshot.layers.as_slice() else {
             return false;
@@ -490,14 +517,14 @@ impl VideoStats {
             _ => false,
         }
     }
-    pub(crate) fn observe_import_ladder(
+    pub fn observe_import_ladder(
         &self,
-        ladder: Option<crate::rtp::monitor::MeasuredTargetLadder>,
+        ladder: Option<crate::client::monitor::MeasuredTargetLadder>,
         import: Option<ImportWindow>,
-    ) {
+    ) -> bool {
         let snapshot = self.0.load();
         let &[(encoding, mut stats)] = snapshot.layers.as_slice() else {
-            return;
+            return false;
         };
         if import == snapshot.import
             && stats
@@ -505,17 +532,15 @@ impl VideoStats {
                 .map(|l| (l.context, l.payload_bps, l.heights, l.fps))
                 == ladder.map(|l| (l.context, l.payload_bps, l.heights, l.fps))
         {
-            return;
+            return false;
         }
         stats.spatial_ladder = ladder;
-        #[cfg(feature = "sim")]
-        if matches!(import, Some(ImportWindow::Restricted(_))) {
-            crate::sim_metrics::record_routing_counter("fabric_wan_spatial_budget_published");
-        }
+
         self.0.store(Arc::new(VideoStatsSnapshot {
             import,
             layers: vec![(encoding, stats)],
         }));
+        true
     }
 }
 #[derive(Debug, Clone)]
@@ -544,7 +569,7 @@ impl VideoStats {
 
     // A paused primary still owns its rank. Do not offer it to the
     // allocator before the first measured snapshot replaces the seed.
-    pub(crate) fn seed_paused(&self, paused: impl Iterator<Item = SourceEncoding>) {
+    pub fn seed_paused(&self, paused: impl Iterator<Item = SourceEncoding>) {
         let mut snapshot = self.0.load_full();
         for encoding in paused {
             if let Some((_, stats)) = Arc::make_mut(&mut snapshot)
@@ -578,24 +603,28 @@ impl VideoStats {
         self.0.store(Arc::new(snapshot));
     }
 
-    pub(crate) fn wan_allowed_targets(&self) -> Option<u32> {
+    pub fn wan_allowed_targets(
+        &self,
+        restrict: impl FnOnce(MeasuredTargetLadder, u32) -> MeasuredTargetLadder,
+    ) -> Option<u32> {
         let snapshot = self.0.load();
         if let Some(ImportWindow::Restricted(bps)) = snapshot.import {
             let ladder = snapshot.layers.first()?.1.spatial_ladder?;
-            return Some(wan_budget::apply(ladder, bps).context.active_targets);
+            return Some(restrict(ladder, bps).context.active_targets);
         }
         None
     }
 
-    pub(crate) fn allocation_layer_states(&self) -> TrackStates {
+    pub fn allocation_layer_states(
+        &self,
+        restrict: impl FnOnce(MeasuredTargetLadder, u32) -> MeasuredTargetLadder,
+    ) -> TrackStates {
         let snapshot = self.0.load();
         let mut layers = snapshot.layers.clone();
         if let Some(ImportWindow::Restricted(bps)) = snapshot.import
             && let [(_, stats)] = layers.as_mut_slice()
         {
-            stats.spatial_ladder = stats
-                .spatial_ladder
-                .map(|ladder| wan_budget::apply(ladder, bps));
+            stats.spatial_ladder = stats.spatial_ladder.map(|ladder| restrict(ladder, bps));
         }
         layers
     }
@@ -627,8 +656,8 @@ impl Track {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn data_publication(
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn data_publication(
         meta: TrackMeta,
         delivery: pulsebeam_proto::state::DataDelivery,
     ) -> Self {
@@ -639,7 +668,7 @@ impl Track {
         )
     }
 
-    pub(crate) fn opaque(
+    pub fn opaque(
         meta: TrackMeta,
         facts: pulsebeam_proto::state::DataTrack,
         fabric_source: Option<std::num::NonZeroU64>,
@@ -662,7 +691,7 @@ impl Track {
         })
     }
 
-    pub(crate) fn fabric_data_source(&self) -> Option<std::num::NonZeroU64> {
+    pub fn fabric_data_source(&self) -> Option<std::num::NonZeroU64> {
         match self {
             Self::Data(track) => track.fabric_source,
             _ => None,
@@ -677,7 +706,7 @@ impl Track {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn meta_mut(&mut self) -> &mut TrackMeta {
         match self {
             Self::Audio(track) => &mut track.meta,
@@ -694,7 +723,7 @@ impl Track {
         self.id().kind()
     }
 
-    pub(crate) fn described(&self) -> bool {
+    pub fn described(&self) -> bool {
         match self {
             Self::Video(video) => video.guarantees_video_dd,
             Self::Data(data) => data.facts.require_descriptor,
@@ -720,7 +749,7 @@ impl Track {
         }
     }
 
-    pub(crate) fn stats(&self) -> Option<VideoStats> {
+    pub fn stats(&self) -> Option<VideoStats> {
         match self {
             Self::Data(data) => data.layers.as_ref().map(|layers| layers.1.clone()),
             Self::Video(video) => Some(video.stats.clone()),
@@ -732,7 +761,7 @@ impl Track {
         self.layers().iter().min_by_key(|l| l.quality)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn by_quality(&self, quality: LayerQuality) -> Option<&TrackLayer> {
         self.layers().iter().find(|l| l.quality == quality)
     }
@@ -795,20 +824,18 @@ pub fn new_audio(meta: TrackMeta) -> (UpstreamTrack, Track) {
 }
 
 /// Entries are in signaling order, including paused ranks.
-pub(crate) struct RankedEncodings(
-    arrayvec::ArrayVec<(SourceEncoding, Option<Rid>), MAX_SIMULCAST_LAYERS>,
-);
+pub struct RankedEncodings(arrayvec::ArrayVec<(SourceEncoding, Option<Rid>), MAX_SIMULCAST_LAYERS>);
 
 impl RankedEncodings {
     fn single(encoding: SourceEncoding) -> Self {
         Self([(encoding, None)].into_iter().collect())
     }
 
-    pub(crate) fn single_ssrc(ssrc: Ssrc) -> Self {
+    pub fn single_ssrc(ssrc: Ssrc) -> Self {
         Self::single(SourceEncoding::Ssrc(ssrc))
     }
 
-    pub(crate) fn rids(rids: &[impl AsRef<str>]) -> Option<Self> {
+    pub fn rids(rids: &[impl AsRef<str>]) -> Option<Self> {
         if rids.is_empty() {
             return Some(Self::single(SourceEncoding::Rid(None)));
         }
@@ -820,9 +847,7 @@ impl RankedEncodings {
         Some(ranked)
     }
 
-    pub(crate) fn ssrcs<'a>(
-        sources: impl IntoIterator<Item = (Ssrc, Option<&'a str>)>,
-    ) -> Option<Self> {
+    pub fn ssrcs<'a>(sources: impl IntoIterator<Item = (Ssrc, Option<&'a str>)>) -> Option<Self> {
         let mut ranked = Self(Default::default());
         for (ssrc, name) in sources {
             let rid = name.map(Rid::new).transpose().ok()?;
@@ -843,7 +868,7 @@ impl RankedEncodings {
     }
 }
 
-pub(crate) fn new_layered_encodings(
+pub fn new_layered_encodings(
     meta: TrackMeta,
     opaque: Option<pulsebeam_proto::state::DataTrack>,
     encodings: RankedEncodings,
@@ -903,47 +928,100 @@ pub(crate) fn new_layered_encodings(
     )
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
+#[expect(
+    clippy::expect_used,
+    reason = "Only test fixtures construct predetermined valid names and encoding sets"
+)]
 pub mod test_utils {
     use super::*;
+    use pulsebeam_core::identity::{ConnectionId, PublicationId};
+    pub fn fixture_publication(
+        connection: ConnectionId,
+        kind: TrackKind,
+        name: &str,
+    ) -> PublicationKey {
+        fixture_publication_at(connection, kind, name, std::num::NonZeroU64::MIN)
+    }
+
+    pub fn fixture_publication_at(
+        connection: ConnectionId,
+        kind: TrackKind,
+        name: &str,
+        incarnation: std::num::NonZeroU64,
+    ) -> PublicationKey {
+        use sha3::{Digest, Sha3_256};
+        let mut hash = Sha3_256::new();
+        hash.update(b"pulsebeam.fixture.publication");
+        hash.update(connection.as_bytes());
+        hash.update([kind as u8]);
+        hash.update(incarnation.get().to_be_bytes());
+        hash.update(name.as_bytes());
+        let digest = hash.finalize();
+        let mut bytes = [0u8; 16];
+        for (byte, input) in bytes.iter_mut().zip(digest.iter()) {
+            *byte = *input;
+        }
+        if let Some(version) = bytes.get_mut(6) {
+            *version = (*version & 0x0f) | 0x70;
+        }
+        if let Some(variant) = bytes.get_mut(8) {
+            *variant = (*variant & 0x3f) | 0x80;
+        }
+        PublicationKey::new(kind, PublicationId::from_bytes(bytes))
+    }
+    pub fn fixture_participant_id() -> ParticipantId {
+        ParticipantId::new(&ConnectionId::new().as_str())
+            .expect("UUIDs are valid participant names")
+    }
 
     pub fn make_video_track(
         participant_id: ParticipantId,
-        connection_id: crate::entity::ConnectionId,
+        connection_id: pulsebeam_core::identity::ConnectionId,
         mid: Mid,
         layers: Vec<Rid>,
     ) -> (UpstreamTrack, Track) {
-        let publication_id =
-            crate::entity::fixture_publication(connection_id, TrackKind::Video, &mid);
+        let publication_id = crate::client::track::test_utils::fixture_publication(
+            connection_id,
+            TrackKind::Video,
+            &mid,
+        );
         let meta = TrackMeta {
             connection_id,
             track_id: None,
-            room: crate::entity::ProjectRoomKey::fixture(
-                crate::entity::RoomId::new("test-room").unwrap(),
+            room: crate::client::track::ProjectRoomKey::fixture(
+                pulsebeam_core::identity::RoomId::new("test-room").expect("valid fixture room"),
             ),
             id: publication_id,
             origin: participant_id,
         };
-        new_layered_encodings(meta, None, RankedEncodings::rids(&layers).unwrap())
+        new_layered_encodings(
+            meta,
+            None,
+            RankedEncodings::rids(&layers).expect("ranked fixture encodings"),
+        )
     }
 
     pub fn make_audio_track(
         participant_id: ParticipantId,
-        connection_id: crate::entity::ConnectionId,
+        connection_id: pulsebeam_core::identity::ConnectionId,
         mid: Mid,
     ) -> (UpstreamTrack, Track) {
-        let publication_id =
-            crate::entity::fixture_publication(connection_id, TrackKind::Audio, &mid);
+        let publication_id = crate::client::track::test_utils::fixture_publication(
+            connection_id,
+            TrackKind::Audio,
+            &mid,
+        );
         let meta = TrackMeta {
             connection_id,
             track_id: None,
-            room: crate::entity::ProjectRoomKey::fixture(
-                crate::entity::RoomId::new("test-room").unwrap(),
+            room: crate::client::track::ProjectRoomKey::fixture(
+                pulsebeam_core::identity::RoomId::new("test-room").expect("valid fixture room"),
             ),
             id: publication_id,
             origin: participant_id,
         };
-        crate::track::new_audio(meta)
+        crate::client::track::new_audio(meta)
     }
 }
 
@@ -980,7 +1058,7 @@ mod vla_tests {
     #[test]
     fn temporal_ladder_and_framerate_flow_into_stream_state() {
         use super::{vla_stream_framerate, vla_stream_temporal_cumulative_kbps};
-        use crate::rtp::monitor::StreamStats;
+        use crate::client::monitor::StreamStats;
         use pulsebeam_core::vla::ResolutionAndFramerate;
 
         let mut s = stream(&[300, 450, 600]);
@@ -1056,10 +1134,10 @@ mod simulcast_pause_tests {
     /// A three-encoding video track and a starting instant.
     fn track() -> (UpstreamTrack, Instant) {
         let now = Instant::now();
-        let participant = crate::entity::fixture_participant_id();
+        let participant = crate::client::track::test_utils::fixture_participant_id();
         let (upstream, _) = test_utils::make_video_track(
             participant,
-            crate::entity::ConnectionId::new(),
+            pulsebeam_core::identity::ConnectionId::new(),
             Mid::new("v").unwrap(),
             vec![
                 Rid::new("q").unwrap(),

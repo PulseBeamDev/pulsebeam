@@ -24,13 +24,6 @@ impl From<TrackRefusal> for crate::cluster::fabric::interest::Error {
     }
 }
 
-impl ProjectRoomKey {
-    /// Application IDs exclude slash and star. No escaping or normalization is needed.
-    pub fn fabric_namespace(self) -> String {
-        interest::namespace(self.project, self.room)
-    }
-}
-
 /// A logical name can identify multiple simultaneous publications.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SourceName {

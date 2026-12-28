@@ -111,87 +111,64 @@ pub(crate) fn spatial_filtered_marker(
     Some(descriptor.end_of_frame && descriptor.frame_dependencies.spatial_id == spatial)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct DecodeTargetRateContext {
-    pub(crate) structure_origin: u64,
-    pub(crate) active_targets: u32,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum DecodeTargetSample {
-    #[default]
-    None,
-    Unknown {
-        through: u64,
-    },
-    Measured {
-        context: DecodeTargetRateContext,
-        through: u64,
-        bytes: [u64; crate::rtp::monitor::MAX_LADDER_TARGETS],
-        pictures: [u64; crate::rtp::monitor::MAX_LADDER_TARGETS],
-    },
-}
-
-impl DecodeTargetSample {
-    fn record(
-        &mut self,
-        position: u64,
-        qualified: Option<&Qualified>,
-        source: &SourceContext,
-        profile: Profile,
-        payload_bytes: usize,
-    ) {
-        if let Self::Unknown { through } = self {
-            *through = (*through).max(position);
-            return;
-        }
-        let Some(qualified) = qualified else {
-            let through = match *self {
-                Self::Measured { through, .. } => through.max(position),
-                _ => position,
-            };
-            *self = Self::Unknown { through };
-            return;
+use pulsebeam_endpoint::client::monitor::{DecodeTargetRateContext, DecodeTargetSample};
+fn record_sample(
+    sample: &mut DecodeTargetSample,
+    position: u64,
+    qualified: Option<&Qualified>,
+    source: &SourceContext,
+    profile: Profile,
+    payload_bytes: usize,
+) {
+    if let DecodeTargetSample::Unknown { through } = sample {
+        *through = (*through).max(position);
+        return;
+    }
+    let Some(qualified) = qualified else {
+        let through = match *sample {
+            DecodeTargetSample::Measured { through, .. } => through.max(position),
+            _ => position,
         };
-        let structure = (matches!(profile, Profile::Vp9 | Profile::Av1 | Profile::Opaque)
-            && qualified.descriptor.end_of_frame)
-            .then(|| source.structure_for(qualified))
-            .flatten();
-        let payload_bytes = u64::try_from(payload_bytes).unwrap_or(u64::MAX);
-        let context = DecodeTargetRateContext {
-            structure_origin: qualified.structure_origin,
-            active_targets: qualified.active_targets.unwrap_or(0),
-        };
-        use crate::rtp::monitor::MAX_LADDER_TARGETS;
-        let (mut bytes, mut pictures) = match *self {
-            Self::Measured {
-                context: previous,
-                bytes,
-                pictures,
-                ..
-            } if previous == context => (bytes, pictures),
-            _ => ([0; MAX_LADDER_TARGETS], [0; MAX_LADDER_TARGETS]),
-        };
-        for (target, (total, pictures)) in bytes.iter_mut().zip(&mut pictures).enumerate() {
-            if (qualified.active_targets.unwrap_or(0) & (1 << target)) != 0
-                && qualified.descriptor.is_in_decode_target(target)
-            {
-                *total = total.saturating_add(payload_bytes);
-                if let Ok(target) = u8::try_from(target)
-                    && spatial_filtered_marker(qualified, structure, target) == Some(true)
-                {
-                    *pictures = pictures.saturating_add(1);
-                }
-            }
-        }
-        *self = Self::Measured {
-            context,
-            through: position,
+        *sample = DecodeTargetSample::Unknown { through };
+        return;
+    };
+    let structure = (matches!(profile, Profile::Vp9 | Profile::Av1 | Profile::Opaque)
+        && qualified.descriptor.end_of_frame)
+        .then(|| source.structure_for(qualified))
+        .flatten();
+    let payload_bytes = u64::try_from(payload_bytes).unwrap_or(u64::MAX);
+    let context = DecodeTargetRateContext {
+        structure_origin: qualified.structure_origin,
+        active_targets: qualified.active_targets.unwrap_or(0),
+    };
+    use crate::rtp::monitor::MAX_LADDER_TARGETS;
+    let (mut bytes, mut pictures) = match *sample {
+        DecodeTargetSample::Measured {
+            context: previous,
             bytes,
             pictures,
-        };
+            ..
+        } if previous == context => (bytes, pictures),
+        _ => ([0; MAX_LADDER_TARGETS], [0; MAX_LADDER_TARGETS]),
+    };
+    for (target, (total, pictures)) in bytes.iter_mut().zip(&mut pictures).enumerate() {
+        if (qualified.active_targets.unwrap_or(0) & (1 << target)) != 0
+            && qualified.descriptor.is_in_decode_target(target)
+        {
+            *total = total.saturating_add(payload_bytes);
+            if let Ok(target) = u8::try_from(target)
+                && spatial_filtered_marker(qualified, structure, target) == Some(true)
+            {
+                *pictures = pictures.saturating_add(1);
+            }
+        }
     }
+    *sample = DecodeTargetSample::Measured {
+        context,
+        through: position,
+        bytes,
+        pictures,
+    };
 }
 
 #[derive(Default)]
@@ -492,7 +469,8 @@ impl Input {
             if let Some(structure) = resolved.and_then(|dd| dd_structure(profile, dd)) {
                 self.pending.structure = Some(structure);
             }
-            self.pending.sample.record(
+            record_sample(
+                &mut self.pending.sample,
                 position,
                 resolved,
                 &self.context,
@@ -549,7 +527,13 @@ impl Input {
                 if profile == Profile::Av1 && ladder.is_some() {
                     crate::sim_metrics::record_routing_counter("fabric_import_av1_ladder");
                 }
-                stats.observe_import_ladder(ladder, window);
+                let _published = stats.observe_import_ladder(ladder, window);
+                #[cfg(feature = "sim")]
+                if _published && matches!(window, Some(crate::track::ImportWindow::Restricted(_))) {
+                    crate::sim_metrics::record_routing_counter(
+                        "fabric_wan_spatial_budget_published",
+                    );
+                }
             }
             if let Some((feedback, out)) = endpoint {
                 // A slow owner coalesces counters, never packet images or a backlog of observations.

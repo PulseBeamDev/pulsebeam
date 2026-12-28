@@ -3,7 +3,7 @@ use pulsebeam_runtime::time::{Duration, Instant};
 
 // Fabric has explicit structure and active-mask epochs. Sample those epochs
 // promptly while retaining the same asymmetric smoothing for mature rates.
-pub(crate) const FABRIC_SAMPLE_WINDOW: Duration = Duration::from_millis(1500);
+pub const FABRIC_SAMPLE_WINDOW: Duration = Duration::from_millis(1500);
 
 /// Missing eligibility invalidates the window rather than counting it as zero.
 #[derive(Debug)]
@@ -66,14 +66,14 @@ impl TargetRates {
             } else {
                 let rate = *bytes as f64 * 8.0 / elapsed.as_secs_f64();
                 filter.update(now, rate);
-                *cost = u32::try_from(crate::bitrate::saturating_bps(filter.current()))
+                *cost = u32::try_from(crate::client::bitrate::saturating_bps(filter.current()))
                     .unwrap_or(u32::MAX);
             }
             *bytes = 0;
         }
         for (fps, pictures) in self.fps.iter_mut().zip(&mut self.pictures) {
             let rate = (*pictures as f64 / elapsed.as_secs_f64()).round();
-            *fps = u16::try_from(crate::bitrate::saturating_bps(rate)).unwrap_or(u16::MAX);
+            *fps = u16::try_from(crate::client::bitrate::saturating_bps(rate)).unwrap_or(u16::MAX);
             *pictures = 0;
         }
         self.start = Some(now);

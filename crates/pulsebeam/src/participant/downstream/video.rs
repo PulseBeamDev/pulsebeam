@@ -756,7 +756,7 @@ fn track_states(track: &Track) -> LayerStates {
     let Some(stats) = track.stats() else {
         return LayerStates::new();
     };
-    let states = stats.allocation_layer_states();
+    let states = stats.allocation_layer_states(crate::fabric::wan_budget::apply);
     debug_assert_eq!(
         states.len(),
         track.layers().len(),

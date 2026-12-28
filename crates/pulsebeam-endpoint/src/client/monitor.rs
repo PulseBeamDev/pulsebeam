@@ -5,16 +5,37 @@
 //! wrap does not fail — it reports a bitrate that was never observed and the
 //! allocator sizes the ladder to it.
 
-use crate::bitrate::Bitrate;
+use crate::client::bitrate::Bitrate;
 use pulsebeam_runtime::time::Instant;
 use std::time::Duration;
 
-use crate::entity::TrackKind;
+use pulsebeam_core::identity::TrackKind;
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecodeTargetRateContext {
+    pub structure_origin: u64,
+    pub active_targets: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DecodeTargetSample {
+    #[default]
+    None,
+    Unknown {
+        through: u64,
+    },
+    Measured {
+        context: DecodeTargetRateContext,
+        through: u64,
+        bytes: [u64; MAX_LADDER_TARGETS],
+        pictures: [u64; MAX_LADDER_TARGETS],
+    },
+}
 mod structure;
-pub(crate) use structure::StreamFacts;
+pub use structure::StreamFacts;
 
 mod target_rate;
-pub(crate) use target_rate::FABRIC_SAMPLE_WINDOW;
+pub use target_rate::FABRIC_SAMPLE_WINDOW;
 use target_rate::TargetRates;
 
 const SIMULCAST_LAYER_PAUSE_TIMEOUT: Duration = Duration::from_millis(1000);
@@ -139,22 +160,22 @@ pub struct StreamStats {
     pub measured_decode_target_bps: [u32; MAX_LADDER_TARGETS],
     /// Full frame rate (fps) from VLA. `0` = unknown.
     pub full_fps: u32,
-    pub(crate) spatial_dd: bool,
-    pub(crate) spatial_ladder: Option<MeasuredTargetLadder>,
+    pub spatial_dd: bool,
+    pub spatial_ladder: Option<MeasuredTargetLadder>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct MeasuredTargetLadder {
-    pub(crate) context: crate::fabric::DecodeTargetRateContext,
-    pub(crate) through: u64,
-    pub(crate) heights: [u16; MAX_LADDER_TARGETS],
-    pub(crate) payload_bps: [u32; MAX_LADDER_TARGETS],
-    pub(crate) fps: [u16; MAX_LADDER_TARGETS],
+pub struct MeasuredTargetLadder {
+    pub context: crate::client::monitor::DecodeTargetRateContext,
+    pub through: u64,
+    pub heights: [u16; MAX_LADDER_TARGETS],
+    pub payload_bps: [u32; MAX_LADDER_TARGETS],
+    pub fps: [u16; MAX_LADDER_TARGETS],
 }
 
 impl MeasuredTargetLadder {
-    pub(crate) fn target(&self, index: usize) -> Option<(u16, u16, u32)> {
+    pub fn target(&self, index: usize) -> Option<(u16, u16, u32)> {
         Some((
             *self.heights.get(index)?,
             *self.fps.get(index)?,
@@ -218,7 +239,7 @@ impl StreamStats {
         self.height
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn quality(&self) -> StreamQuality {
         self.quality
     }
@@ -262,19 +283,19 @@ impl StreamStats {
     /// Says nothing about whether it is currently active: a pause must not by
     /// itself disqualify a layer, which is the property the oscillation tests
     /// pin.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn is_activation_candidate(&self) -> bool {
         self.quality != StreamQuality::Bad
     }
 
     /// Test builder. Plain field writes; kept as a builder only so existing
     /// call sites read the same.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn update_for_test(&mut self) -> &mut Self {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn bitrate(&mut self, bps: u64) -> &mut Self {
         let v = u32::try_from(bps).unwrap_or(u32::MAX);
         self.bitrate_bps = v;
@@ -288,14 +309,14 @@ impl StreamStats {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn set_inactive(&mut self, val: bool) -> &mut Self {
         self.inactive = val;
         self.healthy = !val;
         self
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn set_decode_target_count(&mut self, count: u8) -> &mut Self {
         self.decode_targets = count.max(1);
         self
@@ -341,7 +362,7 @@ pub struct StreamMonitor {
     cost_filter: RateFilter,
     stable_filter: RateFilter,
     target_rates: TargetRates,
-    fabric_target_context: Option<(Option<crate::fabric::DecodeTargetRateContext>, u64)>,
+    fabric_target_context: Option<(Option<crate::client::monitor::DecodeTargetRateContext>, u64)>,
 
     current_quality: StreamQuality,
     quality_transition_since: Option<Instant>,
@@ -352,7 +373,7 @@ pub struct StreamMonitor {
 impl StreamMonitor {
     pub fn new(kind: TrackKind, stream_id: String, stats: StreamStats) -> Self {
         let now = Instant::now();
-        let nominal_bitrate_bps = crate::bitrate::saturating_bps(stats.bitrate_bps());
+        let nominal_bitrate_bps = crate::client::bitrate::saturating_bps(stats.bitrate_bps());
         // Audio has no simulcast layer to select between, so there's nothing
         // for a loss-driven quality signal to act on yet; stubbed Excellent
         // rather than run the (currently video-only) hysteresis machinery
@@ -392,7 +413,7 @@ impl StreamMonitor {
         }
     }
 
-    pub(crate) fn observe_primary(&mut self, arrival: Instant, seq: u64, payload_len: usize) {
+    pub fn observe_primary(&mut self, arrival: Instant, seq: u64, payload_len: usize) {
         let was_inactive = self.stats.is_inactive();
         let may_activate = !self.vla_inactive;
         self.last_packet_at = arrival;
@@ -434,7 +455,7 @@ impl StreamMonitor {
         }
     }
 
-    pub(crate) fn restart_loss_window(&mut self, now: Instant) {
+    pub fn restart_loss_window(&mut self, now: Instant) {
         self.window_highest_seq = None;
         self.window_start_seq = 0;
         self.window_actual_packets = 0;
@@ -444,12 +465,12 @@ impl StreamMonitor {
         self.quality_transition_last_evidence = None;
     }
 
-    pub(crate) fn measure_fabric_targets(
+    pub fn measure_fabric_targets(
         &mut self,
         now: Instant,
-        sample: crate::fabric::DecodeTargetSample,
+        sample: crate::client::monitor::DecodeTargetSample,
     ) -> bool {
-        use crate::fabric::DecodeTargetSample;
+        use crate::client::monitor::DecodeTargetSample;
         if self.vla_inactive || self.stats.decode_target_count() < 2 {
             return false;
         }
@@ -493,7 +514,7 @@ impl StreamMonitor {
         }
     }
 
-    pub(crate) fn measured_spatial_ladder(&self) -> Option<MeasuredTargetLadder> {
+    pub fn measured_spatial_ladder(&self) -> Option<MeasuredTargetLadder> {
         let (context, through) = self.fabric_target_context?;
         let context = context?;
         let stats = self.stats;
@@ -544,7 +565,7 @@ impl StreamMonitor {
         }
     }
 
-    pub(crate) fn apply_stream_facts(&mut self, facts: StreamFacts) {
+    pub fn apply_stream_facts(&mut self, facts: StreamFacts) {
         if let Some(count) = facts.decode_targets {
             self.set_decode_target_count(count);
         }
@@ -621,7 +642,7 @@ impl StreamMonitor {
         debug_assert_eq!(self.stats.bitrate_bps, 0);
     }
 
-    pub(crate) fn observe_height(&mut self, height: u32) {
+    pub fn observe_height(&mut self, height: u32) {
         debug_assert_ne!(height, 0);
         self.stats.set_height(height);
     }
@@ -672,9 +693,9 @@ impl StreamMonitor {
         // Both signals move together. They are fields of one value now, so that
         // is structural rather than something the packing arranged.
         self.stats.bitrate_bps =
-            u32::try_from(crate::bitrate::saturating_bps(reactive)).unwrap_or(u32::MAX);
+            u32::try_from(crate::client::bitrate::saturating_bps(reactive)).unwrap_or(u32::MAX);
         self.stats.stable_bitrate_bps =
-            u32::try_from(crate::bitrate::saturating_bps(stable)).unwrap_or(u32::MAX);
+            u32::try_from(crate::client::bitrate::saturating_bps(stable)).unwrap_or(u32::MAX);
         // Step A: Inactivity & Flap Prevention
         let time_since_last_packet = now.saturating_duration_since(self.last_packet_at);
         let was_inactive = self.stats.is_inactive();
@@ -968,7 +989,7 @@ impl BitrateEstimate {
         self.tick_bps
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn is_warm(&self) -> bool {
         self.warm
     }
@@ -980,7 +1001,7 @@ mod test {
     // Fixtures build timelines by hand; an overflow in one should fail the
     // test rather than clamp into a passing state.
     use super::*;
-    use crate::fabric::{DecodeTargetRateContext, DecodeTargetSample};
+
     use more_asserts::{assert_ge, assert_le};
     use pulsebeam_runtime::time::Instant;
     use std::time::Duration;
@@ -1489,8 +1510,8 @@ mod test {
     }
 
     fn send_tick(bwe: &mut BitrateEstimate, now: &mut Instant, tick_dur: Duration, bps: f64) {
-        *now += tick_dur;
-        let bytes = usize::try_from(crate::bitrate::saturating_bps(
+        *now = now.checked_add(tick_dur).expect("finite test tick");
+        let bytes = usize::try_from(crate::client::bitrate::saturating_bps(
             bps * tick_dur.as_secs_f64() / 8.0,
         ))
         .unwrap_or(usize::MAX);

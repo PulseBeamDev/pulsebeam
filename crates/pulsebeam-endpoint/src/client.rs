@@ -4,10 +4,13 @@ use pulsebeam_core::auth::{
 
 use media::{Direction, MediaKind, Mid};
 use pulsebeam_rtc::{AcceptError, LocalCandidate};
+pub mod bitrate;
 pub mod datagram;
 pub mod egress;
 pub mod ingress;
 mod lifecycle;
+pub mod monitor;
+pub mod track;
 pub use lifecycle::{Connection, DisconnectReason, MAX_UPSTREAM_SLOT_PER_TYPE};
 pub mod media;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

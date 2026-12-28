@@ -3866,14 +3866,20 @@ dependencies = [
 name = "pulsebeam-endpoint"
 version = "0.3.2"
 dependencies = [
+ "arc-swap",
  "arrayvec",
  "bytes",
+ "more-asserts",
  "pulsebeam-app",
  "pulsebeam-clock",
  "pulsebeam-core",
  "pulsebeam-proto",
  "pulsebeam-rtc",
+ "pulsebeam-runtime",
+ "serde",
+ "sha3",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

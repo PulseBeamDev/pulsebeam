@@ -44,6 +44,7 @@ use pulsebeam_transport::dtls_srtp::wan::fabric::Need;
 use subscriber::Subscriber as Grant;
 use target_demand::{PictureChain, Viewer};
 mod picture;
+pub(crate) mod wan_budget;
 pub(crate) use picture::PicturePublisher;
 pub(crate) mod subscriber;
 pub(crate) mod target_demand;
@@ -59,10 +60,10 @@ mod history;
 mod repair;
 #[cfg(test)]
 pub(crate) use history::spatial_filtered_marker;
-pub(crate) use history::{
-    DecodeTargetRateContext, DecodeTargetSample, dd_structure, final_spatial,
-};
 use history::{History, Measurement};
+pub(crate) use history::{dd_structure, final_spatial};
+#[cfg(test)]
+pub(crate) use pulsebeam_endpoint::client::monitor::{DecodeTargetRateContext, DecodeTargetSample};
 pub(crate) use repair::{Request as RepairRequest, Waiters as RepairWaiters};
 
 // Queue, prefetch and reordering share slots. Reserve one for fanout and

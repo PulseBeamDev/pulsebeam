@@ -1,4 +1,4 @@
-pub mod monitor;
+pub(crate) use pulsebeam_endpoint::client::monitor;
 pub(crate) mod publisher_clock;
 
 #[cfg(test)]

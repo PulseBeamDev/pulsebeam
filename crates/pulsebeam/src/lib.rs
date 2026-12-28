@@ -23,7 +23,6 @@ compile_error!(
      simulator) build elsewhere; the server binary does not."
 );
 
-mod bitrate;
 mod clock;
 pub mod cluster;
 mod control;
@@ -34,14 +33,13 @@ use pulsebeam_steer::{SocketBinding, SocketId};
 pub(crate) mod keys;
 pub mod link;
 pub(crate) mod log;
-use pulsebeam_endpoint::client::media;
+use pulsebeam_endpoint::client::{bitrate, media, track};
 pub mod node;
 mod participant;
 mod rtp;
 #[cfg(feature = "sim")]
 pub mod sim_metrics;
 mod socket;
-mod track;
 
 #[cfg(all(test, feature = "transport-conformance"))]
 #[path = "../../pulsebeam-rtc/tests/support/mod.rs"]

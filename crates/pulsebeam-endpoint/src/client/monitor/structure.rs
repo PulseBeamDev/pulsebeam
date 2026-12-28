@@ -3,7 +3,7 @@ use pulsebeam_core::dd::{DecodeTargetIndication, TemplateDependencyStructure};
 
 /// Sender declarations from a structure qualified by publication history.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StreamFacts {
+pub struct StreamFacts {
     /// Decode targets the Dependency Descriptor structure advertises, present
     /// only once a scalable keyframe has taught the structure.
     pub decode_targets: Option<u8>,
@@ -16,7 +16,7 @@ pub(crate) struct StreamFacts {
 }
 
 impl StreamFacts {
-    pub(crate) fn from_structure(structure: &TemplateDependencyStructure) -> Self {
+    pub fn from_structure(structure: &TemplateDependencyStructure) -> Self {
         Self {
             decode_targets: Some(structure.decode_target_count),
             decode_target_heights: Some(decode_target_heights(structure)),
