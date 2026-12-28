@@ -75,7 +75,7 @@ async fn observe_displayed_spotlight(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn meet_spotlight_advances_the_selected_source_and_retires_the_old_one() -> TestResult<()> {
-    let destination = DestinationServer::start().await?;
+    let destination = DestinationServer::start(|node| node).await?;
     let meet = StaticServer::start(fixture("PULSEBEAM_MEET_EXPORT_ROOT")?).await?;
     let publishers = StaticServer::start(fixture("PULSEBEAM_WEB_FIXTURE_ROOT")?).await?;
     let publisher_script = fs::read_to_string(fixture("PULSEBEAM_MEET_PUBLISHERS")?)?;

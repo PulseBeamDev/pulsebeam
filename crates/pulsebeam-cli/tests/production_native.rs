@@ -235,6 +235,7 @@ async fn exchange_packets(agent: &Agent, endpoint: &placement::LiteEndpoint) -> 
         .data("Radar".into())?
         .subscribe_packets(None)?;
     let config = config(&endpoint.https, "linux-lite", false)?.session;
+    let mut clock = lite_fixture::opaque::AdmissionClock::start();
     let native = async {
         let ready = |event| {
             matches!(
@@ -249,6 +250,14 @@ async fn exchange_packets(agent: &Agent, endpoint: &placement::LiteEndpoint) -> 
         };
         ensure!(ready(rx.next().await?));
         rx.request_refresh()?;
+        loop {
+            if let PacketEvent::Write { accepted } =
+                rx.next().await?.context("subscriber closed")?
+            {
+                ensure!(accepted, "opaque refresh was not submitted");
+                break;
+            }
+        }
         // Fabric may refresh Lite as soon as the route installs, before
         // the Native receive port is ready. Lite waits for its return
         // subscription, so publish that leg only after opening the port.
@@ -264,8 +273,7 @@ async fn exchange_packets(agent: &Agent, endpoint: &placement::LiteEndpoint) -> 
             tx.next().await?.context("publisher closed")?,
             PacketEvent::Refresh
         ) {}
-        let mut origin = None;
-        for (index, delta) in [(0, 0), (1, 1800), (2, 3600)] {
+        for index in 0..=2 {
             let mut packet = loop {
                 if let PacketEvent::Primary { packet, .. } =
                     rx.next().await?.context("subscriber closed")?
@@ -274,8 +282,7 @@ async fn exchange_packets(agent: &Agent, endpoint: &placement::LiteEndpoint) -> 
                 }
             };
             ensure!(packet.payload == [0xff, index, 0x80, 7] && packet.marker);
-            let first = *origin.get_or_insert(packet.timestamp);
-            ensure!(packet.timestamp.wrapping_sub(first) == delta);
+            clock.observe(packet.timestamp)?;
             ensure!(
                 packet.capture_time.as_deref()
                     == Some(0xe8fe6f80_00000001u64.to_be_bytes().as_slice())
@@ -358,7 +365,7 @@ async fn production_native_i420(receiver_room: &str) -> Result<()> {
                 .await
                 .map(|(server, endpoint)| (server, Some(endpoint)))
         } else {
-            destination::DestinationServer::start()
+            destination::DestinationServer::start(|node| node)
                 .await
                 .map(|server| (server, None))
         }

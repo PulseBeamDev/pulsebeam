@@ -13,15 +13,14 @@ export async function publishWithSwap(
   agent: Agent,
   firstTrack: MediaStreamTrack,
   secondTrack: MediaStreamTrack,
+  codec: VideoCodec,
   observe: (
     publication: VideoPublication,
     input: "first" | "second",
     pipe: Pipe,
   ) => Promise<void>,
 ) {
-  const publication = agent
-    .video("camera")
-    .publish({ enabled: true, codec: VideoCodec.H264 });
+  const publication = agent.video("camera").publish({ enabled: true, codec });
   try {
     const first = VideoSource.fromTrack(firstTrack);
     try {
@@ -70,7 +69,10 @@ export function rejectCodecChange(publication: VideoPublication) {
   if (!mimeType) throw new Error("expected an admitted video format");
   let rejected = false;
   try {
-    publication.configure({ enabled: false, codec: VideoCodec.Av1 });
+    publication.configure({
+      enabled: false,
+      codec: mimeType === "video/av1" ? VideoCodec.H264 : VideoCodec.Av1,
+    });
   } catch (error) {
     if (
       !AgentError.Operation.instanceOf(error) ||

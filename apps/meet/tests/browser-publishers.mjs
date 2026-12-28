@@ -1,7 +1,8 @@
 async function startPublishers({ endpoint, room, tokens }) {
-  const { Agent, VideoCodec, VideoSource } = await import("/sdk/dist/index.js");
+  const { Agent, PublicationExecution, VideoCodec, VideoSource } =
+    await import("/sdk/dist/index.js");
 
-  function start(token, marker) {
+  async function start(token, marker) {
     const agent = new Agent({ endpoint, token });
     const canvas = document.createElement("canvas");
     canvas.width = 320;
@@ -25,6 +26,25 @@ async function startPublishers({ endpoint, room, tokens }) {
     agent.join(room);
     const timer = setInterval(paint, 65);
 
+    // join() records intent. Do not spend the viewer's playback deadline
+    // negotiating the two independent publisher connections.
+    const deadline = performance.now() + 20000;
+    while (true) {
+      const { inputAttached, inputError, admission } = publication.state();
+      const failure = inputError ?? admission.error ?? admission.executionError;
+      if (failure) throw new Error(failure.message);
+      if (
+        inputAttached &&
+        admission.execution === PublicationExecution.Installed
+      )
+        break;
+      if (performance.now() >= deadline)
+        throw new Error(
+          `Camera ${marker} not installed: agent=${agent.state().status}, execution=${admission.execution}, attached=${inputAttached}`,
+        );
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+
     return async () => {
       try {
         await publication.close();
@@ -38,9 +58,10 @@ async function startPublishers({ endpoint, room, tokens }) {
     };
   }
 
-  globalThis.stopMeetPublishers = {
-    dark: start(tokens.dark, 55),
-    bright: start(tokens.bright, 200),
-  };
+  const [dark, bright] = await Promise.all([
+    start(tokens.dark, 55),
+    start(tokens.bright, 200),
+  ]);
+  globalThis.stopMeetPublishers = { dark, bright };
   return true;
 }

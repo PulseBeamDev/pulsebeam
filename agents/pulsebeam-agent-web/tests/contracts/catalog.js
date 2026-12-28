@@ -3,7 +3,7 @@ export async function catalogContract({
   catalogToken,
   sender,
   room,
-  initialTrack,
+  hasInitialPublications,
   until,
   assert,
 }) {
@@ -20,11 +20,17 @@ export async function catalogContract({
   let deniedWatch;
   try {
     catalogAgent.join(room);
-    await until(
-      () => catalogWatch.state().status === WatchStatus.Live,
-      "WASM catalog page",
-    );
-    const initial = catalogWatch.state();
+    // A live page is a completed view, not a barrier for another peer's
+    // publication changes. Compare both cursors at the requested view.
+    let initial;
+    await until(() => {
+      initial = catalogWatch.state();
+      if (initial.status !== WatchStatus.Live) return false;
+      const metadata = initial.page
+        .participants()
+        .find((entry) => entry.id === "web-sender");
+      return metadata && hasInitialPublications(metadata.publications);
+    }, "WASM catalog contains current publication metadata");
     const page = initial.page;
     assert(
       (await catalogFirst.next()).observationRevision ===
@@ -42,12 +48,6 @@ export async function catalogContract({
     );
     const entries = page.participants();
     const metadata = entries.find((entry) => entry.id === "web-sender");
-    assert(
-      metadata?.publications.some(
-        (publication) => publication.trackId === initialTrack,
-      ),
-      "catalog contains real publication metadata",
-    );
     const presence = entries.find(
       (entry) => entry.id === "web-catalog-observer",
     );
@@ -216,7 +216,8 @@ export async function focusedCatalog({
       catalogToken,
       sender,
       room,
-      initialTrack: "catalog-initial",
+      hasInitialPublications: (publications) =>
+        publications.some((item) => item.trackId === "catalog-initial"),
       until,
       assert,
     });

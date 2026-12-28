@@ -124,7 +124,7 @@ js_run_binary(
 js_run_binary(
     name = "known_native_receiver",
     tool = ":quickstart_builder",
-    srcs = [":quickstart_source", ":package", ":node_modules", "//agents/pulsebeam-agent-web:package", "tests/contracts/known-native-receiver.ts"],
+    srcs = [":quickstart_source", ":package", ":node_modules", "//agents/pulsebeam-agent-web:package", "tests/contracts/known-native-receiver.ts", "tests/contracts/native-frame.ts"],
     args = ["known_native_receiver", "tests/contracts/known-native-receiver.ts"],
     chdir = package_name(),
     out_dirs = ["known_native_receiver"],
@@ -158,6 +158,7 @@ js_run_binary(
         ":node_modules",
         "tests/application-contract/recovery.tsx",
         "tests/contracts/generated-native-receiver.ts",
+        "tests/contracts/native-frame.ts",
         "//agents/pulsebeam-agent-web:application_contract_publisher",
     ],
     args = ["generated_native_receiver", "tests/contracts/generated-native-receiver.ts", "installed-generated-web"],

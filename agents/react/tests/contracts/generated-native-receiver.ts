@@ -20,6 +20,8 @@ import {
 import { createElement, useLayoutEffect, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { useResource } from "../../src/resource.js";
+import { checkNativeFrame } from "./native-frame.js";
+import { observeMediaPeers } from "../application-contract/recovery.js";
 export { recoveryFixture } from "../application-contract/recovery.js";
 
 function ReceiveVideo({
@@ -82,7 +84,9 @@ export async function receiveGenerated(config: {
   room: string;
   sourceRoom: string;
   catalogToken: string;
-}): Promise<boolean> {
+  protocol: "udp" | "tcp";
+  cameraMime: "video/h264" | "video/av1";
+}): Promise<[string, string, string]> {
   const agent = new Agent({
     endpoint: config.endpoint,
     token: config.token,
@@ -137,6 +141,7 @@ export async function receiveGenerated(config: {
   if (!container) throw new Error("missing React fixture root");
   const root = createRoot(container);
   let reception: VideoSubscription | undefined;
+  const { checkCodec, restore } = observeMediaPeers(config.protocol);
   try {
     reception = await new Promise<VideoSubscription>((resolve) => {
       root.render(createElement(ReceiveVideo, { camera, onOwner: resolve }));
@@ -469,11 +474,49 @@ export async function receiveGenerated(config: {
     cancellation.abort();
     if ((await pendingPlayback) || reception.state().closed)
       throw new Error("Cancelling playback must leave the subscription open");
-    agent.join(config.room);
     const videoSubscription = reception;
+    let publications: [string, string];
     let attachment: BorrowedMediaAttachment | undefined;
+    const screen = participant.video("screen");
+    const slides = screen.subscribe();
+    const decoded = async (
+      video: HTMLVideoElement,
+      subscription: VideoSubscription,
+      mime: "video/h264" | "video/av1",
+    ) => {
+      const camera = subscription === videoSubscription;
+      const canvas = document.createElement("canvas");
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      const context = canvas.getContext("2d");
+      if (
+        !context ||
+        canvas.width !== (camera ? 160 : 192) ||
+        canvas.height !== (camera ? 96 : 128)
+      )
+        throw new Error(`Wrong ${mime} geometry`);
+      context.drawImage(video, 0, 0);
+      const [red, green, blue, alpha] = context.getImageData(80, 48, 1, 1).data;
+      const expected = camera
+        ? red >= 150 && green >= 50
+        : [red, green, blue].every((value) => value > 30 && value < 90);
+      if (!expected || alpha !== 255) throw new Error(`Wrong ${mime} pixels`);
+      const stream = video.srcObject;
+      const track = stream instanceof MediaStream && stream.getVideoTracks()[0];
+      if (!track) throw new Error("Decoded video has no borrowed track");
+      const { sourceFormat, sourceTrackId } = subscription.state();
+      if (
+        !sourceTrackId ||
+        sourceFormat?.mimeType !== mime ||
+        sourceFormat.clockRate !== 90_000
+      )
+        throw new Error(`Expected admitted Native ${mime} source`);
+      await checkCodec("receiver", track, mime);
+      return { track, sourceTrackId };
+    };
     try {
-      const track = await new Promise<MediaStreamTrack>((resolve, reject) => {
+      agent.join(config.room);
+      const el = await new Promise<HTMLVideoElement>((resolve, reject) => {
         root.render(
           createElement(
             ReceiveVideo,
@@ -507,45 +550,42 @@ export async function receiveGenerated(config: {
               onError: () =>
                 reject(new Error("generated video playback failed")),
               onLoadedData(event: { currentTarget: HTMLVideoElement }) {
-                try {
-                  const video = event.currentTarget;
-                  const canvas = document.createElement("canvas");
-                  canvas.width = video.videoWidth;
-                  canvas.height = video.videoHeight;
-                  const context = canvas.getContext("2d");
-                  if (
-                    !context ||
-                    canvas.width !== 160 ||
-                    canvas.height !== 96
-                  ) {
-                    throw new Error("missing expected decoded video geometry");
-                  }
-                  context.drawImage(video, 0, 0);
-                  const pixel = context.getImageData(80, 48, 1, 1).data;
-                  if (pixel[0] < 150 || pixel[1] < 50 || pixel[3] !== 255) {
-                    throw new Error(
-                      "generated output did not decode native pixels",
-                    );
-                  }
-                  const stream = video.srcObject;
-                  const track =
-                    stream instanceof MediaStream && stream.getVideoTracks()[0];
-                  if (!track)
-                    throw new Error("Decoded video has no borrowed track");
-                  resolve(track);
-                } catch (error) {
-                  reject(error);
-                }
+                resolve(event.currentTarget);
               },
             }),
           ),
         );
       });
-      await attachment?.close();
-      if (track.readyState !== "ended" || reception.state().closed)
-        return false;
+      const cameraOutput = await decoded(el, reception, config.cameraMime);
+      const output = await slides.playbackOutput();
+      const video = document.createElement("video");
+      try {
+        const track = output.track();
+        if (!track) throw new Error("Missing screen playback track");
+        video.muted = true;
+        video.srcObject = new MediaStream([track]);
+        await video.play();
+        const screenOutput = await decoded(video, slides, "video/av1");
+        publications = [cameraOutput.sourceTrackId, screenOutput.sourceTrackId];
+        await attachment?.close();
+        if (
+          cameraOutput.track.readyState !== "ended" ||
+          reception.state().closed ||
+          track.readyState !== "live"
+        )
+          throw new Error(
+            "Playback close must retire only the borrowed camera track",
+          );
+      } finally {
+        video.srcObject = null;
+        await output.close();
+        output.uniffiDestroy();
+      }
     } finally {
       await attachment?.close();
+      await slides.close();
+      slides.uniffiDestroy();
+      screen.uniffiDestroy();
     }
     const events = participant.data("frame-events");
     const stream = events.subscribe();
@@ -556,28 +596,27 @@ export async function receiveGenerated(config: {
           "generated exact subscription did not receive a complete message",
         );
       }
-      const { data, participantId, publicationId, sequence } = event.inner;
+      const {
+        data,
+        participantId,
+        trackId,
+        publicationId,
+        delivery,
+        sequence,
+      } = event.inner;
       if (
-        data.length !== 11 ||
-        data[0] !== 0 ||
-        data[1] !== 255 ||
-        data[2] !== 128 ||
         participantId !== "native-publisher" ||
+        trackId !== "frame-events" ||
+        delivery !== DataDelivery.Reliable ||
         !publicationId ||
+        publicationId !== stream.state().sourceTrackId ||
         typeof sequence !== "bigint"
       ) {
         throw new Error(
           "generated data lost its payload or source attribution",
         );
       }
-      const timestamp = new DataView(
-        data.buffer,
-        data.byteOffset,
-        data.byteLength,
-      ).getBigInt64(3, true);
-      if (timestamp !== -9007199254740993n + sequence) {
-        throw new Error("generated message lost the application timestamp");
-      }
+      checkNativeFrame(data, sequence);
     } finally {
       await stream.close();
       stream.uniffiDestroy();
@@ -585,6 +624,7 @@ export async function receiveGenerated(config: {
     }
     const microphone = participant.audio("microphone");
     const listening = microphone.subscribe();
+    let audioId: string;
     try {
       const audioOutput = await listening.playbackOutput();
       try {
@@ -592,6 +632,15 @@ export async function receiveGenerated(config: {
         if (!track || track.kind !== "audio")
           throw new Error("missing exact audio track");
         await expectDecodedTone(track);
+        await checkCodec("receiver", track, "audio/opus");
+        const { sourceFormat, sourceTrackId } = listening.state();
+        if (
+          !sourceTrackId ||
+          sourceFormat?.mimeType !== "audio/opus" ||
+          sourceFormat.clockRate !== 48_000
+        )
+          throw new Error("Expected admitted Native Opus source");
+        audioId = sourceTrackId;
         await audioOutput.close();
         if (track.readyState !== "ended" || listening.state().closed) {
           throw new Error(
@@ -717,10 +766,14 @@ export async function receiveGenerated(config: {
       )
         throw error;
     }
-    return (
-      reception.state().closed && agent.state().status === AgentStatus.Closed
-    );
+    if (
+      !reception.state().closed ||
+      agent.state().status !== AgentStatus.Closed
+    )
+      throw new Error("Generated video subscription or agent did not close");
+    return [...publications, audioId];
   } finally {
+    restore();
     root.unmount();
     await reception?.close();
     await agent.close();

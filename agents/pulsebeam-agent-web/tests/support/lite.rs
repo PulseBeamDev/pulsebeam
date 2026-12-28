@@ -1,14 +1,15 @@
-use std::{cell::Cell, net::Ipv4Addr, time::Duration};
+use std::{cell::Cell, collections::VecDeque, net::Ipv4Addr, time::Duration};
 
 use agent_core::{
     AgentCommand, AgentConfig, DataDelivery, DesiredState, LiteResource, MediaKind, MediaSlot,
     PublicationIntent, TopicPublisher, TopicSubscriber, TrackSelector, VideoSubscription,
 };
 use lite_fixture::{Client, JoinCheck};
+use openh264::formats::YUVSource;
 use pulsebeam_agent_lite::{
     bindings::{Bindings, MediaScope, Primary, RtpPayload, WriteError},
     jitter,
-    media::{H264, H264Packets, PacketBudget, units},
+    media::{H264, PacketBudget, av1, units},
     message, udp,
 };
 use pulsebeam_core::identity::{ParticipantId, RoomId};
@@ -17,7 +18,7 @@ use pulsebeam_testdata::{QualityAudioSource, QualityVideoLayer, QualityVideoSour
 use thirtyfour::bidi::{BiDi, BrowsingContextId};
 
 use super::{TestResult, evaluate_json, mint_development_token};
-use crate::{destination::DestinationServer, placement::LiteEndpoint};
+use crate::{destination::DestinationServer, placement::LiteEndpoint, support::fixture_log};
 
 const ROOM: &str = "lite-browser-smoke";
 const BROWSER: &str = "shipped-browser";
@@ -29,7 +30,7 @@ pub async fn witness(
     destination: &DestinationServer,
     endpoint: &LiteEndpoint,
     expiry: u64,
-    script: &str,
+    protocol: &str,
 ) -> TestResult<()> {
     let room = RoomId::new(ROOM)?;
     let browser_token = mint_development_token(&room, &ParticipantId::new(BROWSER)?, expiry)?;
@@ -40,30 +41,50 @@ pub async fn witness(
         retry: Default::default(),
         log_level: Default::default(),
     };
-    let script = script
+    // Use --test_env=PULSEBEAM_LITE_AV1=1 for the whole-AV1 round trip
+    // instead of running a codec matrix in every browser invocation.
+    let av1 = std::env::var_os("PULSEBEAM_LITE_AV1").is_some();
+    let script = include_str!("../contracts/lite-agent-smoke.js")
+        .replace("__PROTOCOL__", protocol)
+        .replace("__LITE_AV1__", if av1 { "true" } else { "false" })
         .replace("__ENDPOINT__", &destination.endpoint())
         .replace("__TOKEN__", &browser_token);
     let browser_done = Cell::new(false);
-    tokio::time::timeout(Duration::from_secs(18), async {
+    let mut exchange = None;
+    let result = tokio::time::timeout(Duration::from_secs(18), async {
         tokio::try_join!(
             async {
-                let passed: bool = evaluate_json(bidi, context, &script).await?;
-                if !passed {
-                    return Err("shipped browser did not decode Lite media".into());
-                }
+                let media: [serde_json::Value; 4] = evaluate_json(bidi, context, &script).await?;
+                fixture_log(format_args!(
+                    "Lite UDP ↔ WebRTC {protocol}: {}",
+                    serde_json::to_string(&media)?
+                ));
                 browser_done.set(true);
                 Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
             },
-            drive(config, &endpoint.certificate, &browser_done),
+            drive(
+                config,
+                &endpoint.certificate,
+                &browser_done,
+                &mut exchange,
+                av1
+            ),
         )?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     })
-    .await
-    .map_err(|_| "browser/Lite interoperability deadline")??;
-    Ok(())
+    .await;
+    if !matches!(result, Ok(Ok(())))
+        && let Some(opaque) = exchange
+    {
+        fixture_log(format_args!(
+            "Lite opaque exchange at failure: {opaque:?} since_first_refresh={:?}",
+            opaque.since_first_refresh()
+        ));
+    }
+    result.map_err(|_| "browser/Lite interoperability deadline")?
 }
 
-fn intent() -> DesiredState {
+fn intent(av1: bool) -> DesiredState {
     let mut desired = DesiredState {
         connected: true,
         revision: 2,
@@ -88,7 +109,7 @@ fn intent() -> DesiredState {
         publication_id: String::new(),
         selector: Some(remote("browser-camera")),
         decode_target: None,
-        height: 180,
+        height: if av1 { 0 } else { 180 },
         min_height: 0,
         min_fps: 0,
         priority: 1,
@@ -106,18 +127,85 @@ fn intent() -> DesiredState {
     desired
 }
 
-#[derive(Default)]
+fn check_camera(unit: &[u8]) -> TestResult<()> {
+    let mut decoder = openh264::decoder::Decoder::new()?;
+    let image = decoder
+        .decode(unit)?
+        .ok_or("browser IDR produced no picture")?;
+    if image.dimensions() != (320, 180) {
+        return Err(format!("wrong browser camera dimensions: {:?}", image.dimensions()).into());
+    }
+    let mut rgb = vec![0; image.rgb8_len()];
+    image.write_rgb8(&mut rgb);
+    let pixel = rgb
+        .as_chunks::<3>()
+        .0
+        .get(90 * 320 + 160)
+        .ok_or("missing center pixel")?;
+    // Either canvas color can be first when the subscription becomes live.
+    if ![[0x20, 0xa0, 0xff], [0xff, 0x80, 0x20]]
+        .iter()
+        .any(|color| {
+            pixel
+                .iter()
+                .zip(color)
+                .all(|(actual, expected)| actual.abs_diff(*expected) < 32)
+        })
+    {
+        return Err(format!("wrong browser camera pixel: {pixel:?}").into());
+    }
+    fixture_log(format_args!("Lite decoded H.264 320x180 RGB={pixel:?}"));
+    Ok(())
+}
+
+fn browser_tone(decoder: &mut opus::Decoder, packet: &[u8]) -> TestResult<bool> {
+    let mut pcm = vec![0.0; 5760];
+    let count = decoder.decode_float(packet, &mut pcm, false)?;
+    let samples = pcm.get(..count).ok_or("invalid Opus sample count")?;
+    let (mut re, mut im, mut power) = (0.0, 0.0, 0.0);
+    for (index, sample) in samples.iter().copied().enumerate() {
+        let phase = std::f32::consts::TAU * 700.0 * index as f32 / 48_000.0;
+        let (sin, cos) = phase.sin_cos();
+        re += sample * cos;
+        im += sample * sin;
+        power += sample * sample;
+    }
+    if power < 0.001 {
+        return Ok(false);
+    }
+    let fraction = 2.0 * (re * re + im * im) / (power * count as f32);
+    if fraction > 0.6 {
+        fixture_log(format_args!(
+            "Lite decoded Opus 48000 Hz mono samples={count} 700Hz energy fraction={fraction:.3}"
+        ));
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn counter_record(mask: u16) -> Vec<u8> {
+    (0_u16..)
+        .flat_map(|counter| (counter ^ mask).to_be_bytes())
+        .take(message::MAX_BYTES)
+        .collect()
+}
+
 struct Received {
     voice: bool,
-    camera: bool,
-    bytes: bool,
+    camera: Option<Vec<u8>>,
+    video_codec: units::Codec,
+    probe: bool,
+    maximum: bool,
+    opus: opus::Decoder,
+    audio: Option<packet_client::Encoded>,
     video: Option<packet_client::Encoded>,
+    recovery: Option<units::VideoRecovery<MediaScope>>,
     messages: Option<message::Receiver>,
 }
 
 impl Received {
-    fn complete(&self) -> bool {
-        self.voice && self.camera && self.bytes
+    fn ready(&self) -> bool {
+        self.voice && self.camera.is_some() && self.probe
     }
 
     fn push(
@@ -131,17 +219,17 @@ impl Received {
             .live(primary.resource)
             .ok_or("retired browser source")?;
         let packet = primary.packet;
-        match live.preparation.target() {
-            LiteResource::AudioSubscription(_) => self.voice |= !packet.payload.is_empty(),
-            LiteResource::VideoSubscription(0) if !self.camera => {
-                let video = self.video.get_or_insert_with(|| {
-                    packet_client::Encoded::new(primary.scope, units::Codec::H264)
-                });
-                if !matches!(video.ordered.push(at, &primary), jitter::Push::Queued) {
-                    return Err("browser H.264 packet refused by reorder window".into());
-                }
+        let (reader, codec) = match live.preparation.target() {
+            LiteResource::AudioSubscription(_) if !self.voice => {
+                (&mut self.audio, units::Codec::Opus)
             }
-            LiteResource::DataSubscription(_) if !self.bytes => {
+            LiteResource::VideoSubscription(0) if self.camera.is_none() => {
+                if self.video_codec == units::Codec::Av1 && live.instance.require_descriptor {
+                    return Err("expected a whole AV1 receiver".into());
+                }
+                (&mut self.video, self.video_codec)
+            }
+            LiteResource::DataSubscription(_) if !self.maximum => {
                 if self.messages.is_none() {
                     self.messages =
                         live.message_receiver(jitter::Limits::default(), Duration::from_secs(2));
@@ -158,13 +246,33 @@ impl Received {
                         primary.descriptor().unwrap_or_default(),
                     )
                     .map_err(|err| format!("browser topic: {err:?}"))?;
+                return Ok(());
             }
-            _ => (),
+            _ => return Ok(()),
+        };
+        // This fixture requests a whole encoding. Never fall back from a
+        // missing descriptor on a selective stream.
+        let reader =
+            reader.get_or_insert_with(|| packet_client::Encoded::whole(primary.scope, codec));
+        if !matches!(reader.ordered.push(at, &primary), jitter::Push::Queued) {
+            return Err(format!("browser {codec:?} packet refused by reorder window").into());
         }
         Ok(())
     }
 
     fn release(&mut self, now: std::time::Instant, elapsed: Duration) -> TestResult<()> {
+        if let Some(audio) = &mut self.audio {
+            while let Some(event) = audio.poll(now)? {
+                let units::Event::Unit(unit) = event else {
+                    return Err(format!("browser Opus discontinuity: {event:?}").into());
+                };
+                if browser_tone(&mut self.opus, &unit.data)? {
+                    self.voice = true;
+                    self.audio = None;
+                    break;
+                }
+            }
+        }
         if let Some(video) = &mut self.video {
             while let Some(event) = video.poll(now)? {
                 let unit = match event {
@@ -178,11 +286,24 @@ impl Received {
                         continue;
                     }
                     units::Event::Discontinuity(gap) => {
-                        return Err(format!("browser H.264 discontinuity: {gap:?}").into());
+                        return Err(format!("browser video discontinuity: {gap:?}").into());
                     }
                 };
-                if unit.access == units::Access::IndependentVideo && !unit.data.is_empty() {
-                    self.camera = true;
+                let recovery = self
+                    .recovery
+                    .get_or_insert_with(|| units::VideoRecovery::new(unit.source));
+                let unit = match recovery.apply(units::Event::Unit(unit)) {
+                    units::Recovery::Withheld(_) => continue,
+                    units::Recovery::Deliver(units::Event::Unit(unit)) => unit,
+                    _ => return Err("unexpected browser video source change".into()),
+                };
+                if unit.access == units::Access::IndependentVideo {
+                    match unit.codec {
+                        units::Codec::Av1 => check_av1_entry(&unit)?,
+                        units::Codec::H264 => check_camera(&unit.data)?,
+                        _ => return Err("unexpected browser camera codec".into()),
+                    }
+                    self.camera = Some(unit.data);
                     self.video = None;
                     break;
                 }
@@ -198,10 +319,18 @@ impl Received {
                     message::Step::Failed => return Err("browser topic lost continuity".into()),
                     message::Step::Progress(step) => {
                         if let Some(record) = step.record {
-                            if record.bytes != [255, 0, 7] {
-                                return Err("wrong browser message bytes".into());
+                            if record.bytes == [255, 0, 7] {
+                                self.probe = true;
+                            } else if self.probe && record.bytes == counter_record(0) {
+                                self.maximum = true;
+                                fixture_log(format_args!("Lite verified 65536 browser DATA bytes"));
+                            } else {
+                                return Err(format!(
+                                    "wrong browser message ({} bytes)",
+                                    record.bytes.len()
+                                )
+                                .into());
                             }
-                            self.bytes = true;
                         }
                     }
                 }
@@ -211,24 +340,71 @@ impl Received {
     }
 }
 
-async fn drive(
-    config: AgentConfig,
-    certificate: &[u8],
-    browser_done: &Cell<bool>,
-) -> TestResult<()> {
-    let http = lite_fixture::client(certificate)?;
-    let mut client = Client::join(
-        &http,
-        config,
-        ROOM,
-        Ipv4Addr::LOCALHOST.into(),
-        JoinCheck::Ordinary,
-    )
-    .await?;
-    let mut desired = intent();
-    let mut opaque = lite_fixture::opaque::Exchange::install(&mut desired, ROOM, BROWSER);
-    client.command(AgentCommand::replace_desired(desired))?;
-    client.lifecycle(&http, JoinCheck::Ordinary, false).await?;
+fn check_av1_entry(unit: &units::Unit<MediaScope>) -> TestResult<()> {
+    let fragments = unit
+        .last_sequence
+        .checked_sub(unit.first_sequence)
+        .and_then(|span| span.checked_add(1))
+        .ok_or("invalid AV1 sequence range")?;
+    if !matches!(
+        unit.framing,
+        units::Framing::Av1 {
+            new_sequence: true,
+            sequence_header: Some(_),
+            end_of_picture: true,
+            ..
+        }
+    ) || fragments < 2
+        || !matches!(unit.dependency, units::Dependency::Absent)
+    {
+        return Err(format!(
+            "incomplete browser AV1 entry: {:?} {:?} {}..={}",
+            unit.framing, unit.dependency, unit.first_sequence, unit.last_sequence
+        )
+        .into());
+    }
+    use pulsebeam_rtc_simulation::{Environment, VideoCodecFormat, VideoDecoderFactoryHandle};
+    let environment = Environment::builder().build()?;
+    let factory = VideoDecoderFactoryHandle::builtin()?;
+    let mut decoder = factory.create_decoder(&environment, &VideoCodecFormat::new("AV1"))?;
+    let timestamp = u32::try_from(unit.rtp_time.ok_or("missing AV1 time")? & u64::from(u32::MAX))?;
+    let (frame, _) = decoder.decode(&unit.data, timestamp, true)?;
+    let pixels = frame.buffer.as_bytes();
+    const LUMA: usize = 320 * 180;
+    if decoder.release() != 0
+        || (frame.width, frame.height, frame.rtp_timestamp) != (320, 180, timestamp)
+        || pixels.len() != LUMA * 3 / 2
+    {
+        return Err("wrong Lite AV1 decoded frame".into());
+    }
+    let (y, uv) = pixels.split_at(LUMA);
+    let (u, v) = uv.split_at(LUMA / 4);
+    // Centers of the blue and orange bars in lite-agent-smoke.js, limited-range I420.
+    let y = y.as_chunks::<320>().0.get(90).ok_or("missing Y row")?;
+    let u = u.as_chunks::<160>().0.get(45).ok_or("missing U row")?;
+    let v = v.as_chunks::<160>().0.get(45).ok_or("missing V row")?;
+    for (x, expected) in [(40, [81, 217, 100]), (280, [149, 67, 191])] {
+        let actual = [
+            *y.get(x).ok_or("missing Y")?,
+            *u.get(x / 2).ok_or("missing U")?,
+            *v.get(x / 2).ok_or("missing V")?,
+        ];
+        if actual
+            .iter()
+            .zip(expected)
+            .any(|(a, b)| a.abs_diff(b) >= 24)
+        {
+            return Err(format!("wrong Lite AV1 bar at x={x}: YUV={actual:?}").into());
+        }
+    }
+    fixture_log(format_args!(
+        "Lite decoded AV1 320x180 bars: {} bytes, {fragments} fragments",
+        unit.data.len()
+    ));
+    Ok(())
+}
+
+fn stock_h264() -> TestResult<Vec<u8>> {
     let video =
         pulsebeam_testdata::quality_corpus_video(QualityVideoSource::Zero, QualityVideoLayer::P180);
     let stock = video
@@ -248,15 +424,67 @@ async fn drive(
             keyframe.extend_from_slice(&nal.payload);
         }
     }
-    let audio = pulsebeam_testdata::quality_corpus_audio(QualityAudioSource::Zero);
+    Ok(keyframe)
+}
+
+async fn drive(
+    config: AgentConfig,
+    certificate: &[u8],
+    browser_done: &Cell<bool>,
+    exchange: &mut Option<lite_fixture::opaque::Exchange>,
+    av1: bool,
+) -> TestResult<()> {
+    let http = lite_fixture::client(certificate)?;
+    let mime = if av1 { "video/av1" } else { "video/h264" };
+    let offer = Client::offer(
+        pulsebeam_proto::state::CodecFormat::stock(mime).ok_or("missing video format")?,
+    );
+    let mut client = Client::join_with_offer(
+        &http,
+        config,
+        ROOM,
+        Ipv4Addr::LOCALHOST.into(),
+        JoinCheck::Ordinary,
+        offer,
+        Client::SINGLE_PACKET_QUEUE,
+    )
+    .await?;
+    let mut desired = intent(av1);
+    let opaque = exchange.insert(lite_fixture::opaque::Exchange::install(
+        &mut desired,
+        ROOM,
+        BROWSER,
+    ));
+    client.command(AgentCommand::replace_desired(desired))?;
+    client.lifecycle(&http, JoinCheck::Ordinary, false).await?;
+    let stock = (!av1).then(stock_h264).transpose()?;
+    // Source Zero's 697 Hz component is too close to the browser's own 700 Hz.
+    let audio = pulsebeam_testdata::quality_corpus_audio(QualityAudioSource::One);
 
     let voice = LiteResource::MediaPublication(MediaSlot::LocalAudio("voice".into()));
     let camera = LiteResource::MediaPublication(MediaSlot::LocalVideo("camera".into()));
     let topic = LiteResource::DataPublication("native-bytes".into());
-    let mut got = Received::default();
+    let mut got = Received {
+        voice: false,
+        camera: None,
+        video_codec: if av1 {
+            units::Codec::Av1
+        } else {
+            units::Codec::H264
+        },
+        probe: false,
+        maximum: false,
+        opus: opus::Decoder::new(48_000, opus::Channels::Mono)?,
+        audio: None,
+        video: None,
+        recovery: None,
+        messages: None,
+    };
     let mut messages = message::Sender::default();
-    let mut video: Option<(MediaScope, H264Packets)> = None;
-    let mut pending = None;
+    let mut reply_started = None;
+    let mut fragments = 0_usize;
+    let mut next_fragment = Duration::ZERO;
+    let mut video: VecDeque<(MediaScope, RtpPayload)> = VecDeque::new();
     let mut frame = 0_u32;
     let origin: std::time::Instant = client.clock_origin.into();
     let mut next_sample = Instant::now();
@@ -265,6 +493,16 @@ async fn drive(
         let elapsed = client.control_time(now);
         got.release(now.into(), elapsed)?;
         let bindings = client.bindings_mut()?;
+        // A late join can see only deltas. Ask once after an unusable picture.
+        if got.camera.is_none()
+            && let Some(scope) = got
+                .recovery
+                .as_mut()
+                .and_then(units::VideoRecovery::take_refresh)
+        {
+            bindings.request_refresh(scope)?;
+            fixture_log(format_args!("Lite requested missing browser entry"));
+        }
         opaque.submit(bindings, now.into())?;
         if now >= next_sample {
             next_sample = now
@@ -288,7 +526,8 @@ async fn drive(
                 }
             }
             if frame.is_multiple_of(10) {
-                if video.is_none()
+                if video.is_empty()
+                    && let Some(keyframe) = stock.as_ref().or(got.camera.as_ref())
                     && let Some((_, live)) = bindings.live_target(&camera)
                 {
                     let scope = live.scope;
@@ -297,21 +536,51 @@ async fn drive(
                         .sender(scope)
                         .payload_budget(&[])
                         .and_then(|bytes| PacketBudget::new(bytes.min(1024)))
-                        .ok_or("H.264 budget")?;
-                    let packets = H264::new(budget)
-                        .ok_or("H.264 budget")?
-                        .packetize(0, frame.wrapping_mul(1800), keyframe.clone())
-                        .map_err(|err| format!("Lite H.264: {err:?}"))?;
-                    video = Some((scope, packets));
+                        .ok_or("video budget")?;
+                    let timestamp = frame.wrapping_mul(1800);
+                    let payload = |part: pulsebeam_agent_lite::media::Packet<Vec<u8>>| {
+                        (
+                            scope,
+                            RtpPayload {
+                                timestamp: part.timestamp,
+                                marker: part.marker,
+                                payload: part.payload.into(),
+                                extensions: Vec::new(),
+                            },
+                        )
+                    };
+                    if av1 {
+                        // Republish only the reassembled entry, not browser RTP or DD.
+                        let packets = av1::packetize(budget, 0, timestamp, true, true, keyframe)
+                            .map_err(|err| format!("Lite AV1: {err:?}"))?;
+                        video.extend(packets.map(payload));
+                        if video.len() < 2 {
+                            return Err("expected fragmented Lite AV1".into());
+                        }
+                    } else {
+                        let packets = H264::new(budget)
+                            .ok_or("H.264 budget")?
+                            .packetize(0, timestamp, keyframe.clone())
+                            .map_err(|err| format!("Lite H.264: {err:?}"))?;
+                        video.extend(packets.map(payload));
+                    }
                 }
                 // The browser's receipt of this message also proves its three sources arrived.
-                if got.complete()
+                if got.ready()
+                    && reply_started.is_none()
                     && bindings.live_target(&topic).is_some()
                     && messages.deadline().is_none()
                 {
+                    let bytes = if got.maximum {
+                        reply_started = Some(elapsed);
+                        counter_record(u16::MAX)
+                    } else {
+                        vec![0, 255, 9]
+                    };
+                    next_fragment = elapsed;
                     messages
                         .enqueue(
-                            vec![0, 255, 9],
+                            bytes,
                             elapsed,
                             elapsed.saturating_add(Duration::from_secs(2)),
                         )
@@ -320,36 +589,40 @@ async fn drive(
             }
             frame = frame.checked_add(1).ok_or("fixture frame overflow")?;
         }
-        if messages.deadline().is_some()
+        // A delayed wake must not put a whole record ahead of live media.
+        const INTERVAL: Duration = Duration::from_millis(8);
+        next_fragment = next_fragment.max(elapsed.saturating_sub(INTERVAL.saturating_mul(7)));
+        while messages.deadline().is_some()
+            && elapsed >= next_fragment
             && let Some((_, live)) = bindings.live_target(&topic)
         {
             match bindings
                 .sender(live.scope)
                 .submit_message(now.into(), elapsed, &mut messages)
             {
-                Ok(message::SendStep::Admitted { marker: true }) | Err(WriteError::WouldBlock) => {}
+                Ok(message::SendStep::Admitted { marker }) => {
+                    if let Some(start) = reply_started {
+                        fragments = fragments.saturating_add(1);
+                        if marker {
+                            fixture_log(format_args!(
+                                "Lite maximum DATA admitted {fragments} fragments in {:?}",
+                                elapsed.saturating_sub(start)
+                            ));
+                        }
+                    }
+                    next_fragment = next_fragment.saturating_add(INTERVAL);
+                }
+                Err(WriteError::WouldBlock) => break,
                 other => return Err(format!("Lite message submission: {other:?}").into()),
             }
         }
-        if let Some((scope, packets)) = &mut video {
-            while let Some(packet) = pending.take().or_else(|| {
-                packets.next().map(|part| RtpPayload {
-                    timestamp: part.timestamp,
-                    marker: part.marker,
-                    payload: part.payload.into(),
-                    extensions: Vec::new(),
-                })
-            }) {
-                if let Err(rejected) = bindings.sender(*scope).submit(now.into(), packet) {
-                    if rejected.reason != WriteError::WouldBlock {
-                        return Err(rejected.reason.into());
-                    }
-                    pending = Some(rejected.packet);
-                    break;
+        while let Some((scope, packet)) = video.pop_front() {
+            if let Err(rejected) = bindings.sender(scope).submit(now.into(), packet) {
+                if rejected.reason != WriteError::WouldBlock {
+                    return Err(rejected.reason.into());
                 }
-            }
-            if pending.is_none() {
-                video = None;
+                video.push_front((scope, rejected.packet));
+                break;
             }
         }
         let turn = client.turn(now, |bindings, at, event, update| {
@@ -373,7 +646,15 @@ async fn drive(
             udp::Turn::Closed(reason) => return Err(format!("Lite RTC closed: {reason:?}").into()),
             udp::Turn::Yield => tokio::task::yield_now().await,
             udp::Turn::Idle(deadline) => {
-                let wake = deadline.map_or(next_sample, |at| next_sample.min(at.into()));
+                let mut wake = deadline.map_or(next_sample, |at| next_sample.min(at.into()));
+                // A due but blocked fragment needs transport progress, not a busy loop.
+                if messages.deadline().is_some() && next_fragment > elapsed {
+                    let due = client
+                        .clock_origin
+                        .checked_add(next_fragment)
+                        .ok_or("DATA clock exhausted")?;
+                    wake = wake.min(due);
+                }
                 let socket = &client.carrier(client.active()?)?.socket;
                 tokio::select! {
                     result = socket.readable() => result?,
@@ -382,7 +663,7 @@ async fn drive(
             }
         }
     }
-    if !got.complete() || !opaque.complete() {
+    if !got.ready() || !got.maximum || !opaque.complete() {
         return Err("browser finished without the Lite round trip".into());
     }
     client.leave(&http).await?;

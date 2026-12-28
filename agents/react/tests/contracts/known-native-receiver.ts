@@ -12,7 +12,8 @@ import {
   type Agent,
 } from "@pulsebeam/react";
 
-import { Agent as WebAgent } from "@pulsebeam/web";
+import { Agent as WebAgent, DataDelivery } from "@pulsebeam/web";
+import { checkNativeFrame } from "./native-frame.js";
 
 interface Config {
   endpoint: string;
@@ -113,8 +114,10 @@ export async function receiveNative(config: Config): Promise<{
   let videoReady!: () => void;
   let dataReady!: () => void;
   let fail!: (reason: unknown) => void;
+  let source: string | undefined;
   let previous: bigint | undefined;
-  let messages = 0;
+  let maximum: bigint | undefined;
+  let ordinary = 0;
   let generatedAgent = false;
   const video = new Promise<void>((resolve) => {
     videoReady = resolve;
@@ -126,7 +129,12 @@ export async function receiveNative(config: Config): Promise<{
     fail = reject;
   });
   const timeout = window.setTimeout(
-    () => fail(new Error("known native source did not deliver media and data")),
+    () =>
+      fail(
+        new Error(
+          `known native source incomplete: ordinary=${ordinary} maximum=${maximum} last=${previous}`,
+        ),
+      ),
     15_000,
   );
 
@@ -172,27 +180,25 @@ export async function receiveNative(config: Config): Promise<{
         onEvent: (event) => {
           if (!DataEvent.Message.instanceOf(event))
             throw new Error("Expected a known-source message");
-          const { participantId, publicationId, data } = event.inner;
+          const { participantId, publicationId, delivery, data, sequence } =
+            event.inner;
+          source ??= publicationId;
           if (
             participantId !== "native-publisher" ||
             !publicationId ||
-            data.length !== 11 ||
-            data[0] !== 0 ||
-            data[1] !== 255 ||
-            data[2] !== 128
-          ) {
-            throw new Error("wrong known-source data or binary payload");
-          }
-          const sequence = new DataView(
-            data.buffer,
-            data.byteOffset,
-            data.byteLength,
-          ).getBigInt64(3, true);
-          if (previous !== undefined && sequence <= previous) {
-            throw new Error("native live data duplicated or moved backwards");
+            publicationId !== source ||
+            delivery !== DataDelivery.Reliable
+          )
+            throw new Error("wrong known-source data identity or delivery");
+          checkNativeFrame(data, sequence);
+          if (previous !== undefined && sequence !== previous + 1n) {
+            throw new Error(`native DATA gap: ${previous} -> ${sequence}`);
           }
           previous = sequence;
-          if (++messages === 2) dataReady();
+          if (data.length === 65_536) maximum = sequence;
+          else ordinary++;
+          if (maximum !== undefined && ordinary >= 2 && sequence > maximum)
+            dataReady();
         },
       }),
     );

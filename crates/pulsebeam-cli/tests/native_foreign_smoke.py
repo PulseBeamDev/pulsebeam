@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib
+import json
 import math
 import os
 from pathlib import Path
@@ -443,12 +444,65 @@ async def admitted_publication(core, publication):
             assert state is not None and not state.closed, "publication closed before admission"
             assert state.admission.status != core.PublicationAdmissionStatus.REJECTED, state.admission
             if state.admission.status == core.PublicationAdmissionStatus.ADMITTED:
-                return
+                return state.admission
     finally:
         updates.close()
 
 
-async def publish_live(endpoint, token, room, package):
+def active_codecs(agent, generation, expected, receiver_mid=None):
+    stats = agent.statistics()
+    if stats is None or stats.generation != generation:
+        return False
+    reports = json.loads(stats.report_json)
+    receiving = receiver_mid is not None
+    direction = "inbound-rtp" if receiving else "outbound-rtp"
+    kind, = {mime.split("/")[0] for mime, _ in expected}
+    if kind == "audio":
+        counter = "totalSamplesReceived" if receiving else "packetsSent"
+    else:
+        counter = "framesDecoded" if receiving else "framesEncoded"
+    streams = [
+        row for row in reports
+        if row["type"] == direction and row.get("kind") == kind and row.get(counter, 0) > 0
+        and (not receiving or row.get("mid") == receiver_mid)
+    ]
+    if len(streams) < len(expected):
+        return False
+    assert len({stream["mid"] for stream in streams}) == len(streams) == len(expected), streams
+    by_id = {row["id"]: row for row in reports}
+    assert len(by_id) == len(reports), "ambiguous RTC statistics ID"
+    observed = set()
+    for stream in streams:
+        codec = by_id[stream["codecId"]]
+        assert codec["type"] == "codec", codec
+        mime = codec["mimeType"].lower()
+        transport = by_id[stream["transportId"]]
+        pair = by_id[transport["selectedCandidatePairId"]]
+        local = by_id[pair["localCandidateId"]]
+        remote = by_id[pair["remoteCandidateId"]]
+        assert transport["dtlsState"] == "connected" and transport["tlsVersion"] == "FEFC", transport
+        assert transport["dtlsCipher"] == "TLS_AES_128_GCM_SHA256", transport
+        assert transport["srtpCipher"] == "SRTP_AEAD_AES_256_GCM", transport
+        protocol = os.environ.get("PULSEBEAM_NATIVE_ICE_PROTOCOL", "udp")
+        assert pair["state"] == "succeeded" and local["protocol"] == remote["protocol"] == protocol, (pair, local, remote)
+        if kind == "audio":
+            assert codec["clockRate"] == 48000, codec
+            observed.add((mime, None))
+        else:
+            assert codec["clockRate"] == 90000, codec
+            observed.add((mime, (stream["frameWidth"], stream["frameHeight"])))
+            required = {"video/h264": "packetization-mode=1", "video/av1": "profile=0"}[mime]
+            assert required in [field.strip() for field in codec["sdpFmtpLine"].split(";")], codec
+        size = "" if kind == "audio" else f"{stream['frameWidth']}x{stream['frameHeight']} "
+        print(f"Native {direction} generation={generation} mid={stream['mid']} {counter}={stream[counter]} {size}"
+              f"{codec['mimeType']} {codec['clockRate']} {codec.get('sdpFmtpLine', '')} "
+              f"{local['protocol']} {transport['tlsVersion']} {transport['dtlsCipher']} {transport['srtpCipher']}",
+              file=sys.stderr)
+    assert observed == expected, observed
+    return True
+
+
+async def publish_live(camera_mime, endpoint, token, room, package):
     core = importlib.import_module(f"{package}.pulsebeam_agent_core")
     native = importlib.import_module(f"{package}.pulsebeam_agent_native")
     agent = native.Agent(core.AgentConfig(
@@ -457,14 +511,20 @@ async def publish_live(endpoint, token, room, package):
             initial_delay_ms=100, maximum_delay_ms=1000, maximum_attempts=2,
         ),
     ))
-    camera = await agent.create_video_input(native.VideoSourceConfig(
+    video_config = native.VideoSourceConfig(
         encodings=[native.Encoding(
             rid=None, scale_down_by=1, max_bitrate_bps=None,
             max_framerate=None, temporal_layers=1,
         )], dependency_descriptor=True,
-    ))
-    publication = agent.video("camera").publish()
+    )
+    camera = await agent.create_video_input(video_config)
+    av1 = core.VideoPublishOptions(enabled=True, codec=core.VideoCodec.AV1)
+    publisher = agent.video("camera")
+    publication = publisher.publish(av1) if camera_mime == "video/av1" else publisher.publish()
     _pipe = camera.pipe_to(publication)
+    screen = await agent.create_video_input(video_config)
+    slides = agent.video("screen").publish(av1)
+    _screen_pipe = screen.pipe_to(slides)
     microphone = await agent.create_audio_input()
     audio = agent.audio("microphone").publish()
     _audio_pipe = microphone.pipe_to(audio)
@@ -484,11 +544,21 @@ async def publish_live(endpoint, token, room, package):
         finally:
             updates.close()
 
-    await asyncio.gather(
-        admitted_publication(core, publication), admitted_publication(core, audio), installed_data(),
+    camera_admission, screen_admission, audio_admission, _ = await asyncio.gather(
+        admitted_publication(core, publication), admitted_publication(core, slides),
+        admitted_publication(core, audio), installed_data(),
     )
+    assert camera_admission.publication_id and camera_admission.effective_format.mime_type == camera_mime
+    assert screen_admission.publication_id and screen_admission.effective_format.mime_type == "video/av1"
+    assert camera_admission.publication_id != screen_admission.publication_id
+    assert audio_admission.publication_id and audio_admission.effective_format.mime_type == "audio/opus"
+    assert camera_admission.connection_generation == screen_admission.connection_generation
+    assert camera_admission.connection_generation == audio_admission.connection_generation
+
+    sent_audio = False
 
     async def tone():
+        nonlocal sent_audio
         sample_rate = 48_000
         samples = [round(8000 * math.sin(2 * math.pi * 1000 * index / sample_rate)) for index in range(480)]
         timestamp = await microphone.capture_time_us()
@@ -497,40 +567,84 @@ async def publish_live(endpoint, token, room, package):
                 sample_rate_hz=sample_rate, channels=1, samples=samples, timestamp_us=timestamp,
             )))
             timestamp += 10_000
+            if not sent_audio:
+                sent_audio = active_codecs(agent, audio_admission.connection_generation, {("audio/opus", None)})
             await asyncio.sleep(0.01)
 
+    encoded = False
+
     async def frames():
-        sequence = 0
+        nonlocal encoded
         while True:
             await camera.submit(native.InputFrame.I420(frame=native.I420Frame(
                 width=160, height=96, timestamp_us=await camera.capture_time_us(),
                 data=bytes([180]) * (160 * 96) + bytes([90]) * (80 * 48)
                 + bytes([180]) * (80 * 48), rotation_degrees=0,
             )))
-            timestamp = -9_007_199_254_740_993 + sequence
-            await data.send(bytes([0, 255, 128]) + timestamp.to_bytes(8, "little", signed=True))
-            sequence += 1
-            # Live source cadence, not a retry of an accepted frame or payload.
+            await screen.submit(native.InputFrame.I420(frame=native.I420Frame(
+                width=192, height=128, timestamp_us=await screen.capture_time_us(),
+                data=bytes([64]) * (192 * 128) + bytes([128]) * (192 * 64), rotation_degrees=0,
+            )))
+            if not encoded:
+                encoded = active_codecs(agent, camera_admission.connection_generation, {
+                    (camera_mime, (160, 96)), ("video/av1", (192, 128)),
+                })
             await asyncio.sleep(1 / 30)
 
-    pumps = [asyncio.create_task(frames()), asyncio.create_task(tone())]
+    async def records():
+        sequence = 0
+        while True:
+            timestamp = -9_007_199_254_740_993 + sequence
+            header = bytes([0, 255, 128]) + timestamp.to_bytes(8, "little", signed=True)
+            maximum = sequence % 30 == 0
+            size = 65_536 - len(header) if maximum else 2048
+            record = header + bytes((i ^ (i >> 8) ^ sequence) & 255 for i in range(size))
+            # Offer the successor immediately after a maximum record. Admission
+            # precedes the last fragment leaving the one-record sender.
+            refusals = 0
+            async with asyncio.timeout(2):
+                while True:
+                    try:
+                        await data.send(record)
+                        break
+                    except native.NativeError.Operation as error:
+                        if error.info.code != core.ErrorCode.CAPACITY_EXCEEDED:
+                            raise AssertionError(
+                                f"Native DATA {sequence}: {error.info.code}: {error.info.message}"
+                            ) from error
+                        refusals += 1
+                        await asyncio.sleep(1 / 30)
+            if refusals:
+                print(f"Native DATA admitted sequence={sequence} capacity_refusals={refusals}", file=sys.stderr)
+            sequence += 1
+            if not maximum:
+                await asyncio.sleep(1 / 30)
+
+    pumps = [asyncio.create_task(pump()) for pump in (frames, tone, records)]
     stop = asyncio.create_task(asyncio.to_thread(sys.stdin.readline))
     try:
         done, _ = await asyncio.wait([*pumps, stop], return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             task.result()
+        assert encoded, "missing active Native camera or screen RTC statistics"
+        assert sent_audio, "missing active Native microphone RTC statistics"
+        assert stop.result().split() == [
+            "stop", camera_admission.publication_id, screen_admission.publication_id, audio_admission.publication_id,
+        ]
     finally:
         for pump in pumps:
             pump.cancel()
         await asyncio.gather(*pumps, return_exceptions=True)
         await publication.close()
+        await slides.close()
         await audio.close()
         await camera.close()
+        await screen.close()
         await microphone.close()
         await agent.close()
 
 
-async def record_recovery(endpoint, token, room, package):
+async def record_recovery(camera_mime, endpoint, token, room, package):
     core = importlib.import_module(f"{package}.pulsebeam_agent_core")
     native = importlib.import_module(f"{package}.pulsebeam_agent_native")
     agent = native.Agent(core.AgentConfig(
@@ -542,6 +656,52 @@ async def record_recovery(endpoint, token, room, package):
     ))
     owner = agent.room(room).video(core.TrackFilter(track_id="camera")).subscribe()
     updates = owner.updates()
+    publisher = agent.room(room).participant("collection-publisher")
+    slides = publisher.video("screen").subscribe()
+    screen_frames = slides.frames()
+    microphone = publisher.audio("microphone").subscribe()
+    audio_frames = microphone.frames()
+    events = publisher.data("frame-events").subscribe()
+
+    async def message():
+        event = await events.next()
+        assert event is not None and event.is_MESSAGE(), event
+        assert (event.participant_id, event.track_id) == ("collection-publisher", "frame-events")
+        assert event.delivery == core.DataDelivery.RELIABLE
+        assert event.publication_id and event.publication_id == events.state().source_track_id
+        return event
+
+    async def maximum_record(previous):
+        while True:
+            event = await message()
+            assert event.publication_id == previous.publication_id
+            assert event.sequence == previous.sequence + 1
+            if event.data != previous.data:
+                break
+            previous = event
+        assert event.data == bytes((i ^ (i >> 8)) & 255 for i in range(65_536))
+        print(f"Native DATA received bytes={len(event.data)} sequence={event.sequence}", file=sys.stderr)
+
+    async def tone():
+        while (value := await audio_frames.next()) is not None:
+            assert value.channels in (1, 2)
+            samples = value.samples[::value.channels]
+            # Measure the 800 Hz component over a full 10 ms of decoded PCM.
+            assert len(samples) * 100 == value.sample_rate_hz > 0
+            power = sum(x * x for x in samples)
+            if power < len(samples) * 100**2:
+                continue
+            step = 2 * math.pi * 800 / value.sample_rate_hz
+            re = sum(x * math.cos(step * i) for i, x in enumerate(samples))
+            im = sum(x * math.sin(step * i) for i, x in enumerate(samples))
+            fraction = 2 * (re * re + im * im) / (power * len(samples))
+            if fraction > 0.6 and active_codecs(
+                agent, value.track.generation, {("audio/opus", None)}, value.track.mid,
+            ):
+                print(f"Native PCM rate={value.sample_rate_hz} channels={value.channels} "
+                      f"800Hz energy fraction={fraction:.3f}", file=sys.stderr)
+                return value.track
+        raise AssertionError("segment ended before decoded 800 Hz microphone audio")
 
     async def entry():
         while (state := await updates.next()) is not None:
@@ -553,13 +713,16 @@ async def record_recovery(endpoint, token, room, package):
                 return track
         raise AssertionError("collection ended before a usable entry")
 
-    async def picture(frames, bright):
+    async def picture(frames, size, low, high, mime=None):
         while (value := await frames.next()) is not None:
             pixels = value.frame
+            assert (pixels.width, pixels.height) == size
             luma = pixels.data[pixels.width * (pixels.height // 2) + pixels.width // 2]
-            marked = luma > 160 if bright else 15 < luma < 110
-            if marked:
-                return value.track.receiver
+            if low < luma < high:
+                # The RTC track ID is not the control-plane publication ID.
+                if mime and not active_codecs(agent, value.track.generation, {(mime, size)}, value.track.mid):
+                    continue
+                return value.track
         raise AssertionError("segment ended before its expected decoded frame")
 
     async def command(kind):
@@ -572,9 +735,31 @@ async def record_recovery(endpoint, token, room, package):
         agent.join(room)
         first = await asyncio.wait_for(entry(), timeout=10)
         frames = first.track.frames()
-        receiver = await asyncio.wait_for(picture(frames, False), timeout=8)
-        print(f"segment 1 {first.publication_id}", flush=True)
-        assert await asyncio.wait_for(picture(frames, True), timeout=8) == receiver
+        camera_size = (320, 180)
+        receiver, screen, audio, announcement = await asyncio.wait_for(asyncio.gather(
+            picture(frames, camera_size, 15, 110, camera_mime),
+            picture(screen_frames, (192, 128), 110, 155, "video/av1"),
+            tone(),
+            message(),
+        ), timeout=8)
+        assert announcement.data == first.publication_id.encode()
+        assert receiver.generation == screen.generation == audio.generation
+        assert len({receiver.receiver, screen.receiver, audio.receiver}) == 3
+        assert len({receiver.mid, screen.mid, audio.mid}) == 3
+        source = slides.state()
+        assert source.source_format.mime_type == "video/av1" and source.source_track_id
+        voice = microphone.state()
+        assert voice.source_format.mime_type == "audio/opus" and voice.source_track_id
+        print(f"segment 1 {first.publication_id} {source.source_track_id} {voice.source_track_id}", flush=True)
+        swapped, _ = await asyncio.wait_for(asyncio.gather(
+            picture(frames, camera_size, 160, 256), maximum_record(announcement),
+        ), timeout=8)
+        await events.close()
+        assert (swapped.generation, swapped.receiver, swapped.mid) == (receiver.generation, receiver.receiver, receiver.mid)
+        audio_frames.close()
+        await microphone.close()
+        screen_frames.close()
+        await slides.close()
         print("input swapped", flush=True)
         agent.renew(await command("withdraw"))
         async def end_segment():
@@ -600,12 +785,18 @@ async def record_recovery(endpoint, token, room, package):
         successor = state.tracks[0]
         assert successor.publication_id == first.publication_id
         frames = successor.track.frames()
-        assert await asyncio.wait_for(picture(frames, True), timeout=8) != receiver
+        resumed = await asyncio.wait_for(picture(frames, camera_size, 160, 256), timeout=8)
+        assert resumed.generation == receiver.generation and resumed.receiver != receiver.receiver
         print(f"segment 2 {successor.publication_id}", flush=True)
         await command("stop")
     finally:
         if frames is not None:
             frames.close()
+        await events.close()
+        audio_frames.close()
+        await microphone.close()
+        screen_frames.close()
+        await slides.close()
         updates.close()
         owner.close()
         await agent.close()
@@ -651,10 +842,10 @@ def main():
             sys.path.insert(0, str(site))
             package = importlib.import_module("pulsebeam_agent")
             assert Path(package.__file__).is_relative_to(site)
-            if len(sys.argv) == 5 and sys.argv[1] == "--publish":
-                asyncio.run(asyncio.wait_for(publish_live(sys.argv[2], sys.argv[3], sys.argv[4], package.__name__), timeout=30))
-            elif len(sys.argv) == 5 and sys.argv[1] == "--record-recovery":
-                asyncio.run(record_recovery(sys.argv[2], sys.argv[3], sys.argv[4], package.__name__))
+            if len(sys.argv) == 6 and sys.argv[1] == "--publish":
+                asyncio.run(asyncio.wait_for(publish_live(*sys.argv[2:], package.__name__), timeout=30))
+            elif len(sys.argv) == 6 and sys.argv[1] == "--record-recovery":
+                asyncio.run(record_recovery(*sys.argv[2:], package.__name__))
             else:
                 asyncio.run(witness(*sys.argv[1:6], package.__name__))
 

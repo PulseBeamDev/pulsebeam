@@ -63,6 +63,7 @@
     }));
   const controlConfigurations = [];
   const payloadChannels = [];
+  let orderedRead;
   let observeByteRecord;
   let receivedDataPacket;
   const originalGetStats = RTCPeerConnection.prototype.getStats;
@@ -73,25 +74,45 @@
   RTCPeerConnection.prototype.createDataChannel = function (...args) {
     const channel = originalCreateDataChannel.apply(this, args);
     if (channel.label.startsWith("native/payload/")) {
-      payloadChannels.push({ peer: this, channel });
+      const observed = { peer: this, channel, messages: 0, records: [] };
+      payloadChannels.push(observed);
       channel.addEventListener("message", ({ data }) => {
-        if (!observeByteRecord || !(data instanceof ArrayBuffer)) return;
+        observed.messages++;
+        if (!(data instanceof ArrayBuffer)) return;
         const packet = new DataView(data);
         if (
-          packet.byteLength !== 22 + observeByteRecord.length ||
-          packet.getUint8(0) !== 0x80 ||
-          packet.getUint8(1) !== (0x80 | 110) ||
+          packet.byteLength < 21 ||
+          packet.getUint8(0) !== 0x90 ||
+          (packet.getUint8(1) & 0x7f) !== 110 ||
           packet.getUint32(8) === 0 ||
-          packet.getUint16(20) !== 0
+          packet.getUint16(12) !== 0x1000 ||
+          packet.getUint8(16) !== 1 ||
+          packet.getUint8(17) < 3
         )
           return;
+        // Wire sequence, DD record and start/end bits, never message bytes.
+        const boundaries = packet.getUint8(18) >> 6;
+        observed.records.push([
+          packet.getUint16(2),
+          packet.getUint16(19),
+          boundaries,
+        ]);
+        if (observed.records.length > 8) observed.records.shift();
         if (
+          !observeByteRecord ||
+          boundaries !== 3 ||
+          !(packet.getUint8(1) & 0x80)
+        )
+          return;
+        const payload = 16 + 4 * packet.getUint16(14);
+        if (
+          packet.byteLength !== payload + observeByteRecord.length ||
           !observeByteRecord.every(
-            (byte, i) => byte === packet.getUint8(22 + i),
+            (byte, i) => byte === packet.getUint8(payload + i),
           )
         )
           return;
-        receivedDataPacket = { channel, record: packet.getBigUint64(12) };
+        receivedDataPacket = { channel, record: BigInt(packet.getUint16(19)) };
       });
     }
     if (channel.label.startsWith("v1/sys/")) {
@@ -284,6 +305,7 @@
           `live media: ${label}; relay failures: ${relayFailures}; state: ${JSON.stringify(
             {
               agents,
+              ordered: orderedRead?.(),
               warnings,
               mediaDiagnostics,
               presentationFailures,
@@ -436,9 +458,25 @@
       sender.state().connectionId === senderConnection,
       "renewal preserves the admitted connection",
     );
-    const receiveValue = async (iterator, expected) => {
+    const lastSequence = new WeakMap();
+    const receiveValue = async (publisher, iterator, expected) => {
       let received;
       let failure;
+      const maximum = expected instanceof Uint8Array;
+      orderedRead = () => ({
+        expected: maximum ? { bytes: expected.length } : expected,
+        lastSequence: lastSequence.get(iterator),
+        publisher: publisher.state(),
+        subscriber: iterator.state(),
+        // RTCStats no longer includes the retired occupants of a reused SID.
+        channels: payloadChannels.map(({ channel, messages, records }) => ({
+          label: channel.label,
+          id: channel.id,
+          state: channel.readyState,
+          messages,
+          records,
+        })),
+      });
       const reading = (async () => {
         while (true) {
           const event = await iterator.next();
@@ -446,7 +484,17 @@
             event && DataEvent.Message.instanceOf(event),
             "ordered data stays live without gaps",
           );
+          lastSequence.set(iterator, event.inner.sequence);
           const { data } = event.inner;
+          if (maximum) {
+            assert(
+              data.length === expected.length &&
+                expected.every((byte, index) => byte === data[index]),
+              "stock SCTP delivers one complete 65,536-byte SDK record",
+            );
+            received = event;
+            return;
+          }
           assert(
             data.length === 1 && data[0] <= expected,
             "data from a future lifetime",
@@ -459,16 +507,22 @@
       })().catch((error) => {
         failure = error;
       });
-      await until(() => {
-        if (failure) throw failure;
-        return received;
-      }, "current ordered payload delivery");
+      await until(
+        () => {
+          if (failure) throw failure;
+          return received;
+        },
+        maximum
+          ? "maximum byte record delivered over SCTP"
+          : "current ordered payload delivery",
+      );
       await reading;
+      orderedRead = undefined;
       return received;
     };
     const sendOrdered = async (publisher, iterator, value) => {
       await publisher.send(Uint8Array.of(value));
-      await receiveValue(iterator, value);
+      await receiveValue(publisher, iterator, value);
     };
     const warmOrdered = async (publisher, iterator, value) => {
       const installed = pulsebeam.PublicationExecution.Installed;
@@ -480,7 +534,7 @@
       );
       let received = false;
       let failure;
-      const delivery = receiveValue(iterator, value).then(
+      const delivery = receiveValue(publisher, iterator, value).then(
         () => {
           received = true;
         },
@@ -508,7 +562,7 @@
     await warmOrdered(steadyPublisher, steadyIterator, 0);
     observeByteRecord = Uint8Array.of(1);
     await steadyPublisher.send(observeByteRecord);
-    const entry = await receiveValue(steadyIterator, 1);
+    const entry = await receiveValue(steadyPublisher, steadyIterator, 1);
     await until(
       () => receivedDataPacket,
       "actual inbound SCTP byte-record RTP",
@@ -516,7 +570,7 @@
     assert(
       !receivedDataPacket.channel.ordered &&
         receivedDataPacket.channel.maxRetransmits === 0 &&
-        receivedDataPacket.record === entry.inner.sequence,
+        receivedDataPacket.record === (entry.inner.sequence & 0xffffn),
       "unordered zero-retransmit SCTP carries the same RTP record delivered by the SDK",
     );
     observeByteRecord = undefined;
@@ -597,23 +651,7 @@
       (_, i) => (i ^ (i >> 8)) & 255,
     );
     await steadyPublisher.send(maximumRecord);
-    let maximumDelivery;
-    const readingMaximum = steadyIterator.next().then((entry) => {
-      maximumDelivery = entry;
-    });
-    await until(
-      () => maximumDelivery,
-      "maximum byte record delivered over SCTP",
-    );
-    await readingMaximum;
-    assert(
-      DataEvent.Message.instanceOf(maximumDelivery) &&
-        maximumDelivery.inner.data.length === maximumRecord.length &&
-        maximumRecord.every(
-          (byte, index) => byte === maximumDelivery.inner.data[index],
-        ),
-      "stock SCTP delivers one complete 65,536-byte SDK record",
-    );
+    await receiveValue(steadyPublisher, steadyIterator, maximumRecord);
     if (__BYTES_ONLY__) return true;
     discoveryWatch = receiver.room("public-web-contract").watch();
     await until(
@@ -807,7 +845,25 @@
       const bin = Math.round((700 * 2048) / source.sampleRate);
       return Math.max(...spectrum.slice(bin - 2, bin + 3)) > -40;
     };
-    await until(audible, "explicit audio output plays the real decoded tone");
+    let opusSamples;
+    await until(async () => {
+      if (!audible()) return false;
+      const track = receivingTrack(fixedPeer, "audio");
+      const rtp = fixedPeer.getReceivers().find((r) => r.track === track);
+      if (!rtp) return false;
+      const stats = await rtp.getStats();
+      const opus = [...stats.values()].find((entry) => {
+        if (entry.type !== "inbound-rtp" || !(entry.totalSamplesReceived > 0))
+          return false;
+        const codec = stats.get(entry.codecId);
+        return (
+          codec?.mimeType?.toLowerCase() === "audio/opus" &&
+          codec.clockRate === 48000
+        );
+      });
+      opusSamples = opus?.totalSamplesReceived;
+      return opusSamples > 0;
+    }, "explicit audio output plays the real decoded Opus tone");
     const previousAudioOutput = currentAudio();
     videoSubscription.configure(videoOptions());
     await witnessJitterTarget(null);
@@ -991,10 +1047,10 @@
     audioPublication = sender.audio("voice").publish({ enabled: true });
     audioPipe = AudioSource.fromTrack(audioTrack).pipeTo(audioPublication);
     await until(() => {
-      const fresh = (kind, oldId, oldTrack) => {
+      const fresh = (source, kind, oldId, oldTrack) => {
+        const id = source.state().admission.publicationId;
         const publication = discoveredPublications().find(
-          (publication) =>
-            publication.kind.tag === kind && publication.id !== oldId,
+          (item) => item.kind.tag === kind && item.id === id && id !== oldId,
         );
         const track =
           kind === "Video"
@@ -1008,16 +1064,12 @@
         );
       };
       return (
-        fresh("Video", publication.id, current) &&
-        fresh("Audio", previousAudio.id, previousAudioTrack)
+        fresh(videoPublication, "Video", publication.id, current) &&
+        fresh(audioPublication, "Audio", previousAudio.id, previousAudioTrack)
       );
     }, "both re-added named publications have fresh actual receivers");
-    const freshVideo = discoveredPublications().find(
-      (publication) => publication.kind.tag === "Video",
-    );
-    const freshAudio = discoveredPublications().find(
-      (publication) => publication.kind.tag === "Audio",
-    );
+    const freshVideo = videoPublication.state().admission.publicationId;
+    const freshAudio = audioPublication.state().admission.publicationId;
     const freshVideoTrack = presentedTrack();
     const freshAudioTrack = receivingTrack(fixedPeer, "audio");
     assert(
@@ -1121,6 +1173,7 @@
     let screenSubscription;
     let screenAttachment;
     let screenPipe;
+    let av1FramesDecoded;
     try {
       screenPipe = screenSource.pipeTo(screen);
       screenSubscription = receiver
@@ -1150,13 +1203,14 @@
             .find((candidate) => candidate.track === track);
         if (!rtpReceiver) return false;
         const stats = await rtpReceiver.getStats();
+        av1FramesDecoded = [...stats.values()].find(
+          (entry) =>
+            entry.type === "inbound-rtp" &&
+            entry.framesDecoded > 1 &&
+            stats.get(entry.codecId)?.mimeType?.toLowerCase() === "video/av1",
+        )?.framesDecoded;
         return (
-          [...stats.values()].some(
-            (entry) =>
-              entry.type === "inbound-rtp" &&
-              entry.framesDecoded > 1 &&
-              stats.get(entry.codecId)?.mimeType?.toLowerCase() === "video/av1",
-          ) &&
+          av1FramesDecoded > 1 &&
           screenElement.videoWidth > 0 &&
           !screenElement.paused
         );
@@ -1186,7 +1240,12 @@
       catalogToken: "__CATALOG_TOKEN__",
       sender,
       room: "public-web-contract",
-      initialTrack: "camera",
+      hasInitialPublications: (rows) =>
+        rows.some((row) => row.trackId === "camera" && row.id === freshVideo) &&
+        rows.some((row) => row.trackId === "voice" && row.id === freshAudio) &&
+        rows.every(
+          (row) => row.id !== publication.id && row.id !== previousAudio.id,
+        ),
       until,
       assert,
     });
@@ -1205,6 +1264,8 @@
       "SDK stops owned media, not caller capture",
     );
     return {
+      opusSamples,
+      av1FramesDecoded,
       videoCodec: selectedVideoCodec,
       scalabilityMode: encodedVideo.scalabilityMode ?? null,
       framesEncoded: encodedVideo.framesEncoded,
@@ -1214,9 +1275,15 @@
     const info = error?.inner?.info;
     if (info) {
       const { code, message } = info;
-      throw new Error(`Web Agent operation failed (${code}): ${message}`, {
-        cause: error,
-      });
+      const details = orderedRead
+        ? JSON.stringify(orderedRead(), (_key, value) =>
+            typeof value === "bigint" ? value.toString() : value,
+          )
+        : "";
+      throw new Error(
+        `Web Agent operation failed (${code}): ${message} ${details}`,
+        { cause: error },
+      );
     }
     throw error;
   } finally {

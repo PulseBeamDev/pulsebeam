@@ -12,12 +12,10 @@ pub struct DestinationServer {
 }
 
 impl DestinationServer {
-    pub async fn start() -> TestResult<Self> {
-        Self::bind("127.0.0.1:0".parse()?).await
-    }
-
-    pub async fn bind(address: SocketAddr) -> TestResult<Self> {
-        Self::bind_configured(address, |node, _| Ok(node)).await
+    pub async fn start(
+        configure: fn(pulsebeam::node::NodeBuilder) -> pulsebeam::node::NodeBuilder,
+    ) -> TestResult<Self> {
+        Self::bind_configured("127.0.0.1:0".parse()?, move |node, _| Ok(configure(node))).await
     }
 
     pub async fn bind_configured(

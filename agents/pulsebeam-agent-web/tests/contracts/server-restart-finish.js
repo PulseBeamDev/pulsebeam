@@ -4,24 +4,16 @@
     failure != null &&
     AgentError.Operation.instanceOf(failure) &&
     failure.inner.info.code === ErrorCode.ConnectionFailed;
-  const { sender, receiver, stream, pumping, wait } =
-    globalThis.__serverRestart;
-  const bounded = async (work, label) => {
-    let timer;
-    try {
-      return await Promise.race([
-        work,
-        new Promise((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error(`Timed out: ${label}`)),
-            5000,
-          );
-        }),
-      ]);
-    } finally {
-      clearTimeout(timer);
-    }
-  };
+  const {
+    sender,
+    receiver,
+    readers,
+    wait,
+    voices,
+    videos,
+    closeMedia,
+    bounded,
+  } = globalThis.__serverRestart;
   try {
     await Promise.all(
       [sender, receiver].map((agent) =>
@@ -32,21 +24,36 @@
         ),
       ),
     );
-    const failure = await bounded(
-      pumping,
-      "pending data read after terminal Agent state",
-    );
-    if (!terminal(failure)) {
-      throw new Error(
-        "expired ownership did not terminate reception with its shared cause",
-      );
+    for (const { id, output, track } of voices) {
+      if (output.track() !== undefined || track.readyState !== "ended")
+        throw new Error(
+          `expired session retained its ${id} Opus playback track`,
+        );
     }
-    await bounded(stream.close(), "terminal data subscription close");
-    try {
-      await bounded(stream.next(), "post-close terminal data read");
-      throw new Error("close erased the terminal receive failure");
-    } catch (error) {
-      if (!terminal(error)) throw error;
+    for (const { name, videoOutput, videoTrack } of videos) {
+      if (
+        videoOutput.track() !== undefined ||
+        videoTrack.readyState !== "ended"
+      )
+        throw new Error(`expired session retained its ${name} playback track`);
+    }
+    for (const { stream, pumping } of readers) {
+      const failure = await bounded(
+        pumping,
+        "pending data read after terminal Agent state",
+      );
+      if (!terminal(failure)) {
+        throw new Error(
+          "expired ownership did not terminate reception with its shared cause",
+        );
+      }
+      await bounded(stream.close(), "terminal data subscription close");
+      try {
+        await bounded(stream.next(), "post-close terminal data read");
+        throw new Error("close erased the terminal receive failure");
+      } catch (error) {
+        if (!terminal(error)) throw error;
+      }
     }
     for (const agent of [sender, receiver]) {
       const state = agent.state();
@@ -64,7 +71,12 @@
   } finally {
     try {
       await bounded(
-        Promise.all([sender.close(), receiver.close(), stream.close()]),
+        Promise.all([
+          closeMedia(),
+          sender.close(),
+          receiver.close(),
+          ...readers.map(({ stream }) => stream.close()),
+        ]),
         "restart fixture cleanup",
       );
     } finally {
