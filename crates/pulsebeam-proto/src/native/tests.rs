@@ -68,7 +68,7 @@ fn web_template_uses_only_the_applied_rtp_envelope() {
             reduced_size: true,
         }),
     };
-    let profile = |applied| {
+    let profile = |applied: &crate::state::RtpParameters| {
         RtpProfile::from_applied_media(
             1,
             Direction::ClientToEdge,
