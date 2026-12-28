@@ -2448,21 +2448,7 @@ fn browser_codec_preferences(sending: bool, codec: &str) -> Result<Option<Array>
             continue;
         }
         let fmtp = field(&value, "sdpFmtpLine").unwrap_or_default();
-        let has = |parameter| {
-            fmtp.split(';')
-                .any(|field| field.trim().eq_ignore_ascii_case(parameter))
-        };
-        let supported = match codec {
-            "opus" => has("minptime=10") && has("useinbandfec=1"),
-            "h264" => {
-                has("packetization-mode=1")
-                    && has("profile-level-id=42e01f")
-                    && has("level-asymmetry-allowed=1")
-            }
-            "av1" => has("profile=0") && has("tier=0") && has("level-idx=5"),
-            _ => false,
-        };
-        if supported {
+        if crate::sender_config::supported_codec_preference(codec, &fmtp) {
             preferences.push(&value);
         }
     }

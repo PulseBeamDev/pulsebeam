@@ -852,6 +852,7 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     const NativeNetworkEndpoint* endpoint,
     bool loopback_only,
     bool pcm_audio,
+    bool h264_level_4,
     std::unique_ptr<NativeVideoEncoderFactory> video_encoder,
     AudioDeviceLayer audio_layer,
     const NativeRtcEventLogFactory* event_log_factory,
@@ -968,8 +969,10 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     // Controlled Calls must not select a different codec worker count per host.
     dependencies.video_encoder_factory = std::make_unique<ControlledEncoderFactory>(
         std::move(dependencies.video_encoder_factory));
-    dependencies.video_decoder_factory = std::make_unique<ControlledDecoderFactory>(
-        std::move(dependencies.video_decoder_factory));
+  }
+  if (driver || h264_level_4) {
+    dependencies.video_decoder_factory = std::make_unique<SessionDecoderFactory>(
+        std::move(dependencies.video_decoder_factory), driver != nullptr, h264_level_4);
   }
   auto processing_selection = std::make_shared<AudioProcessingSelection>();
   std::optional<webrtc::AudioProcessing::Config> requested_processing;

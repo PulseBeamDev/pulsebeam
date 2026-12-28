@@ -91,6 +91,34 @@ fn validate_sender_config(kind: MediaKind, config: &SenderConfig) -> Result<(), 
     Ok(())
 }
 
+pub(super) fn supported_codec_preference(codec: &str, fmtp: &str) -> bool {
+    let has = |parameter| {
+        fmtp.split(';')
+            .any(|field| field.trim().eq_ignore_ascii_case(parameter))
+    };
+    match codec {
+        "opus" => {
+            let fields = fmtp.split(';').count();
+            has("useinbandfec=1")
+                && ((fields == 2 && has("minptime=10"))
+                    || (fields == 3 && has("maxplaybackrate=48000") && has("stereo=1")))
+        }
+        "h264" => {
+            has("packetization-mode=1")
+                && has("profile-level-id=42e01f")
+                && has("level-asymmetry-allowed=1")
+        }
+        "av1" => {
+            fmtp.is_empty()
+                || (fmtp.split(';').count() == 3
+                    && has("profile=0")
+                    && has("tier=0")
+                    && has("level-idx=5"))
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn media_kind_name(kind: MediaKind) -> &'static str {
     match kind {
         MediaKind::Video => "video",
@@ -101,6 +129,22 @@ pub(super) fn media_kind_name(kind: MediaKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn av1_preference_requires_implicit_or_complete_stock_parameters() {
+        for fmtp in ["", "tier=0; profile=0;level-idx=5"] {
+            assert!(supported_codec_preference("av1", fmtp));
+        }
+        for fmtp in [
+            "profile=0",
+            "profile=5;tier=0",
+            "level-idx=6;profile=0;tier=0",
+            "level-idx=5;profile=0;tier=0;profile=1",
+        ] {
+            assert!(!supported_codec_preference("av1", fmtp));
+        }
+        assert!(!supported_codec_preference("h264", ""));
+    }
 
     #[test]
     fn default_video_has_one_active_encoding_without_forcing_scalability() {

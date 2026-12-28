@@ -191,7 +191,7 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
         slots: &[MediaSlot],
         specs: &[DataChannelSpec],
         bootstrap_av1_receiver: bool,
-        loopback: bool,
+        options: native_media::SessionOptions,
     ) -> Result<Self, rtc::PeerError> {
         let [control] = specs else {
             return Err(error("offer must have exactly one control channel"));
@@ -208,10 +208,10 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
             }
         }
         let mut session =
-            native_media::session(runtime, config.audio_input, config.video_input, loopback)?;
+            native_media::session(runtime, config.audio_input, config.video_input, options)?;
         let peer = session.create_peer(rtc::PeerConfiguration {
-            enable_ipv6: loopback,
-            always_negotiate_data_channels: !loopback,
+            enable_ipv6: options.loopback,
+            always_negotiate_data_channels: !options.loopback,
             srtp: rtc::SrtpPreference::GcmFirst,
             ..Default::default()
         })?;
@@ -1387,7 +1387,12 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    fn offer<R: rtc::SessionRuntime>(runtime: R, config: MediaConfig, mut drive: impl FnMut()) {
+    fn offer<R: rtc::SessionRuntime>(
+        runtime: R,
+        config: MediaConfig,
+        h264_level_4: bool,
+        mut drive: impl FnMut(),
+    ) {
         let slots = [
             MediaSlot::LocalVideo("v0".into()),
             MediaSlot::LocalAudio("a0".into()),
@@ -1412,8 +1417,19 @@ mod tests {
                 _ => continue,
             }
         };
-        let mut peer =
-            NativePeer::new(runtime, &config, generation, &slots, &specs, true, false).unwrap();
+        let mut peer = NativePeer::new(
+            runtime,
+            &config,
+            generation,
+            &slots,
+            &specs,
+            true,
+            native_media::SessionOptions {
+                h264_level_4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let resources = loop {
             let progress = peer.progress().unwrap();
             let mut found = None;
@@ -1452,6 +1468,17 @@ mod tests {
                         .next()
                         .unwrap();
                     assert!(remote_video.contains("AV1/90000"));
+                    let level = if h264_level_4 { "42e028" } else { "42e01f" };
+                    for section in [local_video, remote_video] {
+                        let mut profiles = section.lines().filter(|line| {
+                            line.starts_with("a=fmtp:")
+                                && line.contains("packetization-mode=1")
+                                && line.contains("profile-level-id=42e0")
+                        });
+                        let profile = profiles.next().expect("mode 1 Constrained Baseline");
+                        assert!(profile.contains(level), "unexpected envelope: {profile}");
+                        assert!(profiles.next().is_none());
+                    }
                     assert_eq!(
                         local_video.contains("AV1/90000"),
                         config.video_input == crate::VideoInput::I420,
@@ -1707,36 +1734,49 @@ mod tests {
         let _guard = native_media::NATIVE_TEST_SERIAL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for config in [
-            MediaConfig::default(),
-            MediaConfig {
-                audio_input: crate::AudioInput::EncodedOpus { channels: 1 },
-                video_input: crate::VideoInput::EncodedH264,
-                video_publications: vec![crate::VideoPublicationConfig {
-                    slot: "v0".into(),
-                    source: VideoSourceConfig {
-                        dependency_descriptor: false,
-                        ..VideoSourceConfig::default()
-                    },
-                }],
-            },
-            MediaConfig {
-                audio_input: crate::AudioInput::EncodedOpus { channels: 2 },
-                video_input: crate::VideoInput::EncodedH264,
-                video_publications: vec![crate::VideoPublicationConfig {
-                    slot: "v0".into(),
-                    source: VideoSourceConfig {
-                        encodings: vec![crate::Encoding {
-                            temporal_layers: 3,
-                            ..crate::Encoding::default()
-                        }],
-                        ..VideoSourceConfig::default()
-                    },
-                }],
-            },
+        for (h264_level_4, config) in [
+            (false, MediaConfig::default()),
+            (
+                true,
+                MediaConfig {
+                    video_input: crate::VideoInput::EncodedH264,
+                    ..Default::default()
+                },
+            ),
+            (
+                false,
+                MediaConfig {
+                    audio_input: crate::AudioInput::EncodedOpus { channels: 1 },
+                    video_input: crate::VideoInput::EncodedH264,
+                    video_publications: vec![crate::VideoPublicationConfig {
+                        slot: "v0".into(),
+                        source: VideoSourceConfig {
+                            dependency_descriptor: false,
+                            ..VideoSourceConfig::default()
+                        },
+                    }],
+                },
+            ),
+            (
+                false,
+                MediaConfig {
+                    audio_input: crate::AudioInput::EncodedOpus { channels: 2 },
+                    video_input: crate::VideoInput::EncodedH264,
+                    video_publications: vec![crate::VideoPublicationConfig {
+                        slot: "v0".into(),
+                        source: VideoSourceConfig {
+                            encodings: vec![crate::Encoding {
+                                temporal_layers: 3,
+                                ..crate::Encoding::default()
+                            }],
+                            ..VideoSourceConfig::default()
+                        },
+                    }],
+                },
+            ),
         ] {
             let deadline = Instant::now() + Duration::from_secs(15);
-            offer(rtc::ThreadedRuntime, config.clone(), || {
+            offer(rtc::ThreadedRuntime, config.clone(), h264_level_4, || {
                 assert!(Instant::now() < deadline, "native gathered offer stalled");
                 std::thread::yield_now();
             });
@@ -1747,7 +1787,7 @@ mod tests {
                 .unwrap();
             let runtime = world.runtime().unwrap().with_endpoint(&endpoint).unwrap();
             let mut steps = 0;
-            offer(runtime, config, || {
+            offer(runtime, config, h264_level_4, || {
                 steps += 1;
                 assert!(steps < 4096, "managed gathered offer stalled");
                 let progress = world.pump(128);

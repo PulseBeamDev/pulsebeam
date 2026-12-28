@@ -1070,6 +1070,88 @@ fn rejected_retired_sender_facts_do_not_consume_fresh_identities() {
 }
 
 #[test]
+fn av1_omission_keeps_the_wire_envelope_and_the_offered_sdp_spelling() {
+    use crate::{MediaDirection, MediaKind, MediaSlot, SlotBinding, rtc_preparation};
+    use pulsebeam_proto::state as wire;
+    let format = wire::CodecFormat::stock("video/av1").unwrap();
+    let (_, caps) = rtc_preparation::binding_fixture(format.clone());
+    let context = |local: &str, answer: &str| {
+        Context::new(
+            local,
+            answer,
+            Capabilities::from_wire(&caps).unwrap(),
+            900,
+            Limits::default(),
+        )
+        .unwrap()
+    };
+    let offer = offer(
+        "v",
+        "sendonly",
+        "a=ssrc:20 cname:sender\r\na=ssrc:21 cname:sender\r\na=ssrc-group:FID 20 21\r\n",
+    )
+    .replace("VP8", "AV1");
+    let slot = SlotBinding {
+        slot: MediaSlot::LocalVideo("screen".into()),
+        mid: "v".into(),
+        media_index: 1,
+        kind: MediaKind::Video,
+        direction: MediaDirection::SendOnly,
+    };
+    let explicit = "a=fmtp:96 level-idx=5;profile=0;tier=0\r\n";
+    for suffix in ["", explicit] {
+        let actual = format!("{offer}{suffix}");
+        let mut generator = context(&bootstrap(), &remote());
+        let candidate = generator
+            .prepare(&actual, &[request("v", true, false)])
+            .unwrap();
+        let answer = candidate.answer();
+        assert_eq!(answer.contains("a=fmtp:96 "), !suffix.is_empty());
+        assert!(answer.contains("a=fmtp:97 apt=96"));
+        let implicit = answer.replace(explicit, "");
+        for applied in [implicit.clone(), format!("{implicit}{explicit}")] {
+            let mut ctx = context(&actual, &applied);
+            let bindings = rtc_preparation::adopt_bootstrap_media(
+                &mut ctx,
+                [(&slot.slot, Some(slot.mid.clone()))],
+                |_| false,
+                |_| Ok(vec![None]),
+            )
+            .unwrap();
+            let binding = &bindings.publications[0];
+            assert_eq!(binding.codec.parameters.fmtp, format.parameter_map());
+            assert_eq!(binding.encodings[0].primary, Some(20));
+            assert_eq!(binding.encodings[0].repair, Some(21));
+            let prepared = rtc_preparation::prepare_bootstrap_bindings(
+                bindings,
+                std::slice::from_ref(&slot),
+                &caps,
+            )
+            .unwrap();
+            let Some(wire::track_binding::Transport::Rtp(actual)) =
+                &prepared[&slot.slot].as_ref().unwrap().binding.transport
+            else {
+                panic!("expected RTP");
+            };
+            assert_eq!(actual.codec.as_ref().unwrap().media_format(), Some(&format));
+        }
+    }
+    for bad in [
+        "profile=5;tier=0",
+        "profile=0",
+        "level-idx=6;profile=0;tier=0",
+        "",
+    ] {
+        let actual = format!("{offer}a=fmtp:96 {bad}\r\n");
+        assert!(
+            context(&bootstrap(), &remote())
+                .prepare(&actual, &[request("v", true, false)])
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn bootstrap_slots_correlate_actual_bindings_without_changing_the_applied_answer() {
     let mut generator = context();
     let actual = offer(
@@ -1363,7 +1445,25 @@ fn opus_source_defaults_match_the_receiver_without_changing_its_envelope() {
     });
     let slot = crate::MediaSlot::RemoteAudio(0);
     let slots = assigned_slot_bindings(&local, [(slot.clone(), "mic".into())]).unwrap();
-    for rate in ["16000", "48000"] {
+    let mixed = CodecFormat::stereo_opus();
+    assert!(!matches_format(
+        &crate::MediaSlot::LocalAudio("voice".into()),
+        &mixed,
+        &CodecFormat::stock_opus(),
+    ));
+    let with_rate = |rate: &str| {
+        let mut format = CodecFormat::stock_opus();
+        format.parameters.push(CodecParameter {
+            name: "maxplaybackrate".into(),
+            value: rate.into(),
+        });
+        format
+    };
+    for (format, compatible) in [
+        (with_rate("16000"), false),
+        (with_rate("48000"), true),
+        (mixed, true),
+    ] {
         let mut context = Context::new(
             &bootstrap(),
             &remote(),
@@ -1372,18 +1472,13 @@ fn opus_source_defaults_match_the_receiver_without_changing_its_envelope() {
             Limits::default(),
         )
         .unwrap();
-        let mut format = CodecFormat::stock_opus();
-        format.parameters.push(CodecParameter {
-            name: "maxplaybackrate".into(),
-            value: rate.into(),
-        });
         let allocation = Allocation {
             slot: slot.clone(),
             video_codec: None,
             format: Some(format),
         };
         let result = context.prepare_allocation(&local, &[allocation], &slots);
-        if rate == "16000" {
+        if !compatible {
             assert_eq!(result.unwrap_err(), Error::Envelope("mic".into()));
         } else {
             assert_eq!(
@@ -1404,6 +1499,74 @@ fn bootstrap_audio_template_cannot_become_a_binding() {
     };
     let offer = with_template(bootstrap());
     let answer = with_template(remote());
+    let reserved = format!("{offer}a=ssrc:101 cname:reserved\r\n");
+    let build =
+        |local: &str, remote: &str| Context::new(local, remote, caps(), 100, Limits::default());
+    for extra in [
+        "a=ssrc:0 cname:reserved",
+        "a=ssrc:102 cname:reserved",
+        "a=ssrc:101 msid:stream track",
+        "a=rid:q send",
+        "a=msid:stream track",
+    ] {
+        assert!(
+            build(&format!("{reserved}{extra}\r\n"), &answer).is_err(),
+            "{extra}"
+        );
+    }
+    assert!(build(&reserved, &format!("{answer}a=ssrc:102 cname:answer\r\n")).is_err());
+    let mut firefox = build(&reserved, &answer).unwrap();
+    for changed in [
+        offer.clone(),
+        reserved.replace("101", "300"),
+        reserved.replace("reserved", "replaced"),
+        reserved.replace("a=inactive", "a=sendonly"),
+        reserved.replace("audio 9", "audio 0"),
+        reserved.replace("extmap:1", "extmap:2"),
+        format!("{reserved}a=fmtp:111 stereo=1\r\n"),
+    ] {
+        assert_eq!(
+            firefox.prepare(&changed, &[]).unwrap_err(),
+            Error::Envelope("template".into())
+        );
+    }
+    for outcome in [ApplyOutcome::NotApplied, ApplyOutcome::Applied] {
+        let candidate = firefox.prepare(&reserved, &[]).unwrap();
+        assert_eq!(candidate.bindings(), &Bindings::default());
+        assert!(!candidate.answer().contains("a=ssrc:"));
+        firefox.finish(candidate.id(), outcome).unwrap();
+    }
+    let video = |direction, source| {
+        let video = self::offer("v", direction, source);
+        let (_, section) = video.split_once("m=video").unwrap();
+        format!(
+            "{}m=video{section}",
+            reserved.replace("BUNDLE data template", "BUNDLE data template v")
+        )
+    };
+    assert_eq!(
+        firefox
+            .prepare(
+                &video("sendonly", "a=ssrc:101 cname:reserved\r\n"),
+                &[request("v", true, false)]
+            )
+            .unwrap_err(),
+        Error::Collision
+    );
+    let fresh = firefox
+        .prepare(&video("recvonly", ""), &[request("v", false, true)])
+        .unwrap();
+    assert_eq!(
+        fresh.bindings().receptions[0].encodings[0].primary,
+        Some(102)
+    );
+    let chrome = format!("{offer}a=extmap:2 urn:example:declined\r\n");
+    assert!(
+        build(&chrome, &answer)
+            .unwrap()
+            .prepare(&offer, &[])
+            .is_ok()
+    );
     let mut context = Context::new(&offer, &answer, caps(), 100, Limits::default()).unwrap();
     assert_eq!(
         context

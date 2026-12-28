@@ -55,6 +55,15 @@ impl CodecFormat {
         }))
     }
 
+    pub fn stereo_opus() -> Self {
+        CodecFormat::from(codec_format::Codec::Opus(OpusParameters {
+            stereo: Some(true),
+            in_band_fec: Some(true),
+            max_playback_rate_hz: Some(48_000),
+            ..Default::default()
+        }))
+    }
+
     pub fn stock_h264() -> Self {
         CodecFormat::from(codec_format::Codec::H264(H264Parameters {
             profile_level_id: Some(0x42e01f),

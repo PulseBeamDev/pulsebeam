@@ -285,6 +285,51 @@ fn unsupported_opaque_change_keeps_the_exact_binding_and_allows_a_sibling() {
 }
 
 #[test]
+fn stereo_opus_source_uses_a_negotiated_receive_profile_and_prefers_exact() {
+    let mut agent = agent();
+    agent
+        .command(AgentCommand::replace_desired(DesiredState {
+            revision: 2,
+            connected: true,
+            audio: AudioSubscription {
+                pinned: vec!["pub_voice".into()],
+                ..Default::default()
+            },
+            rtp_sources: vec![RtpSource::new(
+                "pub_voice".into(),
+                ROOM.into(),
+                wire::CodecFormat::stereo_opus(),
+            )],
+            ..Default::default()
+        }))
+        .unwrap();
+    let control = control(1);
+    let selected = |profiles| {
+        let table = ProfileTable::new(profiles).unwrap();
+        agent
+            .lite_targets(ROOM, "me", &table, &control)
+            .targets
+            .iter()
+            .map(LiteTarget::profile_id)
+            .collect::<Vec<_>>()
+    };
+    let table = profiles();
+    let mut stock = table.get(3, Direction::EdgeToClient).unwrap().clone();
+    assert!(selected(vec![stock.clone()]).is_empty());
+    stock.format = PayloadFormat::Media {
+        codec: wire::CodecFormat::stock_opus(),
+    };
+    let mut exact = table.get(4, Direction::ClientToEdge).unwrap().clone();
+    exact.format = PayloadFormat::Media {
+        codec: wire::CodecFormat::stereo_opus(),
+    };
+    assert_eq!(selected(vec![stock.clone(), exact.clone()]), [3]);
+    exact.direction = Direction::EdgeToClient;
+    exact.payload_type = 112;
+    assert_eq!(selected(vec![stock, exact]), [4]);
+}
+
+#[test]
 fn raw_video_resolves_only_an_unambiguous_send_format() {
     let mut agent = agent();
     agent

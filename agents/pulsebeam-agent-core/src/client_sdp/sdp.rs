@@ -87,10 +87,12 @@ pub(super) struct Media {
     pub section: Section,
     pub proto: String,
     pub formats: Vec<String>,
+    pub implicit_av1: BTreeSet<u8>,
     pub transport: Transport,
     pub sctp: Vec<String>,
     pub msids: Vec<String>,
     pub signaled: BTreeMap<u32, Option<u32>>,
+    pub cname_only: bool,
     pub cnames: BTreeMap<u32, String>,
     pub extmap_allow_mixed: bool,
 }
@@ -369,6 +371,7 @@ fn parse_media(
     let mut extensions = Vec::new();
     let mut primaries = BTreeSet::new();
     let mut cnames = BTreeMap::new();
+    let mut cname_only = true;
     let mut repairs = BTreeMap::new();
     let mut sim = Vec::new();
     let mut rids = BTreeSet::new();
@@ -445,12 +448,14 @@ fn parse_media(
             }
             let id = ssrc(id)?;
             primaries.insert(id);
+            cname_only &= attribute.starts_with("cname:");
             if let Some(value) = attribute.strip_prefix("cname:")
                 && (!cname(value) || cnames.insert(id, value.to_owned()).is_some())
             {
                 return Err(Error::Malformed("cname"));
             }
         } else if let Some(value) = line.strip_prefix("a=ssrc-group:") {
+            cname_only = false;
             let fields: Vec<_> = value.split_whitespace().collect();
             match fields.first().copied() {
                 Some("FID") if fields.len() == 3 => {
@@ -468,6 +473,7 @@ fn parse_media(
                 _ => return Err(Error::Malformed("ssrc-group")),
             }
         } else if let Some(value) = line.strip_prefix("a=rid:") {
+            cname_only = false;
             let mut fields = value.split_whitespace();
             let rid = fields.next().ok_or(Error::Malformed("rid"))?;
             let dir = fields.next().ok_or(Error::Malformed("rid"))?;
@@ -478,6 +484,7 @@ fn parse_media(
                 return Err(Error::Malformed("rid"));
             }
         } else if let Some(value) = line.strip_prefix("a=simulcast:") {
+            cname_only = false;
             let mut fields = value.split_whitespace();
             while let Some(dir) = fields.next() {
                 let list = fields.next().ok_or(Error::Malformed("simulcast"))?;
@@ -523,8 +530,24 @@ fn parse_media(
     } else {
         formats.iter().map(|v| pt(v)).collect::<Result<_, _>>()?
     };
+    let mut implicit_av1 = BTreeSet::new();
     for (payload, codec) in &mut codecs {
-        codec.fmtp = fmtps.remove(payload).unwrap_or_default();
+        codec.fmtp = match fmtps.remove(payload) {
+            Some(fmtp) => fmtp,
+            // AOMedia AV1 RTP §7.2: Firefox omits the stock configuration.
+            None if kind == Kind::Video
+                && codec.name == "av1"
+                && codec.clock_rate == 90_000
+                && codec.channels.is_none() =>
+            {
+                implicit_av1.insert(*payload);
+                pulsebeam_proto::state::STOCK_AV1_PARAMETERS
+                    .into_iter()
+                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                    .collect()
+            }
+            None => BTreeMap::new(),
+        };
         codec.feedback = feedback
             .get(&payload.to_string())
             .cloned()
@@ -648,6 +671,7 @@ fn parse_media(
         },
         proto,
         formats,
+        implicit_av1,
         transport,
         sctp,
         msids: lines
@@ -670,6 +694,7 @@ fn parse_media(
             })
             .collect::<Result<_, _>>()?,
         signaled,
+        cname_only,
         cnames,
     })
 }

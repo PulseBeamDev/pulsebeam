@@ -104,9 +104,9 @@ impl Context {
                 && offer.section.direction == Direction::Inactive
                 && !offer.section.stopped
             {
-                if answer.section.direction != Direction::Inactive
-                    || answer.section.stopped
-                    || !offer.signaled.is_empty()
+                // Firefox reserves a local CNAME on the inactive Opus MID.
+                // Count it in identity history, never as a media binding.
+                if !audio_template_matches(offer, answer)
                     || !answer.signaled.is_empty()
                     || audio_template.is_some()
                 {
@@ -679,14 +679,16 @@ impl Context {
                 continue;
             }
             if self.audio_template.as_deref() == Some(mid.as_str()) {
+                let applied = prior.ok_or_else(|| Error::Envelope(mid.clone()))?;
                 if request.is_some()
-                    || media.section.direction != Direction::Inactive
-                    || media.section.stopped
-                    || !media.signaled.is_empty()
+                    || !audio_template_matches(media, &applied)
+                    || !self.accepted.local.media.iter().any(|template| {
+                        template.section.mid == mid && template.cnames == media.cnames
+                    })
                 {
                     return Err(Error::Envelope(mid));
                 }
-                *media = prior.ok_or(Error::Envelope(mid))?;
+                *media = applied;
                 continue;
             }
             if media.section.stopped {
@@ -1381,6 +1383,40 @@ impl Context {
     }
 }
 
+fn audio_template_matches(offer: &sdp::Media, answer: &sdp::Media) -> bool {
+    let [applied] = answer.section.codecs.as_slice() else {
+        return false;
+    };
+    let Some(offered) = offer
+        .section
+        .codecs
+        .iter()
+        .find(|codec| codec.payload_type == applied.payload_type)
+    else {
+        return false;
+    };
+    [offer, answer].iter().all(|m| {
+        !m.section.stopped
+            && m.section.direction == Direction::Inactive
+            && m.cname_only
+            && m.msids.is_empty()
+    }) && answer.formats.len() == 1
+        && offer.signaled.len() <= 1
+        && !offer.signaled.contains_key(&0)
+        && offered.parameters.name == "opus"
+        && offered.parameters.clock_rate == 48_000
+        && offered.parameters.channels == Some(2)
+        && offered.repair.is_none()
+        && retain_codec_envelope(offered.clone(), applied).is_some()
+        && (!answer.section.rtcp.reduced_size || offer.section.rtcp.reduced_size)
+        // Chromium may drop extensions the bootstrap answer declined.
+        && answer.section.extensions.iter().all(|accepted| {
+            offer.section.extensions.iter().any(|ext| {
+                ext.id == accepted.id && ext.uri == accepted.uri
+            })
+        })
+}
+
 fn same_encoding(accepted: &Encoding, observed: &Encoding, count: usize) -> bool {
     accepted.rid == observed.rid
         && (accepted.rid.is_some() || count == 1 || accepted.primary == observed.primary)
@@ -1552,7 +1588,9 @@ fn render(document: &Document, bindings: &Bindings) -> Result<String, Error> {
                 "a=rtpmap:{} {}/{}{channels}",
                 codec.payload_type, name, p.clock_rate
             ));
-            if !p.fmtp.is_empty() {
+            // Keep implicit AV1 defaults implicit. Firefox can reserialize
+            // an explicit level-idx=5 as an invalid profile=5.
+            if !p.fmtp.is_empty() && !media.implicit_av1.contains(&codec.payload_type) {
                 lines.push(format!(
                     "a=fmtp:{} {}",
                     codec.payload_type,

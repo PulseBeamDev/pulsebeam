@@ -125,13 +125,29 @@ class ControlledEncoderFactory final : public webrtc::VideoEncoderFactory {
   std::unique_ptr<webrtc::VideoEncoderFactory> factory_;
 };
 
-class ControlledDecoderFactory final : public webrtc::VideoDecoderFactory {
+class SessionDecoderFactory final : public webrtc::VideoDecoderFactory {
  public:
-  explicit ControlledDecoderFactory(std::unique_ptr<webrtc::VideoDecoderFactory> factory)
-      : factory_(std::move(factory)) {}
+  SessionDecoderFactory(std::unique_ptr<webrtc::VideoDecoderFactory> factory,
+                        bool controlled, bool h264_level_4)
+      : factory_(std::move(factory)), controlled_(controlled), h264_level_4_(h264_level_4) {}
 
   std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override {
-    return factory_->GetSupportedFormats();
+    auto formats = factory_->GetSupportedFormats();
+    if (!h264_level_4_) return formats;
+    // Codec preferences cannot raise the level advertised by a factory.
+    // Replace only the opted-in mode 1 CB format, never add a second PT.
+    for (auto& format : formats) {
+      if (format.name != "H264") continue;
+      const auto mode = format.parameters.find("packetization-mode");
+      auto profile = format.parameters.find("profile-level-id");
+      if (mode == format.parameters.end() || mode->second != "1" ||
+          profile == format.parameters.end() || profile->second != "42e01f")
+        continue;
+      profile->second = "42e028";
+      if (!factory_->QueryCodecSupport(format, false).is_supported)
+        profile->second = "42e01f";
+    }
+    return formats;
   }
   CodecSupport QueryCodecSupport(const webrtc::SdpVideoFormat& format,
                                   bool reference_scaling) const override {
@@ -146,12 +162,14 @@ class ControlledDecoderFactory final : public webrtc::VideoDecoderFactory {
       const webrtc::Environment& environment,
       const webrtc::SdpVideoFormat& format) override {
     auto decoder = factory_->Create(environment, format);
-    if (!decoder) return nullptr;
+    if (!decoder || !controlled_) return decoder;
     return std::make_unique<ControlledDecoder>(std::move(decoder));
   }
 
  private:
   std::unique_ptr<webrtc::VideoDecoderFactory> factory_;
+  const bool controlled_;
+  const bool h264_level_4_;
 };
 
 }  // namespace pulsebeam::webrtc_sys

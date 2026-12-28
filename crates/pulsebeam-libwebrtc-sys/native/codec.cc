@@ -343,6 +343,19 @@ std::unique_ptr<NativeVideoEncoderProduct> video_encoder_create_product(
   if (format.name == "H264") {
     codec.codecType = webrtc::kVideoCodecH264;
     *codec.H264() = {120, config.temporal_layers};
+  } else if (format.name == "VP8" && config.temporal_layers == 1) {
+    codec.codecType = webrtc::kVideoCodecVP8;
+    codec.qpMax = 56;
+    codec.SetScalabilityMode(webrtc::ScalabilityMode::kL1T1);
+    *codec.VP8() = webrtc::VideoEncoder::GetDefaultVp8Settings();
+    codec.VP8()->numberOfTemporalLayers = 1;
+  } else if (format.name == "VP9" && config.temporal_layers == 1) {
+    codec.codecType = webrtc::kVideoCodecVP9;
+    codec.qpMax = 56;
+    codec.SetScalabilityMode(webrtc::ScalabilityMode::kL1T1);
+    *codec.VP9() = webrtc::VideoEncoder::GetDefaultVp9Settings();
+    codec.VP9()->numberOfSpatialLayers = 1;
+    codec.VP9()->numberOfTemporalLayers = 1;
   } else if (format.name == "AV1" && config.temporal_layers == 1) {
     codec.codecType = webrtc::kVideoCodecAV1;
     codec.qpMax = 56;

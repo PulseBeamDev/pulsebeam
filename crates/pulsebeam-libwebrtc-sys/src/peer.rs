@@ -375,6 +375,7 @@ impl Default for ffi::AudioDeviceLayer {
 #[derive(Default)]
 pub(crate) struct FactorySettings {
     pub(crate) loopback_only: bool,
+    pub(crate) h264_level_4: bool,
     pub(crate) audio_layer: ffi::AudioDeviceLayer,
     pub(crate) event_log_factory: Option<std::sync::Arc<dyn crate::RtcEventLogFactory>>,
     pub(crate) audio_processing: Option<crate::AudioProcessingConfig>,
@@ -468,6 +469,7 @@ impl FactorySettings {
                 ),
                 self.loopback_only,
                 pcm_audio,
+                self.h264_level_4,
                 video_encoder,
                 self.audio_layer,
                 optional_ptr(

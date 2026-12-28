@@ -632,7 +632,7 @@ mod tests {
         video: VideoInput,
         mut progress: impl FnMut(),
     ) {
-        let mut session = native_media::session(runtime, audio, video, false)
+        let mut session = native_media::session(runtime, audio, video, Default::default())
             .unwrap_or_else(|error| panic!("{audio:?}/{video:?} factory failed: {error:?}"));
         let peer = session
             .create_peer(rtc::PeerConfiguration::default())

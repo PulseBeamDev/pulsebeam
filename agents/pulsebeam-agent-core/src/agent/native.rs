@@ -366,6 +366,7 @@ fn source_format<'a>(session: &'a WebRtcSession, source: &str) -> Option<&'a sta
 }
 
 fn binding_matches_format(
+    slot: &MediaSlot,
     binding: &state::TrackBinding,
     expected: Option<&state::CodecFormat>,
     video_codec: Option<crate::VideoCodecRequirement>,
@@ -377,7 +378,8 @@ fn binding_matches_format(
         .as_ref()
         .and_then(state::RtpCodecParameters::media_format)
         .is_some_and(|format| {
-            expected.is_none_or(|expected| state::validation::formats_equivalent(expected, format))
+            expected
+                .is_none_or(|expected| crate::client_sdp::matches_format(slot, expected, format))
                 && video_codec.is_none_or(|codec| codec.matches(format))
         })
 }
@@ -412,8 +414,9 @@ fn rtp(
         Some(source) => Some(source_format(session, source)?),
         None => None,
     };
-    let incompatible = prepared
-        .is_some_and(|prepared| !binding_matches_format(&prepared.binding, expected, video_codec));
+    let incompatible = prepared.is_some_and(|prepared| {
+        !binding_matches_format(slot, &prepared.binding, expected, video_codec)
+    });
     let Some(prepared) = prepared.filter(|_| !incompatible) else {
         if incompatible && let Some(lease) = session.media_leases.get_mut(slot) {
             lease.retired = true;
@@ -1390,6 +1393,7 @@ fn allocate_media(
                 && reserved.direction == allocation.slot.direction()
                 && prepared_binding(session, &reserved.slot).is_some_and(|binding| {
                     binding_matches_format(
+                        &allocation.slot,
                         binding,
                         allocation.format.as_ref(),
                         allocation.video_codec,
@@ -1842,6 +1846,7 @@ impl Agent {
             let complete = value.is_some_and(|value| {
                 active.state.accepts_media(slot.direction(), &value.binding)
                     && binding_matches_format(
+                        &slot,
                         &value.binding,
                         want.allocation.format.as_ref(),
                         want.allocation.video_codec,

@@ -88,19 +88,26 @@ impl Config {
 /// future and reports an ordinary HTTP failure to core's existing retry policy.
 pub struct Host {
     http: Arc<dyn AsyncHttpClient>,
-    loopback: bool,
+    options: SessionOptions,
 }
 impl Host {
     pub fn new(http: Box<dyn AsyncHttpClient>) -> Self {
         Self {
             http: Arc::from(http),
-            loopback: false,
+            options: SessionOptions::default(),
         }
     }
 
     /// Gather ICE candidates only on the real IPv4 and IPv6 loopback interfaces.
     pub fn with_loopback_interfaces(mut self) -> Self {
-        self.loopback = true;
+        self.options.loopback = true;
+        self
+    }
+
+    /// Opt into a level 4.0 mode 1 H.264 decoder and the same envelope
+    /// for encoded H.264 input. Only use on hosts provisioned for this level.
+    pub fn with_h264_level_4(mut self) -> Self {
+        self.options.h264_level_4 = true;
         self
     }
 }
@@ -1708,7 +1715,7 @@ where
                                 &[],
                                 &data_channels,
                                 self.bootstrap_av1_receiver,
-                                self.host.loopback,
+                                self.host.options,
                             )
                             .map(|peer| (peer, owner))
                             .map_err(Error::from)

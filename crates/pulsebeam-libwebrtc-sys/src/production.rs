@@ -348,6 +348,13 @@ impl<R: SessionRuntime> SessionBuilder<R> {
         self
     }
 
+    /// Offer Constrained Baseline level 4.0 for mode 1 reception on hosts
+    /// provisioned for it. The encoder format is configured independently.
+    pub fn receive_h264_level_4(mut self) -> Self {
+        self.factory.h264_level_4 = true;
+        self
+    }
+
     /// Select the factory's software processing module. PCM input is required;
     /// already encoded packets cannot be processed as captured PCM.
     pub fn audio_processing(mut self, config: crate::AudioProcessingConfig) -> Self {

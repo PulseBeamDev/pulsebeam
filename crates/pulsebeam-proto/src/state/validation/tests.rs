@@ -554,6 +554,52 @@ fn mutable_defaults_do_not_erase_codec_parameter_presence() {
 }
 
 #[test]
+fn opus_playback_does_not_equate_bindings_or_guess_other_profiles() {
+    use validation::rtp_receiver_compatible as accepts;
+
+    let stock = CodecFormat::stock_opus();
+    let mut stereo = CodecFormat::stereo_opus();
+    stereo.parameters.reverse();
+    assert!(!validation::formats_equivalent(&stock, &stereo));
+    assert!(accepts(&stock, &stereo));
+    assert!(accepts(&stereo, &stock));
+
+    for (base, other, key, value) in [
+        (&stock, &stereo, "minptime", "20"),
+        (&stereo, &stock, "stereo", "0"),
+        (&stereo, &stock, "maxplaybackrate", "16000"),
+        (&stereo, &stock, "useinbandfec", "0"),
+    ] {
+        let mut changed = base.clone();
+        changed
+            .parameters
+            .iter_mut()
+            .find(|p| p.name == key)
+            .unwrap()
+            .value = value.into();
+        assert!(!accepts(&changed, other));
+        assert!(!accepts(other, &changed));
+    }
+    let mutations: [fn(&mut CodecFormat); 4] = [
+        |v| v.clock_rate = 16000,
+        |v| v.channels = Some(1),
+        |v| v.parameters.retain(|p| p.name != "useinbandfec"),
+        |v| {
+            v.parameters.push(CodecParameter {
+                name: "extra".into(),
+                value: "1".into(),
+            });
+        },
+    ];
+    for mutate in mutations {
+        let mut changed = stereo.clone();
+        mutate(&mut changed);
+        assert!(!accepts(&changed, &stock));
+        assert!(!accepts(&stock, &changed));
+    }
+}
+
+#[test]
 fn capability_identity_uses_typed_defaults_without_guessing_unsupported_formats() {
     let default = CodecFormat::from(codec_format::Codec::Vp9(Vp9Parameters { profile_id: None }));
     let explicit = CodecFormat::from(codec_format::Codec::Vp9(Vp9Parameters {

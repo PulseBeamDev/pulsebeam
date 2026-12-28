@@ -864,6 +864,7 @@ pub(super) mod ffi {
             endpoint: *const NativeNetworkEndpoint,
             loopback_only: bool,
             pcm_audio: bool,
+            h264_level_4: bool,
             video_encoder: UniquePtr<NativeVideoEncoderFactory>,
             audio_layer: AudioDeviceLayer,
             event_log_factory: *const NativeRtcEventLogFactory,

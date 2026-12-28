@@ -189,9 +189,21 @@ pub struct Allocation {
 // The wire format has no floating-point fields.
 impl Eq for Allocation {}
 
+pub(crate) fn matches_format(
+    slot: &crate::MediaSlot,
+    expected: &pulsebeam_proto::state::CodecFormat,
+    local: &pulsebeam_proto::state::CodecFormat,
+) -> bool {
+    use pulsebeam_proto::state::validation;
+    match slot.direction() {
+        crate::MediaDirection::ReceiveOnly => validation::rtp_receiver_compatible(expected, local),
+        crate::MediaDirection::SendOnly => validation::formats_equivalent(expected, local),
+    }
+}
+
 impl Allocation {
     fn matches_codec(&self, codec: &CodecParameters) -> bool {
-        use pulsebeam_proto::state::{CodecFormat, CodecParameter, validation};
+        use pulsebeam_proto::state::{CodecFormat, CodecParameter};
         if self
             .video_codec
             .is_some_and(|required| !required.matches_name(&codec.name))
@@ -218,7 +230,7 @@ impl Allocation {
                 })
                 .collect(),
         };
-        validation::formats_equivalent(source, &local)
+        matches_format(&self.slot, source, &local)
     }
 
     fn owner(&self) -> MediaOwner {

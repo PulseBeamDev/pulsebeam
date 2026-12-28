@@ -536,6 +536,28 @@ pub fn formats_equivalent(left: &CodecFormat, right: &CodecFormat) -> bool {
         && super::format::normalized_parameters(left) == super::format::normalized_parameters(right)
 }
 
+/// Compare an announced source with an independently negotiated RTP receiver.
+/// This does not prove binding identity or support for an unnegotiated local format.
+pub fn rtp_receiver_compatible(source: &CodecFormat, receiver: &CodecFormat) -> bool {
+    if formats_equivalent(source, receiver) {
+        return true;
+    }
+    // RFC 7587 §6.1: stereo is a preference, not a different payload format.
+    // Limit this to the two supported Opus envelopes, including their packet-time settings.
+    if source.mime_type != "audio/opus" || receiver.mime_type != "audio/opus" {
+        return false;
+    }
+    let matches = |actual: &CodecFormat, expected: &CodecFormat| {
+        actual.clock_rate == expected.clock_rate
+            && actual.channels == expected.channels
+            && same_members(&expected.parameters, &actual.parameters)
+    };
+    let stock = CodecFormat::stock_opus();
+    let stereo = CodecFormat::stereo_opus();
+    (matches(source, &stock) && matches(receiver, &stereo))
+        || (matches(source, &stereo) && matches(receiver, &stock))
+}
+
 /// Check an explicit video request against the negotiated format and its advertised modes.
 pub fn negotiated_video_mode(
     format: &CodecFormat,

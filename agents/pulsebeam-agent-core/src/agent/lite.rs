@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pulsebeam_proto::{
     native_lite::{Direction, OpaqueClock, OpaqueService, PayloadFormat, ProfileTable},
-    state::{self as wire, track::Kind, validation::formats_equivalent},
+    state::{self as wire, track::Kind, validation},
 };
 
 use super::{Agent, Session, Transport, lite_lifecycle::DataPublication};
@@ -311,17 +311,15 @@ impl Agent {
         if !self.desired.connected || self.snapshot.desired_room.as_deref() != Some(room) {
             return plan;
         }
-        let profile = |direction, matches: &dyn Fn(&PayloadFormat) -> bool| {
-            profiles
-                .for_direction(direction)
-                .find(|p| matches(&p.format))
-                .map(|p| p.id)
-        };
-        let receive_profile = |codec: &wire::CodecFormat| {
-            profile(
-                Direction::EdgeToClient,
-                &|format| matches!(format, PayloadFormat::Media { codec: other } if formats_equivalent(codec, other)),
-            )
+        let receive_profile = |source: &wire::CodecFormat| {
+            let select = |matches: fn(&wire::CodecFormat, &wire::CodecFormat) -> bool| {
+                profiles
+                    .for_direction(Direction::EdgeToClient)
+                    .find(|p| matches!(&p.format, PayloadFormat::Media { codec } if matches(source, codec)))
+                    .map(|p| p.id)
+            };
+            select(validation::formats_equivalent)
+                .or_else(|| select(validation::rtp_receiver_compatible))
         };
         let targets = &mut plan.targets;
         for desired in &self.desired.publications {
