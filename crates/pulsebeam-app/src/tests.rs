@@ -148,6 +148,30 @@ use pulsebeam_core::{
 };
 
 #[test]
+fn revocation_requires_exact_owner_and_revision_and_fences_before_return() {
+    let project = ProjectId::new();
+    let connection = ConnectionId::new();
+    let mut auth = credential(project, vec![Action::Publish], 100);
+    auth.room_id = Some(RoomId::new("Elsewhere").unwrap());
+    let mut owner = Owner::bind(connection, auth.clone(), 1).unwrap();
+    let publication = owner.prepare_publication(address(), 1).unwrap();
+    let pending = owner.admission(1).unwrap();
+    auth.grants = GrantSet::default();
+    assert_eq!(
+        owner.renew(connection, 2, auth.clone(), 2),
+        Err(Refusal::Stale)
+    );
+    assert_eq!(
+        owner.renew(ConnectionId::new(), 1, auth.clone(), 2),
+        Err(Refusal::Denied)
+    );
+    assert!(pending.current(2) && publication.guard().current(2));
+    assert_eq!(owner.renew(connection, 1, auth, 2), Err(Refusal::Revoked));
+    assert!(!pending.current(2) && !publication.guard().current(2));
+    assert!(matches!(owner.admission(2), Err(Refusal::Closed)));
+}
+
+#[test]
 fn independent_watch_and_overlapping_pending_subscriptions_release_locally() {
     let project = ProjectId::new();
     let connection = ConnectionId::new();

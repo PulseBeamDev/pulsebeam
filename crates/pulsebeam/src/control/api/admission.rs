@@ -61,9 +61,7 @@ pub(super) async fn create(
                 .map(RoomId::new)
                 .transpose()
                 .map_err(|_| ApiError::BadRequest("invalid room external id".to_owned()))?;
-            let authorization = principal
-                .authorize_presence(room)
-                .map_err(|_| controller::ControllerError::AuthorizationRejected)?;
+            let authorization = principal.into_authorization(room);
             webrtc_message(&authorization, request.offer, SystemTime::now())?
         }
         RtcBootstrapKind::Native => {
@@ -74,9 +72,7 @@ pub(super) async fn create(
                 .map_err(|err| ApiError::BadRequest(err.to_string()))?;
             let room = RoomId::new(&request.room)
                 .map_err(|_| ApiError::BadRequest("invalid room external id".to_owned()))?;
-            let authorization = principal
-                .authorize_presence(Some(room))
-                .map_err(|_| controller::ControllerError::AuthorizationRejected)?;
+            let authorization = principal.into_authorization(Some(room));
             let state = native_participant_state(&authorization, SystemTime::now())?;
             controller::OwnedRtcCreate {
                 state,

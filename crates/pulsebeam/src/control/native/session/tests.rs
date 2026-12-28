@@ -14,7 +14,7 @@ fn selector_session(project: ProjectId) -> NativeSession {
     );
     session.identify(project, ConnectionId::new());
     session
-        .authorization(900, 1, ResourcePermissions::RoomBound)
+        .authorization(900, 1, crate::control::native::fixture::permissions())
         .unwrap();
     session
 }
@@ -235,7 +235,7 @@ fn web_selector_pages_resume_only_the_exact_authorized_cut() {
             900,
             2,
             ResourcePermissions::Grants {
-                joined_room: None,
+                default_room: None,
                 grants: GrantSet::new(vec![only]).unwrap(),
             },
         )
@@ -465,7 +465,7 @@ fn selector_scan_publishes_only_finished_sets_and_retains_bounded_membership_on_
             900,
             2,
             ResourcePermissions::Grants {
-                joined_room: Some(RoomId::new("room").unwrap()),
+                default_room: Some(RoomId::new("room").unwrap()),
                 grants: GrantSet::new(vec![grant]).unwrap(),
             },
         )
@@ -546,7 +546,7 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
             ResourceCarrier::Native,
         );
         model
-            .authorization(99, 1, ResourcePermissions::RoomBound)
+            .authorization(99, 1, crate::control::native::fixture::permissions())
             .unwrap();
         for reference in 1..=u64::try_from(count).unwrap() {
             assert!(resolve(&mut model, reference, 1, spec.clone(), 98).is_none());
@@ -554,7 +554,7 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
         assert!(!model.preparation_pending(100));
         assert!(model.source_waits.is_empty());
         model
-            .authorization(10_000, 2, ResourcePermissions::RoomBound)
+            .authorization(10_000, 2, crate::control::native::fixture::permissions())
             .unwrap();
         let before = Instant::now();
         while model.preparation_pending(100) {
@@ -646,7 +646,11 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
                 };
                 if revision == 3 {
                     model
-                        .authorization(10_000, revision, ResourcePermissions::RoomBound)
+                        .authorization(
+                            10_000,
+                            revision,
+                            crate::control::native::fixture::permissions(),
+                        )
                         .unwrap();
                 }
                 let owner = ParticipantId::new("source").unwrap();
@@ -1071,10 +1075,10 @@ fn execution_attempts_and_grants_fence_stale_work_and_expired_commits() {
     assert_eq!(session.retained_bytes, prepaid);
     let old_value = live(&session, &old);
     session
-        .authorization(9000, 2, ResourcePermissions::RoomBound)
+        .authorization(9000, 2, crate::control::native::fixture::permissions())
         .unwrap();
     session
-        .authorization(20000, 1, ResourcePermissions::RoomBound)
+        .authorization(20000, 1, crate::control::native::fixture::permissions())
         .unwrap();
     assert_eq!(session.grant_revision, 2);
     assert!(session.preparation_spec(&old).is_none());
@@ -1085,7 +1089,7 @@ fn execution_attempts_and_grants_fence_stale_work_and_expired_commits() {
     assert_eq!(owned(&session, 1).evaluated_revision, 0);
     assert!(owned(&session, 1).rejection.is_none());
     session
-        .authorization(20000, 3, ResourcePermissions::RoomBound)
+        .authorization(20000, 3, crate::control::native::fixture::permissions())
         .unwrap();
     let current = session.take_preparation().unwrap().unwrap();
     assert!(!session.complete(stale, Ok(stale_value), 9000).unwrap());
@@ -1155,7 +1159,7 @@ fn discarded_local_preparation_does_not_restore_released_storage() {
         }
 
         session
-            .authorization(20_000, 2, ResourcePermissions::RoomBound)
+            .authorization(20_000, 2, crate::control::native::fixture::permissions())
             .unwrap();
         assert!(!session.command_current(&command, 100).unwrap());
         if !release_first {
@@ -1553,7 +1557,7 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
     let mut session = datagrams(1);
     let base = session.retained_bytes;
     session
-        .authorization(99, 2, ResourcePermissions::RoomBound)
+        .authorization(99, 2, crate::control::native::fixture::permissions())
         .unwrap();
     let binding = |available| crate::participant::policy::ResourceObservation::ReceiverBinding {
         binding: 1,
@@ -1645,7 +1649,7 @@ fn receiver_projection_is_prepaid_and_retained_without_catalog_state_until_cutof
         Some(wire::confirmed_state::Value::Owned(_))
     ));
     session
-        .authorization(10_000, 3, ResourcePermissions::RoomBound)
+        .authorization(10_000, 3, crate::control::native::fixture::permissions())
         .unwrap();
     let work = session.take_preparation().unwrap().unwrap();
     assert!(matches!(
@@ -1879,7 +1883,7 @@ fn private_counter_exhaustion_never_wraps() {
     );
     session.version = u64::MAX;
     assert!(matches!(
-        session.authorization(10000, 2, ResourcePermissions::RoomBound),
+        session.authorization(10000, 2, crate::control::native::fixture::permissions()),
         Err(OutputError::Capacity)
     ));
     assert_eq!(session.version, u64::MAX);
@@ -1920,7 +1924,7 @@ fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
             100,
             1,
             ResourcePermissions::Grants {
-                joined_room: Some(room),
+                default_room: Some(room),
                 grants: GrantSet::new(vec![grant]).unwrap(),
             },
         )
@@ -1950,7 +1954,12 @@ fn web_exact_lookup_checks_grant_before_resolution_and_creates_no_receiver() {
     assert!(
         !model
             .permissions
-            .allows_source(Action::Discover, Some(publisher.as_str()), &track)
+            .permits(pulsebeam_app::policy::Operation::Discover(
+                crate::control::topology::named_track(&track)
+                    .unwrap()
+                    .in_project(track.meta().room.project)
+                    .address()
+            ))
     );
     use std::task::Poll;
     assert!(

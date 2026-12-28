@@ -1,8 +1,6 @@
 use super::*;
-use crate::{
-    control::permissions::{Component, SubscriptionSelector},
-    entity::{ProjectId, SourceName as SourceLookupKey, TrackId},
-};
+use crate::entity::{ProjectId, SourceName as SourceLookupKey, TrackId};
+use pulsebeam_app::{Component, SubscriptionSelector};
 use pulsebeam_proto::state::CloseReason;
 
 mod member;

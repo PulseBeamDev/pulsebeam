@@ -16,10 +16,7 @@ use axum::{
 use hyper::header::{
     ALLOW, AUTHORIZATION, CONTENT_TYPE, ETAG, IF_MATCH, LOCATION, RETRY_AFTER, WWW_AUTHENTICATE,
 };
-use pulsebeam_core::auth::{
-    KeyRegistry, TokenError, VerifiedAuthorization, VerifiedPrincipal,
-    authenticate_participant_token,
-};
+use pulsebeam_core::auth::{KeyRegistry, TokenError, VerifiedAuthorization, VerifiedPrincipal};
 use pulsebeam_queue::TrySendError;
 use pulsebeam_runtime::time::Instant;
 use serde::{Deserialize, Serialize};
@@ -290,24 +287,18 @@ fn authenticate_bearer(
     registry: &KeyRegistry,
     now: u64,
 ) -> Result<VerifiedPrincipal, ApiError> {
-    authenticate_participant_token(registry, bearer_token(headers)?, now).map_err(Into::into)
+    pulsebeam_endpoint::client::authenticate(registry, bearer_token(headers)?, now)
+        .map_err(Into::into)
 }
 
 fn bearer_token(headers: &HeaderMap) -> Result<&str, ApiError> {
-    let mut values = headers.get_all(AUTHORIZATION).iter();
-    let value = values.next().ok_or(ApiError::AuthorizationRequired)?;
-    if values.next().is_some() {
-        return Err(TokenError::Malformed.into());
-    }
-    let value = value.to_str().map_err(|_| TokenError::Malformed)?;
-    let (scheme, token) = value.split_once(' ').ok_or(TokenError::Malformed)?;
-    if !scheme.eq_ignore_ascii_case("Bearer")
-        || token.is_empty()
-        || token.bytes().any(|byte| byte.is_ascii_whitespace())
-    {
-        return Err(TokenError::Malformed.into());
-    }
-    Ok(token)
+    pulsebeam_endpoint::client::bearer(
+        headers
+            .get_all(AUTHORIZATION)
+            .iter()
+            .map(HeaderValue::as_bytes),
+    )?
+    .ok_or(ApiError::AuthorizationRequired)
 }
 
 fn build_location(
@@ -748,9 +739,7 @@ async fn create_sdp_profile(
             ));
         }
     };
-    let authorization = principal
-        .authorize_presence(room)
-        .map_err(|_| controller::ControllerError::AuthorizationRejected)?;
+    let authorization = principal.into_authorization(room);
     ensure_sdp_content_type(&headers)?;
     let body = to_bytes(request.into_body(), MAX_SIGNALING_BODY_BYTES)
         .await
@@ -1512,16 +1501,15 @@ mod tests {
     }
 
     #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-    async fn webrtc_selected_room_rejects_before_controller_allocation() {
+    async fn bootstrap_room_is_an_address_default_not_an_implicit_join() {
         let (controller, mut commands) =
             pulsebeam_queue::bounded(const { core::num::NonZeroUsize::new(1).unwrap() });
         let body = serde_json::to_vec(&serde_json::json!({"profile":"pulsebeam.media.v1","offer":valid_offer(),"room":"other"})).unwrap();
-        let response = router(controller.clone(), cfg(), auth_registry())
-            .oneshot(webrtc_post(&live_token(), body))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        assert!(commands.try_recv().is_err());
+        let app = router(controller.clone(), cfg(), auth_registry());
+        pulsebeam_runtime::select! {
+            response = app.oneshot(webrtc_post(&live_token(),body))=>panic!("unexpected preflight response: {response:?}"),
+            command = commands.recv()=>assert!(command.is_some()),
+        }
 
         let app = owned_native_router(controller, cfg(), auth_registry());
         let token = live_token();
@@ -1558,7 +1546,6 @@ mod tests {
         let mut rejected = vec![
             (unrepresentable, StatusCode::UNAUTHORIZED),
             (create(None), StatusCode::BAD_REQUEST),
-            (create(Some("other")), StatusCode::FORBIDDEN),
             (missing_key, StatusCode::BAD_REQUEST),
             (no_identity, StatusCode::NOT_ACCEPTABLE),
         ];
@@ -1950,7 +1937,9 @@ mod tests {
             };
             assert_eq!(message.connection_id, connection_id);
             assert_eq!(message.profile, profile);
-            let expected = authenticate_participant_token(&auth_registry(), &token, 0).unwrap();
+            let expected =
+                pulsebeam_core::auth::authenticate_participant_token(&auth_registry(), &token, 0)
+                    .unwrap();
             assert_eq!(message.principal, expected);
         }
 

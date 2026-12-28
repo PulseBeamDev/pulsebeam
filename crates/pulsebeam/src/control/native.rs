@@ -14,11 +14,10 @@ use pulsebeam_endpoint::client::native::{failure, track_kind};
 pub(crate) mod fixture;
 pub(super) mod handler;
 pub(crate) mod handoff;
-mod permissions;
 mod session;
 pub(super) use session::page;
 
-pub(crate) use super::permissions::ResourcePermissions;
+use pulsebeam_app::policy::ResourcePermissions;
 
 pub(crate) use session::track_descriptor;
 pub(crate) use session::{

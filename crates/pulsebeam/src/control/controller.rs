@@ -98,7 +98,7 @@ const AUTHORIZATION_TIMER_HORIZON: Duration = Duration::from_secs(365 * 24 * 60 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorizationLease {
     authority: Box<VerifiedAuthorization>,
-    permissions: super::permissions::ResourcePermissions,
+    permissions: pulsebeam_app::policy::ResourcePermissions,
     deadline: pulsebeam_runtime::time::Instant,
     checked_at: u64,
     revision: u64,
@@ -152,8 +152,8 @@ impl AuthorizationLease {
         wall_now: SystemTime,
         runtime_now: pulsebeam_runtime::time::Instant,
     ) -> Result<Self, TokenError> {
-        let permissions = super::permissions::ResourcePermissions::Grants {
-            joined_room: authorization.room_id,
+        let permissions = pulsebeam_app::policy::ResourcePermissions::Grants {
+            default_room: authorization.room_id,
             grants: authorization.grants.clone(),
         };
         Self::from_authority(Box::new(authorization), permissions, wall_now, runtime_now)
@@ -161,7 +161,7 @@ impl AuthorizationLease {
 
     fn from_authority(
         authority: Box<VerifiedAuthorization>,
-        permissions: super::permissions::ResourcePermissions,
+        permissions: pulsebeam_app::policy::ResourcePermissions,
         wall_now: SystemTime,
         runtime_now: pulsebeam_runtime::time::Instant,
     ) -> Result<Self, TokenError> {
@@ -213,15 +213,8 @@ impl AuthorizationLease {
         self.revision
     }
 
-    pub(super) fn permissions(&self) -> &super::permissions::ResourcePermissions {
+    pub(super) fn permissions(&self) -> &pulsebeam_app::policy::ResourcePermissions {
         &self.permissions
-    }
-
-    fn allows_current_room(&self) -> bool {
-        self.authority
-            .room_id
-            .as_ref()
-            .is_none_or(|room| self.permissions.allows_join(room))
     }
 
     pub(crate) fn deadline(&self) -> pulsebeam_runtime::time::Instant {
@@ -1135,9 +1128,6 @@ impl ControllerActor {
             return Err(ControllerError::ServiceUnavailable.into());
         }
         let lease = &state.authorization;
-        if !lease.allows_current_room() {
-            return Err(ControllerError::AuthorizationRejected.into());
-        }
         if lease.is_expired_at(wall_now) {
             return Err(ControllerError::AuthorizationExpired.into());
         }
@@ -1993,30 +1983,39 @@ impl ControllerActor {
             .revision()
             .checked_add(1)
             .ok_or(ControllerError::ServiceUnavailable)?;
-        if !lease.allows_current_room() {
-            self.terminate_incarnation(
-                participant,
-                meta.clone(),
-                ConnectionEnd::AuthorizationRevoked,
-            );
-            return Err(ControllerError::AuthorizationRejected);
-        }
         let changed = (lease.authority != previous.authority)
             .then_some((lease.authority.project_id, lease.authority.token_id));
         let previous_deadline = previous.deadline();
-        lease.revision = self
-            .core
-            .registry
-            .renew(connection_id, request.expected_revision, &lease)
-            .map_err(|error| match error {
-                pulsebeam_app::owner::Refusal::Expired | pulsebeam_app::owner::Refusal::Closed => {
-                    ControllerError::GrantGone
+        use pulsebeam_app::owner::Refusal;
+        lease.revision =
+            match self
+                .core
+                .registry
+                .renew(connection_id, request.expected_revision, &lease)
+            {
+                Ok(revision) => revision,
+                Err(Refusal::Revoked) => {
+                    let Some(meta) = self
+                        .core
+                        .registry
+                        .get_incarnation(participant, connection_id)
+                        .cloned()
+                    else {
+                        return Err(ControllerError::GrantGone);
+                    };
+                    self.terminate_incarnation(
+                        participant,
+                        meta,
+                        ConnectionEnd::AuthorizationRevoked,
+                    );
+                    return Err(ControllerError::AuthorizationRejected);
                 }
-                pulsebeam_app::owner::Refusal::Exhausted => ControllerError::ServiceUnavailable,
-                pulsebeam_app::owner::Refusal::Stale | pulsebeam_app::owner::Refusal::Denied => {
-                    ControllerError::AuthorizationRejected
+                Err(Refusal::Expired | Refusal::Closed) => return Err(ControllerError::GrantGone),
+                Err(Refusal::Exhausted) => return Err(ControllerError::ServiceUnavailable),
+                Err(Refusal::Stale | Refusal::Denied) => {
+                    return Err(ControllerError::AuthorizationRejected);
                 }
-            })?;
+            };
         self.observe_native_authorization(connection_id, &lease)?;
         self.catalog.revoke_observations(connection_id);
         self.source_lookup_index.revoke_reads(connection_id);
@@ -2108,7 +2107,7 @@ impl ControllerActor {
         pulsebeam_endpoint::client::webrtc::MediaTracks<super::negotiator::WhepBinding>,
         ControllerError,
     > {
-        use pulsebeam_core::auth::grants::{Action, TrackKind};
+        use crate::entity::TrackKind;
         use pulsebeam_rtc::MediaKind;
         if !sources.iter().all(|(kind, source)| {
             let kind = match kind {
@@ -2116,13 +2115,16 @@ impl ControllerActor {
                 MediaKind::Video => TrackKind::Video,
                 MediaKind::Data | MediaKind::Control => return false,
             };
-            lease.permissions().allows_at_room(
-                Action::Subscribe,
-                source.room.as_str(),
-                Some(source.participant.as_str()),
-                Some(kind),
-                Some(source.track.as_str()),
-            )
+            lease
+                .permissions()
+                .permits(pulsebeam_app::policy::Operation::Subscribe(
+                    pulsebeam_app::Address {
+                        room: source.room,
+                        participant: source.participant,
+                        kind,
+                        track: source.track,
+                    },
+                ))
         }) {
             return Err(ControllerError::AuthorizationRejected);
         }
@@ -2192,9 +2194,6 @@ impl ControllerActor {
             offer,
         } = message;
         let scope = state.scope();
-        if !state.authorization.allows_current_room() {
-            return Err(ControllerError::AuthorizationRejected);
-        }
         let bindings = match (&selection, scope.room) {
             (Selection::Whip(_), Some(_)) => Default::default(),
             (Selection::Whep(sources), None) => {
@@ -2626,9 +2625,7 @@ impl ControllerActor {
         wall_now: SystemTime,
     ) -> Result<(), ControllerError> {
         let connection_id = claim;
-        if !authorization.matches_endpoint(room, participant_id)
-            || !authorization.allows_current_room()
-        {
+        if !authorization.matches_endpoint(room, participant_id) {
             return Err(ControllerError::AuthorizationRejected);
         }
         if authorization.is_expired_at(wall_now) {
@@ -3427,8 +3424,8 @@ mod replacement_tests {
                 .authorization(
                     i64::MAX,
                     1,
-                    crate::control::native::ResourcePermissions::Grants {
-                        joined_room: room,
+                    pulsebeam_app::policy::ResourcePermissions::Grants {
+                        default_room: room,
                         grants: full_grants("source-authority"),
                     },
                 )
@@ -3468,7 +3465,7 @@ mod replacement_tests {
                     .authorization(
                         i64::MAX,
                         2,
-                        crate::control::native::ResourcePermissions::Denied,
+                        pulsebeam_app::policy::ResourcePermissions::Denied,
                     )
                     .unwrap();
                 assert!(native.handoff.schedule());
@@ -3499,8 +3496,8 @@ mod replacement_tests {
                                 .unwrap(),
                             );
                         }
-                        crate::control::native::ResourcePermissions::Grants {
-                            joined_room: Some(RoomId::new("source-authority").unwrap()),
+                        pulsebeam_app::policy::ResourcePermissions::Grants {
+                            default_room: Some(RoomId::new("source-authority").unwrap()),
                             grants: GrantSet::new(grants).unwrap(),
                         }
                     };
@@ -3563,11 +3560,7 @@ mod replacement_tests {
         );
         handler
             .model
-            .authorization(
-                10_000,
-                1,
-                crate::control::native::ResourcePermissions::RoomBound,
-            )
+            .authorization(10_000, 1, crate::control::native::fixture::permissions())
             .unwrap();
 
         let lookup = |request| wire::ControlSourceLookupRequest {
@@ -3735,7 +3728,7 @@ mod replacement_tests {
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn revoking_one_connection_preserves_terminal_output_until_bounded_teardown() {
         use pulsebeam_proto::state::{ControlSessionRequest, datagram};
-        for (blocked, revoke_join) in [(true, false), (false, false), (true, true), (false, true)] {
+        for (blocked, revoke_all) in [(true, false), (false, false), (true, true), (false, true)] {
             let mut actor = actor();
             let participant = crate::entity::fixture_participant_id();
             let room = RoomId::new("terminal-replacement").unwrap();
@@ -3840,7 +3833,7 @@ mod replacement_tests {
                     now,
                 )
             };
-            let reason = if revoke_join {
+            let reason = if revoke_all {
                 let joined = full_grants(room.as_str());
                 let revision = renew(&mut actor, joined.clone(), lease.revision()).unwrap();
                 let current = &actor
@@ -3901,7 +3894,7 @@ mod replacement_tests {
                     .authorization_expiries
                     .iter()
                     .map(|work| work.connection_id)
-                    .eq((!revoke_join).then_some(winner))
+                    .eq((!revoke_all).then_some(winner))
             );
             assert_eq!(
                 actor
@@ -3914,7 +3907,7 @@ mod replacement_tests {
             assert!(actor.retiring_native.contains_key(&old));
             assert_eq!(
                 actor.core.registry.connections().count(),
-                usize::from(!revoke_join)
+                usize::from(!revoke_all)
             );
             let cleanup_context = actor.native_resource_lease(old).unwrap();
             assert_eq!(cleanup_context.authority.room_id, Some(room));
@@ -3951,7 +3944,7 @@ mod replacement_tests {
             assert!(actor.native_resource_lease(old).is_none());
             assert!(actor.native_deadlines.is_empty());
             assert!(endpoint.failed());
-            if revoke_join {
+            if revoke_all {
                 assert!(actor.core.registry.get_participant(&participant).is_none());
             } else {
                 assert_eq!(
@@ -3983,7 +3976,7 @@ mod replacement_tests {
                     .authorization_expiries
                     .iter()
                     .map(|work| work.connection_id)
-                    .eq((!revoke_join).then_some(winner))
+                    .eq((!revoke_all).then_some(winner))
             );
         }
     }
@@ -6095,7 +6088,7 @@ mod replacement_tests {
     }
 
     #[test]
-    fn renewal_rejects_identity_changes_but_removing_join_revokes_participation() {
+    fn renewal_rejects_identity_changes_but_can_move_grants_to_another_room() {
         let mut actor = actor();
         let room_id = RoomId::new("renewal-room").unwrap();
         let participant_id = crate::entity::fixture_participant_id();
@@ -6305,18 +6298,10 @@ mod replacement_tests {
         let mut no_join = verified;
         no_join.grants = full_grants("elsewhere");
         no_join.expiry = AuthorizationExpiry::from_unix_seconds(unix_now + 180);
-        assert!(matches!(
-            replace(&mut actor, no_join, 3),
-            Err(ControllerError::AuthorizationRejected)
-        ));
-        assert!(
-            actor
-                .core
-                .registry
-                .get_participant(&participant_id)
-                .is_none()
-        );
-        assert!(endpoint.grant_update().is_none());
+        let expiry = no_join.expiry;
+        assert_eq!(replace(&mut actor, no_join, 3).unwrap(), 4);
+        assert!(actor.current_incarnation(participant_id, connection));
+        assert_eq!(endpoint.grant_update(), Some((4, expiry)));
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]

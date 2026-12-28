@@ -94,6 +94,21 @@ pub enum TrackScope<'a> {
     Project(ProjectId, InterestScope<'a>),
 }
 
+impl From<pulsebeam_app::SubscriptionSelector> for TrackPattern {
+    fn from(selector: pulsebeam_app::SubscriptionSelector) -> Self {
+        let Pattern {
+            participant,
+            kind,
+            track,
+        } = selector.pattern();
+        Self {
+            participant,
+            kind,
+            track,
+        }
+    }
+}
+
 impl TrackPattern {
     fn pattern(self) -> Pattern {
         Pattern {

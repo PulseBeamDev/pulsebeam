@@ -731,7 +731,7 @@ impl ControllerActor {
             .filter(|meta| meta.connection_id == requester)
             .cloned()
             .ok_or(Error::Scope)?;
-        if meta.authorization.is_expired_at(wall_now) || !meta.authorization.allows_current_room() {
+        if meta.authorization.is_expired_at(wall_now) {
             return Err(Error::NoAuthority);
         }
         let incarnation = Incarnation {

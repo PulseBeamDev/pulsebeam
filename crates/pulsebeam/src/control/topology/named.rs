@@ -4,10 +4,10 @@ use std::{
     ops::Bound,
 };
 
-use super::super::permissions::SubscriptionSelector;
 use crate::entity::{
     ParticipantId, ProjectId, ProjectRoomKey, PublicationKey, RoomId, TrackId, TrackKind,
 };
+use pulsebeam_app::SubscriptionSelector;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NamedTrack {

@@ -10,6 +10,7 @@ use crate::entity::{ConnectionId, ProjectId, PublicationKey};
 use crate::track::Track;
 
 use super::{ExecutionDisposition, ResourceExecution, ResourcePermissions};
+use pulsebeam_endpoint::client::native::operation;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
@@ -644,11 +645,12 @@ impl NativeSession {
         let track = live.track.as_ref()?;
         if track.publication_id != subscription.publication_id
             || track.room_id != subscription.source_room
-            || !self.permissions.can_subscribe(
+            || !operation::subscription(
                 &subscription.source_room,
                 live.participant.as_ref()?,
                 track,
             )
+            .is_some_and(|op| self.permissions.permits(op))
         {
             return None;
         }
@@ -1111,9 +1113,8 @@ impl NativeSession {
         validation::validate_participant(&participant)
             .and_then(|_| validation::validate_track(&track))
             .map_err(|_| failure(wire::FailureCode::Incompatible))?;
-        if !self
-            .permissions
-            .can_subscribe(&target.source_room, &participant, &track)
+        if !operation::subscription(&target.source_room, &participant, &track)
+            .is_some_and(|op| self.permissions.permits(op))
         {
             return Err(failure(wire::FailureCode::PermissionDenied));
         }

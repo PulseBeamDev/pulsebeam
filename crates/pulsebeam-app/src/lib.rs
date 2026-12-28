@@ -2,6 +2,7 @@
 
 pub mod interest;
 pub mod owner;
+pub mod policy;
 
 #[cfg(test)]
 mod tests;

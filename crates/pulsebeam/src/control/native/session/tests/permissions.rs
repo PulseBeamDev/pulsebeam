@@ -12,7 +12,7 @@ pub(super) fn permissions(
     label: Option<&str>,
 ) -> ResourcePermissions {
     ResourcePermissions::Grants {
-        joined_room: Some(RoomId::new("room").unwrap()),
+        default_room: Some(RoomId::new("room").unwrap()),
         grants: GrantSet::new(vec![
             Grant::new(
                 vec!["room".into()],
@@ -144,17 +144,17 @@ fn reduced_permissions_fence_pending_and_installed_resources_before_absence() {
         refreshable: true,
         ..Default::default()
     });
-    assert!(restored.can_publish(&raw));
+    assert!(operation::publication(&raw).is_some_and(|op| restored.permits(op)));
     for stock in [
         wire::publication_spec::Kind::Video(Default::default()),
         wire::publication_spec::Kind::Audio(Default::default()),
     ] {
         raw.kind = Some(stock);
-        assert!(!restored.can_publish(&raw));
+        assert!(!operation::publication(&raw).is_some_and(|op| restored.permits(op)));
     }
     model.authorization(10_000, 3, restored.clone()).unwrap();
     model
-        .authorization(10_000, 2, ResourcePermissions::RoomBound)
+        .authorization(10_000, 2, crate::control::native::fixture::permissions())
         .unwrap();
     assert!(model.permissions == restored);
     assert!(settle_sweep(&mut model).is_empty());

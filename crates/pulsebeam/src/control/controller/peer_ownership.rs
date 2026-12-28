@@ -839,8 +839,7 @@ impl ControllerActor {
                 continue;
             };
             let rank = meta.connection_id;
-            let publishes = !meta.authorization.is_expired_at(wall_now)
-                && meta.authorization.allows_current_room();
+            let publishes = !meta.authorization.is_expired_at(wall_now);
             if !provisioned && !publishes {
                 continue;
             }

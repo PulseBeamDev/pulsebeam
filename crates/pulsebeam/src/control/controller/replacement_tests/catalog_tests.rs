@@ -3,7 +3,8 @@ use super::*;
 #[cfg(feature = "transport-conformance")]
 mod member;
 mod native;
-use crate::control::native::{ResourcePermissions, handoff};
+use crate::control::native::handoff;
+use pulsebeam_app::policy::ResourcePermissions;
 use pulsebeam_proto::state as wire;
 
 fn service_catalog(actor: &mut ControllerActor) {
@@ -14,7 +15,7 @@ fn service_catalog(actor: &mut ControllerActor) {
 
 fn source_permissions(allow: &[&str]) -> ResourcePermissions {
     ResourcePermissions::Grants {
-        joined_room: Some(RoomId::new("viewer-room").unwrap()),
+        default_room: Some(RoomId::new("viewer-room").unwrap()),
         grants: serde_json::from_value(serde_json::json!([
             {"rooms":["viewer-room"],"allow":["join"]},
             {"rooms":["catalog-source"],"allow":allow}

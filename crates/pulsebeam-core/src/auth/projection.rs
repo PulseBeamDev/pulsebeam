@@ -48,7 +48,7 @@ impl VerifiedPrincipal {
         }) {
             return Err(RoomAuthorizationError::Denied);
         }
-        Ok(self.bind_presence(room))
+        Ok(self.into_authorization(room))
     }
 
     pub fn authorize_existing(
@@ -59,10 +59,12 @@ impl VerifiedPrincipal {
         {
             return Err(RoomAuthorizationError::Denied);
         }
-        Ok(self.bind_presence(accepted.room_id))
+        Ok(self.into_authorization(accepted.room_id))
     }
 
-    fn bind_presence(self, room: Option<RoomId>) -> VerifiedAuthorization {
+    /// Preserve a profile's default address without granting access to that room.
+    /// Resource operations must evaluate the verified grants independently.
+    pub fn into_authorization(self, room: Option<RoomId>) -> VerifiedAuthorization {
         VerifiedAuthorization {
             project_id: self.project_id,
             room_id: room,

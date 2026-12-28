@@ -10,8 +10,8 @@ from selector_scan_model import explore
 
 WITNESSES = {
     "server": (
-        "control::permissions::tests::selector_wire_components_parse_as_typed_literals_or_any",
-        "control::permissions::tests::wildcard_selector_does_not_widen_room_grants_or_project_authority",
+        "control::selector_tests::selector_wire_components_parse_as_typed_literals_or_any",
+        "control::selector_tests::wildcard_selector_does_not_widen_room_grants_or_project_authority",
         "control::topology::tests::named_source_scan_is_bounded_deduplicated_and_project_local",
         "control::topology::tests::exact_logical_source_lookup_uses_metadata_labels_for_every_kind",
         "control::lifecycle::tests::selector_scan_resolves_quiet_sources_in_granted_rooms_but_never_self",
@@ -27,7 +27,7 @@ WITNESSES = {
     "agent": (
         "agent::selectors::tests::exact_and_collection_video_share_the_established_slot_in_both_release_orders",
         "agent::selectors::tests::selector_desire_replays_in_a_new_connection_and_can_be_closed_offline",
-        "agent::native::source_failure::tests::data_set_dispatch_checks_each_owner_and_stops_at_withdrawn_membership",
+        "agent::webrtc::source_failure::tests::data_set_dispatch_checks_each_owner_and_stops_at_withdrawn_membership",
         "agent::subscription::tests::unresolved_and_denied_selector_never_inherits_another_receiver",
         "agent::subscription::tests::closing_live_catalog_preserves_independently_owned_subscription",
         "catalog::tests::agent_observes_partial_catalog_without_receive_demand",

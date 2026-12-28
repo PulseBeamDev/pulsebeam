@@ -42,7 +42,7 @@ impl NativeSession {
         use wire::control_source_lookup_result::Outcome;
         let source = request.source.as_ref()?;
         let outcome = if !self.source_read(request.grant_revision, unix_now)?
-            || !self.permissions.can_lookup_source(source)
+            || !operation::lookup(source).is_some_and(|op| self.permissions.permits(op))
         {
             Outcome::Refused(wire::FailureCode::PermissionDenied.into())
         } else {
@@ -143,7 +143,9 @@ impl NativeSession {
             matches: Vec::new(),
         }));
         for source in matches.iter().take(validation::MAX_SELECTOR_SLICE_MATCHES) {
-            if !selector.matches_address(source) || !self.permissions.can_lookup_source(source) {
+            if !selector.matches_address(source)
+                || !operation::lookup(source).is_some_and(|op| self.permissions.permits(op))
+            {
                 return denied();
             }
             match push_row(

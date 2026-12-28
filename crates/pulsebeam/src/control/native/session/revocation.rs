@@ -43,9 +43,8 @@ impl NativeSession {
             return true;
         };
         if let Some((participant, track)) = row.receiver_source() {
-            return self
-                .permissions
-                .can_subscribe(&subscription.source_room, participant, track);
+            return operation::subscription(&subscription.source_room, participant, track)
+                .is_some_and(|op| self.permissions.permits(op));
         }
         // An unresolved intent still needs the full source check before preparation.
         !matches!(

@@ -1,7 +1,6 @@
 use super::*;
-use crate::control::{
-    lifecycle::SelectorPage, permissions::SubscriptionSelector, topology::NamedTrack,
-};
+use crate::control::{lifecycle::SelectorPage, topology::NamedTrack};
+use pulsebeam_app::SubscriptionSelector;
 
 #[derive(Default)]
 pub(super) struct Selectors {
@@ -85,7 +84,7 @@ impl NativeSession {
                 .is_some_and(|((project, _), selector)| {
                     self.permissions.admits_selector(project, selector)
                 }),
-            None => self.permissions.permits_intent(spec),
+            None => operation::intent(spec).is_some_and(|op| self.permissions.permits(op)),
         }
     }
 

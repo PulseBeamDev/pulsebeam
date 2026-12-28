@@ -11,7 +11,7 @@ fn scope(
     label: Option<&str>,
 ) -> ResourcePermissions {
     ResourcePermissions::Grants {
-        joined_room: Some(RoomId::new("room").unwrap()),
+        default_room: Some(RoomId::new("room").unwrap()),
         grants: GrantSet::new(vec![
             Grant::new(
                 vec!["room".into()],
@@ -71,7 +71,12 @@ fn withdrawing_discovery_preserves_the_exact_authorized_receiver() {
     let discover = |model: &NativeSession| {
         model
             .permissions
-            .allows_source(Action::Discover, Some(publisher.as_str()), &track)
+            .permits(pulsebeam_app::policy::Operation::Discover(
+                crate::control::topology::named_track(&track)
+                    .unwrap()
+                    .in_project(track.meta().room.project)
+                    .address(),
+            ))
     };
     assert!(discover(&model));
     model

@@ -70,7 +70,7 @@ impl Read {
                         Some(room) => TrackScope::Room(ProjectRoomKey { project, room }),
                         None => TrackScope::Project(project, namespaces),
                     };
-                    crate::control::permissions::pattern(selector).pending(
+                    crate::entity::TrackPattern::from(selector).pending(
                         scope,
                         &grants,
                         move |_, _| live(),

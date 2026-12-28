@@ -5,10 +5,11 @@ mod egress;
 pub(crate) mod lifecycle;
 pub(crate) mod native;
 mod negotiator;
-mod permissions;
 pub(crate) mod placement;
 mod registry;
 pub(crate) mod rtp;
+#[cfg(test)]
+mod selector_tests;
 pub(crate) mod topology;
 pub(crate) mod ufrag;
 

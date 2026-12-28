@@ -16,7 +16,7 @@ pub(super) fn datagrams(capacity: usize) -> NativeSession {
         ResourceCarrier::Native,
     );
     model
-        .authorization(10_000, 1, ResourcePermissions::RoomBound)
+        .authorization(10_000, 1, crate::control::native::fixture::permissions())
         .unwrap();
     model
 }
@@ -78,7 +78,7 @@ pub(super) fn cutoff(model: &mut NativeSession, resource: u64, revision: u64) {
 fn web_datagrams_require_a_web_resource_key() {
     let mut model = NativeSession::new(NonZeroU64::MIN, NonZeroUsize::MIN, ResourceCarrier::Web);
     model
-        .authorization(10000, 1, ResourcePermissions::RoomBound)
+        .authorization(10000, 1, crate::control::native::fixture::permissions())
         .unwrap();
     let reserved = wire::datagram::WEB_RESOURCE_KEY_BIT + 1;
     assert!(matches!(

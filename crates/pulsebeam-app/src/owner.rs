@@ -21,6 +21,7 @@ pub enum Refusal {
     Closed,
     Stale,
     Exhausted,
+    Revoked,
 }
 
 fn may_publish(authority: &VerifiedAuthorization, address: Address) -> bool {
@@ -189,6 +190,10 @@ impl Owner {
         }
         if next.expiry.is_expired_at(now) {
             return Err(Refusal::Expired);
+        }
+        if next.grants == Default::default() {
+            self.close();
+            return Err(Refusal::Revoked);
         }
         let revision = expected.checked_add(1).ok_or(Refusal::Exhausted)?;
         self.epoch.revoke();

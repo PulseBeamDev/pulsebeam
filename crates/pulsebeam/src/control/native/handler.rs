@@ -1,4 +1,5 @@
 use crate::track::Track;
+use pulsebeam_app::{SubscriptionSelector, policy::ResourcePermissions};
 use std::{
     collections::VecDeque,
     num::{NonZeroU64, NonZeroUsize},
@@ -12,11 +13,7 @@ use pulsebeam_proto::{
 use super::handoff::{ControllerHandoff, Fact};
 use super::{ExecutionCommand, InputError, NativeSession, OutputError};
 use crate::{
-    control::{
-        lifecycle::SelectorPage,
-        permissions::{ResourcePermissions, SubscriptionSelector},
-        topology::NamedTrack,
-    },
+    control::{lifecycle::SelectorPage, topology::NamedTrack},
     entity::{ParticipantId, PublicationKey, RoomId},
     participant::policy::ResourceObservation,
 };

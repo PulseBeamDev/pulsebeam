@@ -194,18 +194,14 @@ impl ControllerActor {
             .meta()
             .track_id
             .ok_or(ControllerError::SourceUnavailable)?;
-        let kind = super::super::permissions::grant_kind(track.kind());
-        if !authorization
-            .grants
-            .allows(Action::Join, room.as_str(), None, None, None)
-            || !authorization.grants.allows(
-                Action::Publish,
-                room.as_str(),
-                None,
-                Some(kind),
-                Some(label.as_str()),
-            )
-        {
+        let kind = pulsebeam_app::grant_kind(track.kind());
+        if !authorization.grants.allows(
+            Action::Publish,
+            room.as_str(),
+            None,
+            Some(kind),
+            Some(label.as_str()),
+        ) {
             return Err(ControllerError::AuthorizationRejected);
         }
         let issuer = trust.issuer();
@@ -220,10 +216,12 @@ impl ControllerActor {
         }
         let lease = &meta.authorization;
         if lease.is_expired_at(wall_now)
-            || !lease.allows_current_room()
             || !lease
                 .permissions()
-                .allows(Action::Publish, None, Some(kind), Some(label.as_str()))
+                .permits(pulsebeam_app::policy::Operation::Publish {
+                    kind: track.kind(),
+                    track: label,
+                })
         {
             return Err(ControllerError::AuthorizationRejected);
         }

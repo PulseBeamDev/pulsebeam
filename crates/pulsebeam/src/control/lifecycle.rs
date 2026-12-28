@@ -4,13 +4,13 @@ use std::{
     ops::Bound::{self, Included, Unbounded},
 };
 
+use pulsebeam_app::{SubscriptionSelector, policy::ResourcePermissions};
 use pulsebeam_runtime::sync::oneshot;
 use vstd::prelude::*;
 
 use crate::{
     control::{
         controller::SignalingProtocol,
-        permissions::{ResourcePermissions, SubscriptionSelector},
         registry::{ParticipantMeta, RoomRegistry},
         topology::{NamedTrack, TrackAncestry, TrackTopology},
     },
@@ -586,11 +586,12 @@ impl TrackLifecycle {
             .publisher_authority_changed(endpoint, connection);
         // Walk only this native publisher's bounded index, not its viewers.
         for track in self.publisher_sources(endpoint.room, endpoint.participant, connection) {
-            if !permissions.allows_source(
-                pulsebeam_core::auth::grants::Action::Publish,
-                None,
-                track,
-            ) && let Some(publication) = self
+            if !track.meta().track_id.is_some_and(|label| {
+                permissions.permits(pulsebeam_app::policy::Operation::Publish {
+                    kind: track.kind(),
+                    track: label,
+                })
+            }) && let Some(publication) = self
                 .local_rtp_sources
                 .get(&TrackAncestry::from_track(track))
             {
@@ -696,9 +697,13 @@ impl TrackLifecycle {
             SELECTOR_SCAN_BUDGET,
             |name| {
                 let source_name = name.in_project(project);
-                if permissions.allows_selector_match(project, selector, source_name)
-                    && let Some(source) =
-                        self.resolve_named_source(source_name, subscriber, registry)
+                if permissions.allows_selector_match(
+                    project,
+                    selector,
+                    source_name.room.project,
+                    source_name.address(),
+                ) && let Some(source) =
+                    self.resolve_named_source(source_name, subscriber, registry)
                     && (!self.member_import(source)
                         || view.is_some_and(|v| self.declared_in(v, source)))
                 {
@@ -2348,7 +2353,7 @@ mod tests {
 
     #[test]
     fn selector_scan_resolves_quiet_sources_in_granted_rooms_but_never_self() {
-        use super::super::permissions::Component;
+        use pulsebeam_app::Component;
 
         let (mut lifecycle, registry) = setup(&[(1, 1, 0), (2, 1, 0), (3, 2, 0), (4, 3, 0)]);
         let connection = |seed, room_seed| {
@@ -2366,7 +2371,7 @@ mod tests {
             track: Component::Any,
         };
         let grants = |rooms: &[&str]| ResourcePermissions::Grants {
-            joined_room: Some(room(1).room),
+            default_room: Some(room(1).room),
             grants: serde_json::from_value(serde_json::json!([
                 {"rooms": rooms, "allow": ["subscribe"], "kind": "data", "label": "label"}
             ]))
@@ -2527,7 +2532,7 @@ mod tests {
         };
         let subscriber_connection = connection_for(subscriber);
         let publisher_connection = connection_for(publisher);
-        use super::super::permissions::Component;
+        use pulsebeam_app::Component;
         let selector = SubscriptionSelector {
             project: Component::Any,
             room: Component::Any,
@@ -2536,7 +2541,7 @@ mod tests {
             track: Component::Any,
         };
         let scope = ResourcePermissions::Grants {
-            joined_room: Some(room_id.room),
+            default_room: Some(room_id.room),
             grants: serde_json::from_value(serde_json::json!([
                 {"rooms": ["lifecycle-1"], "allow": ["subscribe"], "participant": "publisher"}
             ]))

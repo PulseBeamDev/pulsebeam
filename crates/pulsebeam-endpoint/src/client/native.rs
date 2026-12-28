@@ -1,6 +1,7 @@
 use pulsebeam_core::identity::TrackKind;
 use pulsebeam_proto::state as wire;
 
+pub mod operation;
 pub mod replay;
 use pulsebeam_app::{Component, SubscriptionSelector};
 pub fn selector(

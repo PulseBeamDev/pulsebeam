@@ -134,6 +134,13 @@ pub(in crate::control) fn owner() -> pulsebeam_app::owner::Owner {
     .unwrap()
 }
 
+pub(in crate::control) fn permissions() -> super::ResourcePermissions {
+    super::ResourcePermissions::Grants {
+        default_room: Some(RoomId::new("fixture").unwrap()),
+        grants: owner().authority().grants.clone(),
+    }
+}
+
 impl NativeControl {
     pub(crate) fn new(
         participant: ParticipantId,
@@ -160,7 +167,7 @@ impl NativeControl {
             .authorization(
                 i64::try_from(expiry).unwrap(),
                 1,
-                super::ResourcePermissions::RoomBound,
+                crate::control::native::fixture::permissions(),
             )
             .unwrap();
         let owner = crate::control::controller::AuthorizationLease::fixture(

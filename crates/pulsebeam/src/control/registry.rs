@@ -33,11 +33,14 @@ impl ParticipantMeta {
             && self.participant_id == meta.origin
             && self.scope.joined_room() == Some(meta.room)
             && !self.authorization.is_expired_at(now)
-            && self.authorization.permissions().allows_source(
-                pulsebeam_core::auth::grants::Action::Publish,
-                None,
-                track,
-            )
+            && meta.track_id.is_some_and(|track_id| {
+                self.authorization.permissions().permits(
+                    pulsebeam_app::policy::Operation::Publish {
+                        kind: track.kind(),
+                        track: track_id,
+                    },
+                )
+            })
     }
 
     pub(super) fn is_native(&self) -> bool {

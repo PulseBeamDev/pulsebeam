@@ -1,9 +1,9 @@
 use super::*;
 use crate::control::lifecycle::TrackLifecycleOperation;
-use crate::control::permissions::ResourcePermissions;
 use crate::control::topology::TrackAncestry;
 use crate::entity::{ParticipantId, TrackKind};
 use crate::track::{Track, TrackMeta};
+use pulsebeam_app::policy::ResourcePermissions;
 use pulsebeam_core::auth::grants::{Action, Grant, GrantSet, TrackKind as GrantKind};
 
 fn permissions(
@@ -13,7 +13,7 @@ fn permissions(
     label: Option<&str>,
 ) -> ResourcePermissions {
     ResourcePermissions::Grants {
-        joined_room: Some(RoomId::new("sdp-scope").unwrap()),
+        default_room: Some(RoomId::new("sdp-scope").unwrap()),
         grants: GrantSet::new(vec![
             Grant::new(
                 vec!["sdp-scope".into()],
@@ -33,90 +33,6 @@ fn permissions(
             .unwrap(),
         ])
         .unwrap(),
-    }
-}
-
-#[test]
-fn current_room_join_is_checked_before_preparation_and_commit() {
-    let mut actor = actor();
-    let room_external = RoomId::new("sdp-scope").unwrap();
-    let room = room_external;
-    let participant = crate::entity::fixture_participant_id();
-    let now = pulsebeam_runtime::time::Instant::now();
-    let wall = SystemTime::now();
-    let previous = authorization_lease(i64::MAX as u64, wall, now, "sdp-scope", room, participant);
-    assert!(previous.allows_current_room());
-    let transport = actor.core.reserve_transport(SocketId::new(0));
-    actor
-        .commit_reserved_candidate(
-            participant,
-            room,
-            transport,
-            connection_id(1),
-            previous.clone(),
-            SignalingProtocol::State,
-            wall,
-        )
-        .unwrap();
-    let grant_set = |rooms: &str, action| {
-        GrantSet::new(vec![
-            Grant::new(vec![rooms.into()], vec![action], None, None, None).unwrap(),
-        ])
-        .unwrap()
-    };
-    for permissions in [
-        ResourcePermissions::Denied,
-        ResourcePermissions::Grants {
-            joined_room: Some(room_external),
-            grants: GrantSet::default(),
-        },
-        ResourcePermissions::Grants {
-            joined_room: Some(room_external),
-            grants: grant_set("sdp-scope", Action::Publish),
-        },
-        ResourcePermissions::Grants {
-            joined_room: Some(room_external),
-            grants: grant_set("other", Action::Join),
-        },
-        ResourcePermissions::Grants {
-            joined_room: Some(RoomId::new("other").unwrap()),
-            grants: grant_set("*", Action::Join),
-        },
-    ] {
-        let mut lease = previous.clone();
-        lease.permissions = permissions;
-        assert!(!lease.allows_current_room());
-        assert!(matches!(
-            actor.begin_create_participant(CreateParticipant {
-                state: ParticipantState {
-                    connection_id: connection_id(2),
-                    authorization: lease.clone(),
-                },
-                selection: pulsebeam_endpoint::client::webrtc::Selection::Whip(Default::default()),
-                offer: Negotiator::parse_offer(publishing_offer()).unwrap()
-            }),
-            Err(ControllerError::AuthorizationRejected)
-        ));
-        let candidate_transport = actor.core.reserve_transport(SocketId::new(0));
-        assert!(matches!(
-            actor.commit_reserved_candidate(
-                participant,
-                room,
-                candidate_transport,
-                connection_id(2),
-                lease,
-                SignalingProtocol::State,
-                wall
-            ),
-            Err(ControllerError::AuthorizationRejected)
-        ));
-        actor.core.release_transport(candidate_transport);
-        let current = actor.core.registry.get_participant(&participant).unwrap();
-        assert_eq!(current.connection_id, connection_id(1));
-        assert_eq!(current.authorization, previous);
-        assert_eq!(actor.authorization_expiries.len(), 1);
-        assert!(actor.command_backlog.is_empty());
-        assert!(actor.native_connections.is_empty());
     }
 }
 
@@ -194,7 +110,7 @@ async fn whip_checks_all_canonical_publications_before_materialization_and_retai
     );
     assert!(actor.command_backlog.is_empty());
     lease.permissions = ResourcePermissions::Grants {
-        joined_room: Some(RoomId::new("sdp-scope").unwrap()),
+        default_room: Some(RoomId::new("sdp-scope").unwrap()),
         grants: GrantSet::new(
             [(GrantKind::Audio, "mic"), (GrantKind::Video, "camera")]
                 .into_iter()
@@ -208,16 +124,6 @@ async fn whip_checks_all_canonical_publications_before_materialization_and_retai
                     )
                     .unwrap()
                 })
-                .chain(std::iter::once(
-                    Grant::new(
-                        vec!["sdp-scope".into()],
-                        vec![Action::Join],
-                        None,
-                        None,
-                        None,
-                    )
-                    .unwrap(),
-                ))
                 .collect(),
         )
         .unwrap(),

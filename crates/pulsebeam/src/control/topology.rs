@@ -173,7 +173,7 @@ impl TrackTopology {
     pub(crate) fn scan_named_sources(
         &self,
         project: crate::entity::ProjectId,
-        selector: super::permissions::SubscriptionSelector,
+        selector: pulsebeam_app::SubscriptionSelector,
         after: Option<NamedTrack>,
         budget: std::num::NonZeroUsize,
         visit: impl FnMut(NamedTrack),
@@ -689,7 +689,7 @@ mod tests {
 
     #[test]
     fn named_source_scan_is_bounded_deduplicated_and_project_local() {
-        use crate::control::permissions::{Component, SubscriptionSelector};
+        use pulsebeam_app::{Component, SubscriptionSelector};
         use std::num::NonZeroUsize;
 
         let mut topology = TrackTopology::default();
