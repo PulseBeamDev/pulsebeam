@@ -192,25 +192,34 @@ impl Owner {
         Ok(self.attach(right, publication))
     }
 
-    pub fn publish(
-        &mut self,
-        address: Address,
-        profile: Profile,
-        now: u64,
-    ) -> Result<Publication, Refusal> {
+    /// Reserve the exact local lifetime before installing a negotiated carrier.
+    /// Only exportable profiles also have a Fabric wire key.
+    pub fn prepare_publication(&self, address: Address, now: u64) -> Result<Binding, Refusal> {
         self.admission(now)?;
         let right = Right::Publish(address);
         if !right.allowed(&self.authority) {
             return Err(Refusal::Denied);
         }
-        let id = PublicationKey::new(address.kind, PublicationId::mint());
+        Ok(self.attach(
+            right,
+            PublicationKey::new(address.kind, PublicationId::mint()),
+        ))
+    }
+
+    pub fn publish(
+        &self,
+        address: Address,
+        profile: Profile,
+        now: u64,
+    ) -> Result<Publication, Refusal> {
+        let binding = self.prepare_publication(address, now)?;
         let key = address
-            .publication_key(id, profile)
+            .publication_key(binding.publication(), profile)
             .ok_or(Refusal::Denied)?;
         Ok(Publication {
             namespace: super::interest::namespace(self.authority.project_id, address.room),
             key,
-            binding: self.attach(right, id),
+            binding,
         })
     }
 

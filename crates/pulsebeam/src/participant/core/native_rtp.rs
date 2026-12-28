@@ -13,6 +13,7 @@ mod pictures;
 mod tests;
 
 struct RtpPublication {
+    authority: pulsebeam_core::fabric::cutoff::Lease,
     profile: crate::control::native::PublicationProfile,
     pictures: Option<Box<pictures::Group>>,
     track: Track,
@@ -101,6 +102,16 @@ impl NativeRtp {
         lifetime: PublicationLifetime,
     ) -> bool {
         self.ingress_source(ssrc, publication, lifetime).is_some()
+    }
+
+    pub(super) fn authority(
+        &self,
+        publication: PublicationKey,
+    ) -> Option<pulsebeam_core::fabric::cutoff::Guard> {
+        let source = self
+            .publications
+            .get(self.tracks.get(publication.as_bytes())?)?;
+        (source.track.id() == publication && !source.retiring).then(|| source.authority.guard())
     }
 
     pub(super) fn source_lifetime(
@@ -285,6 +296,7 @@ impl Connection {
         &mut self,
         work: Preparation,
         plan: RtpPublicationPlan,
+        authority: pulsebeam_app::owner::Binding,
         events: &mut PipelineSinkRef<'_>,
     ) {
         let Some(work) = self.current_native_preparation(work) else {
@@ -294,6 +306,10 @@ impl Connection {
             self.complete_native_preparation(work, Err(ExecutionFailureKind::Invalid.into()));
             return;
         };
+        if !authority.guard().current(crate::clock::unix_now()) {
+            self.defer_native_preparation(work);
+            return;
+        }
         let RtpPublicationPlan {
             profile,
             track_id,
@@ -433,7 +449,7 @@ impl Connection {
         };
         let meta = track::TrackMeta {
             room,
-            id: PublicationKey::new(kind, entity::PublicationId::mint()),
+            id: authority.publication(),
             origin: self.participant_id,
             connection_id: self.connection_id,
             track_id: Some(track_id),
@@ -488,6 +504,7 @@ impl Connection {
             reference,
             mid,
             RtpPublication {
+                authority: authority.into_lease(),
                 profile,
                 pictures: None,
                 track: track.clone(),

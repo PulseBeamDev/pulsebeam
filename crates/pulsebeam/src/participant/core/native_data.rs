@@ -123,6 +123,7 @@ impl DirectDataSource {
 }
 
 struct DataPublication {
+    authority: pulsebeam_core::fabric::cutoff::Lease,
     channel: crate::media::ChannelId,
     parameters: pulsebeam_proto::data_endpoint::SctpRtpScope,
     facts: wire::DataTrack,
@@ -458,10 +459,10 @@ impl Connection {
         command: PreparedResource,
         events: &mut PipelineSinkRef<'_>,
     ) {
-        let plan = match command {
-            PreparedResource::Publication(Publication::Data(plan)) => *plan,
-            PreparedResource::Publication(Publication::Rtp(plan)) => {
-                self.prepare_native_rtp(work, *plan, events);
+        let (plan, binding) = match command {
+            PreparedResource::Publication(Publication::Data(plan), binding) => (*plan, binding),
+            PreparedResource::Publication(Publication::Rtp(plan), binding) => {
+                self.prepare_native_rtp(work, *plan, binding, events);
                 return;
             }
             PreparedResource::Receiver(plan) => {
@@ -473,6 +474,10 @@ impl Connection {
             self.complete_native_preparation(work, Err(ExecutionFailureKind::Invalid.into()));
             return;
         };
+        if !binding.guard().current(crate::clock::unix_now()) {
+            self.defer_native_preparation(work);
+            return;
+        }
         let DataPublicationPlan {
             track_id,
             facts,
@@ -532,11 +537,12 @@ impl Connection {
                 facts,
                 meta: track::TrackMeta {
                     room,
-                    id: PublicationKey::Data(entity::PublicationId::mint()),
+                    id: binding.publication(),
                     origin: self.participant_id,
                     connection_id: self.connection_id,
                     track_id: Some(track_id),
                 },
+                authority: binding.into_lease(),
                 admitted: false,
                 direct: None,
                 enabled,
@@ -618,12 +624,16 @@ impl Connection {
             self.native_data.deadlines.remove(&(deadline, reference));
         }
         let id = publication.meta.id;
+        let authority = publication.authority.guard();
         let facts = publication.facts;
         if self.native_preparation_time(work).is_none() {
             self.drop_unpublished_native_data(work);
             return;
         }
-        let port = self.endpoint_owner();
+        let Some(port) = self.publication_owner(authority) else {
+            self.drop_unpublished_native_data(work);
+            return;
+        };
         let Some(actor) = self
             .fabric
             .as_ref()

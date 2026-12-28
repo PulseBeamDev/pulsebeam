@@ -592,6 +592,7 @@ impl ControllerActor {
             .map_err(crate::control::native::InputError::from)
             .and_then(|()| {
                 native.service(
+                    owner,
                     unix_now,
                     |source_room, track| {
                         let source_room = self.source_room(connection, source_room)?;

@@ -469,6 +469,7 @@ impl StateProtocolHandler {
 
     pub(in crate::control) fn service<'a>(
         &mut self,
+        owner: &pulsebeam_app::owner::Owner,
         unix_now: u64,
         source_in_room: impl Fn(
             &str,
@@ -557,6 +558,7 @@ impl StateProtocolHandler {
             };
             let previous = self.model.published_version(work.reference);
             if let Some(command) = self.model.prepare_execution_in_room(
+                owner,
                 &work,
                 unix_now,
                 self.capabilities

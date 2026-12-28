@@ -527,6 +527,23 @@ impl Connection {
         }
     }
 
+    fn publication_owner(
+        &self,
+        publication: pulsebeam_core::fabric::cutoff::Guard,
+    ) -> Option<crate::fabric::EndpointOwner> {
+        if !publication.current(crate::clock::unix_now()) {
+            return None;
+        }
+        let connection = self.native_handoff.as_ref()?.execution_guard();
+        Some(crate::fabric::EndpointOwner {
+            wake: self.wake.clone(),
+            grant: crate::fabric::EndpointGrant::Publication {
+                connection,
+                publication,
+            },
+        })
+    }
+
     pub(crate) fn poll_udp_receipt(&mut self) -> bool {
         self.transport.poll_udp_receipt(&self.wake)
     }
@@ -1600,7 +1617,11 @@ impl Connection {
             }
         }
 
-        let port = self.endpoint_owner();
+        let port = if self.signaling_profile == SignalingProtocol::Whip {
+            self.endpoint_owner()
+        } else {
+            self.publication_owner(self.native_rtp.authority(publication)?)?
+        };
         let actor = self
             .fabric
             .as_ref()?

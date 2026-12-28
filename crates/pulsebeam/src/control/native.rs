@@ -31,7 +31,7 @@ pub(crate) struct ReceiverTarget {
 }
 
 pub(crate) enum PreparedResource {
-    Publication(Publication),
+    Publication(Publication, pulsebeam_app::owner::Binding),
     Receiver(ReceiverPreparation),
 }
 

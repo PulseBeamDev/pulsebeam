@@ -3859,6 +3859,7 @@ mod replacement_tests {
             let mut calls = 0;
             handler
                 .service(
+                    &crate::control::native::fixture::owner(),
                     1,
                     |_, _| None,
                     |address| {

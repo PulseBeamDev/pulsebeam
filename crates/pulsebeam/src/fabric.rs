@@ -1416,17 +1416,32 @@ pub(crate) struct EndpointOwner {
 pub(crate) enum EndpointGrant {
     Fixed(pulsebeam_core::auth::AuthorizationExpiry),
     Renewable(Guard),
+    Publication {
+        connection: Guard,
+        publication: Guard,
+    },
 }
 
 impl EndpointGrant {
     fn stopped(&self) -> bool {
-        matches!(self, Self::Renewable(guard) if guard.stopped())
+        match self {
+            Self::Fixed(_) => false,
+            Self::Renewable(guard) => guard.stopped(),
+            Self::Publication {
+                connection,
+                publication,
+            } => connection.stopped() || publication.stopped(),
+        }
     }
 
     fn current(&self, unix_now: u64) -> bool {
         match self {
             Self::Fixed(expiry) => !expiry.is_expired_at(unix_now),
             Self::Renewable(guard) => guard.current(unix_now),
+            Self::Publication {
+                connection,
+                publication,
+            } => connection.current(unix_now) && publication.current(unix_now),
         }
     }
 }

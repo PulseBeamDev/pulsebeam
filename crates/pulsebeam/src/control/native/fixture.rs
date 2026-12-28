@@ -104,6 +104,7 @@ pub(crate) fn execution_handoff(
 }
 
 pub(crate) struct NativeControl {
+    owner: pulsebeam_app::owner::Owner,
     handler: StateProtocolHandler,
     ready: pulsebeam_queue::Receiver<ConnectionId>,
 }
@@ -121,6 +122,16 @@ pub(crate) fn web_bootstrap(
 
 pub(in crate::control) fn web_resources() -> super::handler::DatagramResources {
     super::handler::DatagramResources::web(&web_bootstrap(Vec::new())).unwrap()
+}
+
+pub(in crate::control) fn owner() -> pulsebeam_app::owner::Owner {
+    let room = RoomId::new("fixture").unwrap();
+    crate::control::controller::AuthorizationLease::fixture(
+        crate::entity::ProjectRoomKey::fixture(room).into(),
+        crate::entity::fixture_participant_id(),
+    )
+    .bind_owner(ConnectionId::new())
+    .unwrap()
 }
 
 impl NativeControl {
@@ -152,7 +163,20 @@ impl NativeControl {
                 super::ResourcePermissions::RoomBound,
             )
             .unwrap();
-        (Self { handler, ready }, endpoint)
+        let owner = crate::control::controller::AuthorizationLease::fixture(
+            crate::entity::ProjectRoomKey::fixture(room).into(),
+            participant,
+        )
+        .bind_owner(connection)
+        .unwrap();
+        (
+            Self {
+                owner,
+                handler,
+                ready,
+            },
+            endpoint,
+        )
     }
 
     pub(crate) fn web_profiles(&mut self, profiles: Vec<pulsebeam_proto::native::RtpProfile>) {
@@ -187,6 +211,7 @@ impl NativeControl {
             .unwrap()
             .as_secs();
         self.handler.service(
+            &self.owner,
             now,
             |_, id| source(id).map(|track| (track, crate::keys::PublicationLifetime(1))),
             |_| std::task::Poll::Ready(None),

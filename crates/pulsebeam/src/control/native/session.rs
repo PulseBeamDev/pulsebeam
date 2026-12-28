@@ -925,6 +925,7 @@ impl NativeSession {
         source: impl FnOnce(PublicationKey) -> Option<&'a Track>,
     ) -> Result<Option<ExecutionCommand>, OutputError> {
         self.prepare_execution_in_room(
+            &super::fixture::owner(),
             work,
             unix_now,
             capabilities.map(crate::control::rtp::Admission::fixture),
@@ -934,6 +935,7 @@ impl NativeSession {
 
     pub(crate) fn prepare_execution_in_room<'a>(
         &mut self,
+        owner: &pulsebeam_app::owner::Owner,
         work: &Preparation,
         unix_now: u64,
         rtp: Option<crate::control::rtp::Admission<'_>>,
@@ -942,7 +944,7 @@ impl NativeSession {
             PublicationKey,
         ) -> Option<(&'a Track, crate::keys::PublicationLifetime)>,
     ) -> Result<Option<ExecutionCommand>, OutputError> {
-        match self.compile_execution_in_room(work, rtp, source) {
+        match self.compile_execution_in_room(owner, unix_now, work, rtp, source) {
             Ok(ExecutionCommand {
                 action:
                     ExecutionAction::Prepare {
@@ -987,6 +989,8 @@ impl NativeSession {
         source: impl FnOnce(PublicationKey) -> Option<&'a Track>,
     ) -> Result<ExecutionCommand, wire::Failure> {
         self.compile_execution_in_room(
+            &super::fixture::owner(),
+            1,
             work,
             capabilities.map(crate::control::rtp::Admission::fixture),
             |_, track| source(track).map(|source| (source, crate::keys::PublicationLifetime(1))),
@@ -995,6 +999,8 @@ impl NativeSession {
 
     fn compile_execution_in_room<'a>(
         &mut self,
+        owner: &pulsebeam_app::owner::Owner,
+        unix_now: u64,
         work: &Preparation,
         rtp: Option<crate::control::rtp::Admission<'_>>,
         source: impl FnOnce(
@@ -1015,7 +1021,23 @@ impl NativeSession {
             return Err(failure(wire::FailureCode::PermissionDenied));
         }
         let resource = if let Some(publication) = self.prepare_publication(work, rtp)? {
-            PreparedResource::Publication(publication)
+            let (track, kind) = match &publication {
+                super::Publication::Data(data) => (data.track_id, crate::entity::TrackKind::Data),
+                super::Publication::Rtp(rtp) => (rtp.track_id, rtp.kind),
+            };
+            let auth = owner.authority();
+            let address = pulsebeam_app::Address {
+                room: auth
+                    .room_id
+                    .ok_or_else(|| failure(wire::FailureCode::PermissionDenied))?,
+                participant: auth.participant_id,
+                kind,
+                track,
+            };
+            let binding = owner
+                .prepare_publication(address, unix_now)
+                .map_err(|_| failure(wire::FailureCode::PermissionDenied))?;
+            PreparedResource::Publication(publication, binding)
         } else {
             PreparedResource::Receiver(self.prepare_receiver(work, rtp, source)?)
         };

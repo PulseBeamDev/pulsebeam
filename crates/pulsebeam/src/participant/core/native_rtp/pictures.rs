@@ -90,7 +90,7 @@ impl Connection {
             payload_type: binding.primary_codec.payload_type.into(),
         };
         let meta = source.track.meta().clone();
-        let port = self.endpoint_owner();
+        let port = self.publication_owner(source.authority.guard())?;
         let actor = self
             .fabric
             .as_ref()?

@@ -68,6 +68,9 @@ impl Connection {
             resource(1),
             Mid::new(&description.mid).unwrap(),
             RtpPublication {
+                authority: pulsebeam_core::fabric::cutoff::Lease::new(
+                    crate::entity::fixture_authorization_expiry(),
+                ),
                 profile: crate::control::native::PublicationProfile::Pictures(row),
                 pictures: None,
                 track: track.clone(),

@@ -312,6 +312,9 @@ fn retain_publication(
     participant.native_data.publications.insert(
         work.reference,
         DataPublication {
+            authority: pulsebeam_core::fabric::cutoff::Lease::new(
+                crate::entity::fixture_authorization_expiry(),
+            ),
             channel,
             parameters,
             direct: None,

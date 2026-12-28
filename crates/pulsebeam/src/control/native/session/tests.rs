@@ -864,7 +864,7 @@ fn sctp_publication_keeps_its_exact_transport_in_the_execution_plan() {
     let work = session.take_preparation().unwrap().unwrap();
     assert!(
         matches!(session.compile_execution(&work, None, |_| None).unwrap().into_action(),
-        ExecutionAction::Prepare { resource: crate::control::native::PreparedResource::Publication(Publication::Data(data)), .. }
+        ExecutionAction::Prepare { resource: crate::control::native::PreparedResource::Publication(Publication::Data(data),_), .. }
             if data.parameters == parameters.install(90_000,1058).rtp_scope().unwrap())
     );
 }
@@ -1228,7 +1228,7 @@ fn terminal_lifetimes_retain_only_the_reducer_tombstone() {
                 ))
                 .unwrap().into_action(),
             ExecutionAction::Prepare { work: issued, resource: crate::control::native::PreparedResource::Publication(
-                crate::control::native::Publication::Data(_)
+                crate::control::native::Publication::Data(_),_
             ) } if issued == work
         ));
         let prepaid = session.retained_bytes;

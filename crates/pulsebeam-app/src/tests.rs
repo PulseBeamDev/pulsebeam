@@ -34,7 +34,7 @@ fn concurrent_same_address_owners_do_not_displace_or_revoke_each_other() {
     let project = ProjectId::new();
     let auth = credential(project, vec![Action::Publish], 100);
     let mut a = Owner::bind(ConnectionId::new(), auth.clone(), 1).unwrap();
-    let mut b = Owner::bind(ConnectionId::new(), auth, 1).unwrap();
+    let b = Owner::bind(ConnectionId::new(), auth, 1).unwrap();
     let left = a.publish(address(), Profile::Opus, 2).unwrap();
     let right = b.publish(address(), Profile::Opus, 2).unwrap();
     assert_eq!(left.namespace(), right.namespace());
