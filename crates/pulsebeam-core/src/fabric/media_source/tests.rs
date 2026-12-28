@@ -118,6 +118,13 @@ fn source(positions: u16, anchors: Anchors) -> MediaIdentity<OwnedPacket> {
     .unwrap()
 }
 
+fn anchored(sequence: u64) -> Anchors {
+    Anchors {
+        sequence: Some(sequence),
+        timestamp: None,
+    }
+}
+
 fn media<'a>(repair: bool, timestamp: u32, extensions: &'a [Extension<'a>]) -> Input<'a> {
     Input::Media(MediaCopy {
         target_count: None,
@@ -170,6 +177,36 @@ fn verified_target_count_is_stable_and_invalid_vectors_do_not_claim_positions() 
     assert_eq!(offer(8, &[], None), Ok(Ok(0)));
     assert_eq!(offer(9, &compact, Some(2)), Err(Rejected::Conflict));
     assert_eq!(offer(10, &compact, Some(3)), Err(Rejected::Fenced));
+}
+
+#[test]
+fn expired_repair_cannot_fence_the_live_target_layout() {
+    let mut identity = source(8, Anchors::default());
+    let first = Instant::now();
+    let later = first + Duration::from_millis(121);
+    let compact = [dd(&[0, 0, 1])];
+    let described = |repair, count| {
+        let Input::Media(mut copy) = media(repair, 500, &compact) else {
+            unreachable!()
+        };
+        copy.target_count = Some(count);
+        Input::Media(copy)
+    };
+    identity
+        .admit(first, first, 1, described(false, 3))
+        .unwrap();
+    assert_eq!(
+        identity.admit(later, later, 1, described(true, 2)),
+        Err(Rejected::Stale)
+    );
+    identity
+        .admit(later, later, 2, described(false, 3))
+        .unwrap();
+    assert_eq!(
+        identity.admit(later, later, 2, described(true, 2)),
+        Err(Rejected::Conflict)
+    );
+    assert!(identity.is_fenced());
 }
 
 #[test]
@@ -320,9 +357,41 @@ fn canonical_primary_resumes_idle_without_reopening_old_positions() {
 }
 
 #[test]
+fn an_osn_alone_cannot_choose_the_primary_cycle() {
+    let now = Instant::now();
+    let mut source = source(8, Anchors::default());
+    assert_eq!(
+        source.admit(now, now, 0, media(true, 501, &[])),
+        Err(Rejected::PreOrigin)
+    );
+    assert!(source.ledger.is_empty());
+    for (index, timestamp) in [(65535, 500), (65537, 502)] {
+        assert!(matches!(
+            source.accept(now, now, Position::AuthenticatedPrimary(index), media(false, timestamp, &[])),
+            Ok(Admission::Media { first: true, sequence, .. }) if sequence == index
+        ));
+    }
+    let Admission::Media {
+        sequence,
+        packet,
+        first: true,
+        ..
+    } = source.admit(now, now, 0, media(true, 501, &[])).unwrap()
+    else {
+        panic!("the primary cycle is now known");
+    };
+    assert_eq!(sequence, 65536);
+    assert_eq!(packet.header().position.get(), sequence);
+    assert!(matches!(
+        source.accept(now, now, Position::AuthenticatedPrimary(sequence), media(false, 501, &[])),
+        Ok(Admission::Media { first: false, packet: original, .. }) if original == packet
+    ));
+}
+
+#[test]
 fn rtx_first_freezes_image_but_later_primary_fixes_presence() {
     let now = Instant::now();
-    let mut source = source(4, Anchors::default());
+    let mut source = source(4, anchored(65534));
     let mut slab = vec![0; 64 * 1024];
     let Input::Media(mut copy) = media(true, 500, &[]) else {
         unreachable!()
@@ -338,7 +407,7 @@ fn rtx_first_freezes_image_but_later_primary_fixes_presence() {
         arrival,
     } = first
     else {
-        panic!("first RTX should seed cycle zero: {first:?}");
+        panic!("first RTX should use the known cycle: {first:?}");
     };
     assert_eq!(arrival, now);
     let frozen = packet;
@@ -383,7 +452,7 @@ fn rtx_first_freezes_image_but_later_primary_fixes_presence() {
 #[test]
 fn retries_compare_source_coordinates_before_clock_assignment() {
     let now = Instant::now();
-    let mut identity = source(16, Anchors::default());
+    let mut identity = source(16, anchored(4));
     let position = Position::LowSequence(5);
     let later = now + Duration::from_millis(1);
     let mut calls = 0;
@@ -474,7 +543,7 @@ fn compatible_copies_cannot_extend_first_arrival_or_reopen_evicted_positions() {
 #[test]
 fn a_value_first_seen_on_repair_must_match_later_primary() {
     let now = Instant::now();
-    let mut source = source(4, Anchors::default());
+    let mut source = source(4, anchored(4));
     source.admit(now, now, 5, media(true, 30, &[])).unwrap();
     source
         .admit(now, now, 5, media(true, 30, &[dd(&[0x80, 0, 1])]))

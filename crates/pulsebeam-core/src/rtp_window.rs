@@ -150,14 +150,23 @@ impl<T: Copy + Ord, P> Pending<T, P> {
         self.next.or_else(|| self.first())
     }
 
+    pub(crate) fn floor(&self) -> Option<u64> {
+        self.next
+    }
+
     pub fn exhausted(&self) -> bool {
         self.exhausted
     }
 
     pub fn first(&self) -> Option<u64> {
+        self.first_entry().map(|(position, _)| position)
+    }
+
+    /// Earliest stored packet, even when a gap precedes it.
+    pub fn first_entry(&self) -> Option<(u64, &P)> {
         self.entries
             .first_key_value()
-            .map(|(&position, _)| position)
+            .map(|(&position, (_, _, packet))| (position, packet))
     }
 
     pub fn last(&self) -> Option<u64> {
@@ -170,6 +179,62 @@ impl<T: Copy + Ord, P> Pending<T, P> {
 
     pub fn deadline(&self) -> Option<T> {
         self.expiries.first().map(|&(expiry, _)| expiry)
+    }
+
+    pub(crate) fn first_expiry(&self) -> Option<(T, u64)> {
+        self.expiries.first().copied()
+    }
+
+    /// Fence a discarded prefix, including a position that could not be stored.
+    pub(crate) fn discard_through(&mut self, position: u64, mut discard: impl FnMut(P)) {
+        if self.exhausted || self.next.is_some_and(|floor| position < floor) {
+            return;
+        }
+        while let Some(first) = self.first().filter(|&p| p <= position) {
+            if let Some(packet) = self.remove(first) {
+                discard(packet);
+            }
+        }
+        self.next = position.checked_add(1);
+        self.exhausted = self.next.is_none();
+    }
+
+    /// Admit a boundary that supersedes all earlier positions. Preflight
+    /// against the retained suffix before evicting anything: a reordered tail
+    /// must not pay for its own prefix while obsolete entries occupy the queue.
+    pub fn insert_superseding(
+        &mut self,
+        position: u64,
+        expiry: T,
+        bytes: usize,
+        packet: P,
+    ) -> Result<Option<P>, P> {
+        if bytes > self.capacity.bytes || self.contains(position) {
+            return Err(packet);
+        }
+        if self.first().is_some_and(|first| first < position) {
+            // Removing the prefix frees at least one packet. Ordinary insertion
+            // can also displace one farther packet, but only if still necessary.
+            let mut room = self.capacity.bytes.strict_sub(self.bytes);
+            if let Some((&last, (_, cost, _))) = self.entries.last_key_value()
+                && last > position
+            {
+                room = room.strict_add(*cost);
+            }
+            for (_, (_, cost, _)) in self.entries.range(..position) {
+                if room >= bytes {
+                    break;
+                }
+                room = room.strict_add(*cost);
+            }
+            if room < bytes {
+                return Err(packet);
+            }
+            self.discard_through(position.strict_sub(1), drop);
+        }
+        let displaced = self.insert(position, expiry, bytes, packet, self.capacity)?;
+        self.next = Some(position);
+        Ok(displaced)
     }
 
     /// Insert without scanning. Only a nearer packet may displace the last
@@ -206,10 +271,17 @@ impl<T: Copy + Ord, P> Pending<T, P> {
         Ok(displaced)
     }
 
+    /// Stored packets in position order, without synthesizing missing positions.
+    pub(crate) fn stored(&self) -> impl DoubleEndedIterator<Item = &P> {
+        self.entries.values().map(|(_, _, packet)| packet)
+    }
+
+    pub(crate) fn get(&self, position: u64) -> Option<&P> {
+        self.entries.get(&position).map(|(_, _, packet)| packet)
+    }
+
     pub fn head(&self) -> Option<&P> {
-        self.entries
-            .get(&self.next_position()?)
-            .map(|(_, _, packet)| packet)
+        self.get(self.next_position()?)
     }
 
     pub fn release(&mut self) -> Option<P> {
@@ -222,6 +294,14 @@ impl<T: Copy + Ord, P> Pending<T, P> {
 
     /// Settle a gap or supersede an unfinished prefix. No unobserved tail.
     pub fn advance_to(&mut self, position: u64) {
+        // A reorder bound may settle only part of the gap before the
+        // first stored packet. Never move backwards or past the evidence.
+        if self.next.is_some_and(|next| next < position)
+            && self.first().is_some_and(|first| position <= first)
+        {
+            self.next = Some(position);
+            return;
+        }
         if !self.contains(position) {
             return;
         }
@@ -240,6 +320,31 @@ impl<T: Copy + Ord, P> Pending<T, P> {
         self.expiries.remove(&(expiry, position));
         Some(packet)
     }
+}
+
+#[test]
+fn superseding_boundary_charges_the_retained_suffix_before_discarding_the_prefix() {
+    let capacity = Usage {
+        packets: 3,
+        bytes: 6,
+    };
+    let mut pending = Pending::new(capacity);
+    for (n, cost) in [(1, 1), (4, 4), (5, 1)] {
+        pending.insert(n, n, cost, n, capacity).unwrap();
+    }
+    // Neither a duplicate nor a prefix too large even after displacing 5
+    // can change the previous delivery frontier or its deadline.
+    assert_eq!(pending.insert_superseding(4, 9, 1, 4), Err(4));
+    assert_eq!(pending.insert_superseding(3, 9, 3, 3), Err(3));
+    assert_eq!(pending.usage(), capacity);
+    assert_eq!(pending.deadline(), Some(1));
+    assert_eq!(pending.head(), Some(&1));
+    assert_eq!(pending.insert_superseding(3, 9, 2, 3), Ok(Some(5)));
+    assert_eq!(pending.deadline(), Some(4));
+    assert_eq!(pending.release(), Some(3));
+    assert_eq!(pending.release(), Some(4));
+    assert_eq!(pending.deadline(), None);
+    assert_eq!(pending.insert_superseding(1, 10, 1, 1), Err(1));
 }
 
 #[test]

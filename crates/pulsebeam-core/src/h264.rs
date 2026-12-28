@@ -7,6 +7,12 @@
 //! NAL type from the wrong place and the switcher would treat a payload as a
 //! keyframe that is not one.
 
+mod configuration;
+mod refresh;
+pub use configuration::ReceiverConfiguration;
+pub(crate) use configuration::supports_constrained_baseline;
+pub use refresh::RefreshEntry;
+
 const NALU_TYPE_MASK: u8 = 0x1F;
 
 const IDR_NALU_TYPE: u8 = 5;
@@ -30,6 +36,15 @@ pub const MAX_ACCESS_UNIT_SIZE: usize = 16 * 1024 * 1024;
 const FLAG_SPS: u8 = 1 << 0;
 const FLAG_PPS: u8 = 1 << 1;
 const FLAG_IDR: u8 = 1 << 2;
+
+/// A complete leading access unit delimiter identifies an AU start, not a decoder entry.
+pub fn starts_with_aud(payload: &[u8]) -> bool {
+    let nal = match payload {
+        [h, 0, 2, nal @ ..] if h & 0x9f == STAPA_NALU_TYPE => nal.get(..2),
+        _ => Some(payload),
+    };
+    matches!(nal, Some([9, byte]) if byte & 31 == 16)
+}
 
 /// Which of the NAL units relevant to stream switching a payload carries.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -237,6 +252,87 @@ pub enum DepacketizationError {
     AccessUnitTooLarge,
 }
 
+/// Validate a single mode 1 payload without requiring the rest of its AU.
+/// A marker can end an AU only at a NAL boundary.
+pub fn valid_mode_one_packet(payload: &[u8], marker: bool) -> bool {
+    let Some(&indicator) = payload.first().filter(|&&byte| byte & 0x80 == 0) else {
+        return false;
+    };
+    match indicator & NALU_TYPE_MASK {
+        1..=23 => true,
+        STAPA_NALU_TYPE => walk_stap(payload, |_, _| Ok(())).is_ok(),
+        FUA_NALU_TYPE => {
+            fu_parts(payload).is_some_and(|(header, _)| !marker || header & FU_END_MASK != 0)
+        }
+        _ => false,
+    }
+}
+
+fn fu_parts(payload: &[u8]) -> Option<(u8, &[u8])> {
+    let (&header, body) = payload.get(1..)?.split_first()?;
+    let boundaries = FU_START_MASK | FU_END_MASK;
+    (!body.is_empty()
+        && header & boundaries != boundaries
+        && header & FU_RESERVED_MASK == 0
+        && (1..=23).contains(&(header & NALU_TYPE_MASK)))
+    .then_some((header, body))
+}
+
+/// RFC 6184 mode 1: preserve NRI, NAL type and any existing FU boundaries.
+pub fn split_payload(payload: &[u8]) -> Option<[Vec<u8>; 2]> {
+    let (&header, rest) = payload.split_first()?;
+    if header & 0x80 != 0 {
+        return None;
+    }
+    let (flags, body) = match header & 31 {
+        kind @ 1..=23 => (kind | 0xc0, rest),
+        STAPA_NALU_TYPE => {
+            let mut left = vec![STAPA_NALU_TYPE];
+            let mut right = vec![STAPA_NALU_TYPE];
+            walk_stap(payload, |header, unit| {
+                use DepacketizationError::InvalidStapA;
+                // Keep whole NALs together, with at least one on each side.
+                let side = if left.len() == STAPA_HEADER_SIZE
+                    || right.len() == STAPA_HEADER_SIZE
+                        && left
+                            .len()
+                            .saturating_add(unit.len())
+                            .saturating_add(STAPA_NALU_LENGTH_SIZE)
+                            <= payload.len() / 2
+                {
+                    &mut left
+                } else {
+                    &mut right
+                };
+                let indicator = side.first_mut().ok_or(InvalidStapA)?;
+                *indicator = (*indicator).max(STAPA_NALU_TYPE | (header & 0x60));
+                let len = u16::try_from(unit.len()).map_err(|_| InvalidStapA)?;
+                side.extend_from_slice(&len.to_be_bytes());
+                side.extend_from_slice(unit);
+                Ok(())
+            })
+            .ok()?;
+            if right.len() == STAPA_HEADER_SIZE {
+                return split_payload(left.get(STAPA_HEADER_SIZE + STAPA_NALU_LENGTH_SIZE..)?);
+            }
+            return Some([left, right]);
+        }
+        FUA_NALU_TYPE => fu_parts(payload)?,
+        _ => return None,
+    };
+    if body.len() < 2 {
+        return None;
+    }
+    let (head, tail) = body.split_at(body.len() / 2);
+    let fragment = |flags, data: &[u8]| {
+        let mut bytes = Vec::with_capacity(data.len().saturating_add(2));
+        bytes.extend_from_slice(&[(header & 0x60) | 28, flags]);
+        bytes.extend_from_slice(data);
+        bytes
+    };
+    Some([fragment(flags & !0x40, head), fragment(flags & !0x80, tail)])
+}
+
 fn walk_stap(
     payload: &[u8],
     mut visit: impl FnMut(u8, &[u8]) -> Result<(), DepacketizationError>,
@@ -250,7 +346,11 @@ fn walk_stap(
         let (unit, tail) = data
             .split_at_checked(usize::from(u16::from_be_bytes(*length)))
             .ok_or(InvalidStapA)?;
-        visit(*unit.first().ok_or(InvalidStapA)?, unit)?;
+        let header = *unit.first().ok_or(InvalidStapA)?;
+        if header & 0x80 != 0 || !(1..=23).contains(&(header & NALU_TYPE_MASK)) {
+            return Err(InvalidStapA);
+        }
+        visit(header, unit)?;
         if tail.is_empty() {
             return Ok(());
         }
@@ -267,7 +367,7 @@ pub struct AccessUnit {
 #[derive(Debug)]
 pub struct Depacketizer {
     frame: Vec<u8>,
-    fua: Option<u8>,
+    fua: Option<(u8, usize)>,
     flags: NalFlags,
     started: bool,
     max_access_unit_size: usize,
@@ -311,13 +411,24 @@ impl Depacketizer {
         start_of_frame: bool,
         end_of_frame: bool,
     ) -> Result<Option<AccessUnit>, DepacketizationError> {
+        self.push_observed(payload, start_of_frame, end_of_frame, |_| {})
+    }
+
+    /// Report complete NALs at their transport boundaries, before any Annex B scan.
+    pub(crate) fn push_observed(
+        &mut self,
+        payload: &[u8],
+        start_of_frame: bool,
+        end_of_frame: bool,
+        mut observe: impl FnMut(&[u8]),
+    ) -> Result<Option<AccessUnit>, DepacketizationError> {
         if start_of_frame {
             self.reset();
             self.started = true;
         } else if !self.started {
             return Err(self.fail(DepacketizationError::UnexpectedFrameBoundary));
         }
-        let result = self.push_payload(payload);
+        let result = self.push_payload(payload, &mut observe);
         if let Err(error) = result {
             self.reset();
             return Err(error);
@@ -341,7 +452,11 @@ impl Depacketizer {
         Ok(None)
     }
 
-    fn push_payload(&mut self, payload: &[u8]) -> Result<(), DepacketizationError> {
+    fn push_payload(
+        &mut self,
+        payload: &[u8],
+        observe: &mut impl FnMut(&[u8]),
+    ) -> Result<(), DepacketizationError> {
         let Some(&indicator) = payload.first() else {
             return Err(DepacketizationError::EmptyPayload);
         };
@@ -351,19 +466,19 @@ impl Depacketizer {
                     return Err(DepacketizationError::UnexpectedFuA);
                 }
                 self.append_nal(indicator, payload)?;
+                observe(payload);
             }
             STAPA_NALU_TYPE => {
                 if self.fua.is_some() || indicator & 0x80 != 0 {
                     return Err(DepacketizationError::InvalidStapA);
                 }
                 walk_stap(payload, |header, unit| {
-                    if header & 0x80 != 0 || !(1..=23).contains(&(header & NALU_TYPE_MASK)) {
-                        return Err(DepacketizationError::InvalidStapA);
-                    }
-                    self.append_nal(header, unit)
+                    self.append_nal(header, unit)?;
+                    observe(unit);
+                    Ok(())
                 })?;
             }
-            FUA_NALU_TYPE => self.push_fua(payload, indicator)?,
+            FUA_NALU_TYPE => self.push_fua(payload, indicator, observe)?,
             FUB_NALU_TYPE => return Err(DepacketizationError::InvalidFuA),
             nalu_type => return Err(DepacketizationError::InvalidNalType(nalu_type)),
         }
@@ -378,30 +493,35 @@ impl Depacketizer {
         Ok(())
     }
 
-    fn push_fua(&mut self, payload: &[u8], indicator: u8) -> Result<(), DepacketizationError> {
-        let Some((&fu_header, body)) = payload.get(1..).and_then(|rest| rest.split_first()) else {
-            return Err(DepacketizationError::InvalidFuA);
-        };
+    fn push_fua(
+        &mut self,
+        payload: &[u8],
+        indicator: u8,
+        observe: &mut impl FnMut(&[u8]),
+    ) -> Result<(), DepacketizationError> {
+        let (fu_header, body) = fu_parts(payload).ok_or(DepacketizationError::InvalidFuA)?;
         let nalu_type = fu_header & NALU_TYPE_MASK;
-        if !(1..=23).contains(&nalu_type) || body.is_empty() {
+        if indicator & 0x80 != 0 {
             return Err(DepacketizationError::InvalidFuA);
         }
         let is_start = fu_header & FU_START_MASK != 0;
         let is_end = fu_header & FU_END_MASK != 0;
-        if indicator & 0x80 != 0 || fu_header & FU_RESERVED_MASK != 0 || is_start && is_end {
-            return Err(DepacketizationError::InvalidFuA);
-        }
         let header = (indicator & 0xe0) | nalu_type;
         if is_start && self.fua.is_none() {
             self.append_nal(header, &[header])?;
-            self.fua = Some(header);
-        } else if is_start || self.fua != Some(header) {
+            self.fua = Some((header, self.frame.len().saturating_sub(1)));
+        } else if is_start || self.fua.map(|(byte, _)| byte) != Some(header) {
             return Err(DepacketizationError::InvalidFuA);
         }
         self.ensure_capacity(body.len())?;
         self.frame.extend_from_slice(body);
         if is_end {
-            self.fua = None;
+            let (_, start) = self.fua.take().ok_or(DepacketizationError::InvalidFuA)?;
+            observe(
+                self.frame
+                    .get(start..)
+                    .ok_or(DepacketizationError::InvalidFuA)?,
+            );
         }
         Ok(())
     }
@@ -594,6 +714,44 @@ mod tests {
         );
         assert_eq!(declared_height(&sps[..6]), None);
         assert_eq!(declared_height(&nal(IDR_NALU_TYPE)), None);
+    }
+
+    #[test]
+    fn h264_receiver_split_preserves_start_end_and_nal_content() {
+        for (header, flags, start, end) in [
+            (0x65, None, 0x85, 0x45),
+            (0x7c, Some(0x85), 0x85, 5),
+            (0x7c, Some(5), 5, 5),
+            (0x7c, Some(0x45), 5, 0x45),
+        ] {
+            let mut input = vec![header];
+            input.extend(flags);
+            input.extend([1, 2, 3, 4, 5]);
+            let [a, b] = split_payload(&input).unwrap();
+            assert_eq!(a.as_slice(), &[0x7c, start, 1, 2]);
+            assert_eq!(b.as_slice(), &[0x7c, end, 3, 4, 5]);
+        }
+        for invalid in [0, 24, 0x25, 0xc5] {
+            assert!(split_payload(&[0x7c, invalid, 1, 2]).is_none());
+        }
+        assert!(split_payload(&[0x65, 1]).is_none());
+        assert!(split_payload(&[0x78, 0, 1, 0x65]).is_none());
+    }
+
+    #[test]
+    fn split_stap_preserves_nal_order_and_recomputes_each_priority() {
+        let [left, right] =
+            split_payload(&[0x78, 0, 2, 0x21, 1, 0, 2, 0x41, 2, 0, 2, 0x61, 3]).unwrap();
+        assert_eq!(left, [0x38, 0, 2, 0x21, 1]);
+        assert_eq!(right, [0x78, 0, 2, 0x41, 2, 0, 2, 0x61, 3]);
+        assert_eq!(
+            split_payload(&[0x78, 0, 3, 0x61, 1, 2]),
+            split_payload(&[0x61, 1, 2])
+        );
+        for bad in [0x80, 0x78, 0x7c, 0x00] {
+            assert!(split_payload(&[0x78, 0, 1, 0x61, 0, 1, bad]).is_none());
+        }
+        assert!(split_payload(&[0x78, 0, 1, 0x61, 0, 2, 0x61]).is_none());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! VP9 RTP payload descriptors and spatial-frame packetization (RFC 9628).
 
-use pulsebeam_core::h264::MAX_ACCESS_UNIT_SIZE;
+use crate::h264::MAX_ACCESS_UNIT_SIZE;
 
 use super::{Packet, PacketBudget, PacketizeError};
 

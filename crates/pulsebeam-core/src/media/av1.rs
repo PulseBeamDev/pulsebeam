@@ -2,7 +2,10 @@
 
 use std::ops::Range;
 
-use pulsebeam_core::h264::MAX_ACCESS_UNIT_SIZE;
+pub(super) mod sequence;
+pub use sequence::Configuration;
+
+use crate::h264::MAX_ACCESS_UNIT_SIZE;
 
 use super::{Packet, PacketBudget, PacketizeError};
 
@@ -54,6 +57,49 @@ impl<'a> Aggregation<'a> {
         }
         *remaining = rest;
         Ok(element)
+    }
+}
+
+/// Split a validated native AV1 payload for a smaller receiver leg. Keep
+/// complete OBU elements intact until a single element itself needs splitting.
+pub fn split_payload(payload: &[u8]) -> Option<[Vec<u8>; 2]> {
+    let header = Aggregation::parse(payload).ok()?;
+    let mut rest = header.elements;
+    let first = header.next_element(&mut rest, 0).ok()?;
+    let tail = rest;
+    let mut count = 1_usize;
+    let mut boundary = header.elements.len().saturating_sub(rest.len());
+    while !rest.is_empty() {
+        header.next_element(&mut rest, count).ok()?;
+        count = count.checked_add(1)?;
+        if !rest.is_empty() && rest.len() >= header.elements.len() / 2 {
+            boundary = header.elements.len().saturating_sub(rest.len());
+        }
+    }
+    if header.count != 0 && count != usize::from(header.count) {
+        return None;
+    }
+    let start = (u8::from(header.continuation) << 7) | (u8::from(header.new_sequence) << 3);
+    let end = u8::from(header.continues) << 6;
+    let packet = |flags, body: &[u8]| [&[flags], body].concat();
+    if count == 1 {
+        if first.len() < 2 {
+            return None;
+        }
+        let (left, right) = first.split_at(first.len() / 2);
+        return Some([packet(start | 0x50, left), packet(end | 0x90, right)]);
+    }
+    if header.count == 0 {
+        // W=0 carries a length on every element, including the last.
+        let (left, right) = header.elements.split_at_checked(boundary)?;
+        Some([packet(start, left), packet(end, right)])
+    } else {
+        // The first element now ends a W=1 packet and loses its length.
+        let remaining = header.count.checked_sub(1)?;
+        Some([
+            packet(start | 0x10, first),
+            packet(end | (remaining << 4), tail),
+        ])
     }
 }
 
@@ -118,6 +164,56 @@ pub struct Reconstructed {
     pub layer: Option<Layer>,
 }
 
+impl Reconstructed {
+    /// Check every in-band configuration, including repetitions on inter frames.
+    /// At sequence entry the first coded frame must be a shown key frame.
+    pub fn compatible(&self, limits: Configuration, entry: bool) -> bool {
+        if self.sequence_header.is_none() {
+            return !entry;
+        }
+        let mut input = self.data.as_slice();
+        let mut reduced = None;
+        let mut frame = false;
+        while !input.is_empty() {
+            let Ok(Some(obu)) = next_obu(&mut input) else {
+                return false;
+            };
+            match obu.header.kind() {
+                1 => {
+                    let Some(sequence) = sequence::Sequence::read(obu.body) else {
+                        return false;
+                    };
+                    let required = sequence.required;
+                    if frame
+                        || obu.header.extension.is_some()
+                        || required.profile > limits.profile
+                        || required.level_idx > limits.level_idx
+                        || required.tier > limits.tier
+                    {
+                        return false;
+                    }
+                    reduced = Some(sequence.reduced);
+                }
+                3 | 6 => {
+                    // Reduced still pictures imply a shown key frame. Otherwise
+                    // require show_existing_frame=0, KEY_FRAME and show_frame=1.
+                    if entry
+                        && !frame
+                        && !obu.body.first().is_some_and(|flags| {
+                            reduced.is_some_and(|still| still || flags & 0xf0 == 0x10)
+                        })
+                    {
+                        return false;
+                    }
+                    frame = true;
+                }
+                _ => {}
+            }
+        }
+        frame
+    }
+}
+
 #[derive(Default)]
 struct FrameInfo {
     layer: Option<Layer>,
@@ -138,7 +234,7 @@ impl FrameInfo {
     }
 }
 
-pub(crate) struct Reconstruction {
+pub struct Reconstruction {
     limit: usize,
     data: Vec<u8>,
     sequence_header: Option<Range<usize>>,
@@ -147,7 +243,7 @@ pub(crate) struct Reconstruction {
 }
 
 impl Reconstruction {
-    pub(crate) fn new(limit: usize) -> Self {
+    pub fn new(limit: usize) -> Self {
         Self {
             limit,
             data: Vec::new(),
@@ -157,7 +253,15 @@ impl Reconstruction {
         }
     }
 
-    pub(crate) fn append_packet(&mut self, header: Aggregation<'_>) -> Result<(), Error> {
+    pub fn append_packet(&mut self, header: Aggregation<'_>) -> Result<(), Error> {
+        self.append_checked(header, |_, _, _| Ok(()))
+    }
+
+    pub(super) fn append_checked(
+        &mut self,
+        header: Aggregation<'_>,
+        mut check: impl FnMut(u8, Option<Layer>, &[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let mut bytes = header.elements;
         if header.continuation == self.fragment.is_empty() {
             return Err(Error::Framing);
@@ -178,10 +282,10 @@ impl Reconstruction {
                 self.fragment.extend_from_slice(element);
                 if !continues {
                     let complete = std::mem::take(&mut self.fragment);
-                    self.append(&complete)?;
+                    self.append(&complete, &mut check)?;
                 }
             } else {
-                self.append(element)?;
+                self.append(element, &mut check)?;
             }
             index = index.saturating_add(1);
         }
@@ -191,7 +295,7 @@ impl Reconstruction {
         Ok(())
     }
 
-    pub(crate) fn finish(self) -> Result<Reconstructed, Error> {
+    pub fn finish(self) -> Result<Reconstructed, Error> {
         if !self.fragment.is_empty() || !self.info.has_frame {
             return Err(Error::Framing);
         }
@@ -202,11 +306,16 @@ impl Reconstruction {
         })
     }
 
-    fn append(&mut self, mut bytes: &[u8]) -> Result<(), Error> {
+    fn append(
+        &mut self,
+        mut bytes: &[u8],
+        check: &mut impl FnMut(u8, Option<Layer>, &[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let header = Header::parse(&mut bytes)?;
         if header.byte & 2 != 0 && read_leb(&mut bytes)? != bytes.len() {
             return Err(Error::Framing);
         }
+        check(header.byte, header.layer(), bytes)?;
         if !header.carried_in_rtp() {
             // Delimiter, tile list and padding are not part of the RTP unit.
             return Ok(());
@@ -305,6 +414,7 @@ pub fn packetize(
         new_sequence,
         end_of_picture,
         first: true,
+        aggregate: true,
         obu: Some(first),
         rest: frame,
         offset: 0,
@@ -318,9 +428,17 @@ pub struct Packets<'a> {
     new_sequence: bool,
     end_of_picture: bool,
     first: bool,
+    aggregate: bool,
     obu: Option<Obu<'a>>,
     rest: &'a [u8],
     offset: usize,
+}
+
+impl Packets<'_> {
+    pub(super) fn single_elements(mut self) -> Self {
+        self.aggregate = false;
+        self
+    }
 }
 
 impl Iterator for Packets<'_> {
@@ -331,7 +449,7 @@ impl Iterator for Packets<'_> {
         let first = std::mem::take(&mut self.first);
         let new_sequence = u8::from(first && self.new_sequence) << 3;
         let complete = self.offset == 0 && obu.wire_len() <= self.capacity;
-        let payload = if complete {
+        let payload = if complete && self.aggregate {
             let mut elements = [obu; 3];
             let mut total = obu.wire_len();
             let mut previous = obu;
@@ -435,6 +553,41 @@ mod tests {
     }
 
     #[test]
+    fn native_sequence_limits_include_all_operating_points_and_decoder_delays() {
+        // 640x360 Main profile. The first operating point (S1T1) requires
+        // level index 8, the nested S0T0 point only 5. The high-tier header
+        // also contains timing, decoder model and initial display delays.
+        let main = &[0, 19, 3, 64, 64, 75, 49, 63, 217, 192, 24, 0, 128];
+        let high = &[
+            4, 0, 0, 0, 4, 0, 0, 0, 123, 132, 0, 0, 0, 4, 0, 132, 192, 209, 130, 34, 2, 88, 35, 49,
+            63, 217, 192, 24, 0, 128,
+        ];
+        let crossed = &[0, 19, 3, 42, 0, 150, 98, 127, 179, 128, 48, 1];
+        let accepts = |sequence: &[u8], level_idx, tier| {
+            let mut frame = Reconstruction::new(96);
+            frame.push(&[&[0x18, 8][..], sequence].concat()).unwrap();
+            frame.push(&[0x10, 0x30, 0x10]).unwrap();
+            frame.finish().unwrap().compatible(
+                Configuration {
+                    profile: 0,
+                    level_idx,
+                    tier,
+                },
+                true,
+            )
+        };
+        assert!(accepts(main, 8, 0));
+        assert!(!accepts(main, 7, 1));
+        assert!(accepts(high, 8, 1));
+        assert!(!accepts(high, 8, 0));
+        assert!(!accepts(high, 5, 1));
+        assert!(!accepts(crossed, 8, 1));
+        for end in 1..high.len() {
+            assert!(!accepts(&high[..end], 8, 1), "truncated at {end}");
+        }
+    }
+
+    #[test]
     fn reconstructs_aggregation_and_fragmented_extended_obu() {
         let mut result = Reconstruction::new(32);
         result.push(&[0x68, 2, 0x08, 0xab, 0x34]).unwrap();
@@ -450,6 +603,55 @@ mod tests {
                 }),
             }
         );
+    }
+
+    #[test]
+    fn split_native_entry_preserves_obus_and_existing_fragment_edges() {
+        let mut first = vec![
+            0x68, 11, 8, 0, 0, 0, 44, 196, 255, 103, 0, 96, 2, 0x30, 0x10,
+        ];
+        first.resize(1174, 7);
+        let last = vec![0x90; 1166];
+        let reconstruct = |packets: &[&[u8]]| {
+            let mut result = Reconstruction::new(4096);
+            for packet in packets {
+                result.push(packet).unwrap();
+            }
+            result.finish().unwrap()
+        };
+        let expected = reconstruct(&[&first, &last]);
+        let [sequence, frame] = split_payload(&first).unwrap();
+        assert_eq!(sequence[0], 0x18);
+        assert_eq!(frame[0], 0x50);
+        let [a, b] = split_payload(&frame).unwrap();
+        let [c, d] = split_payload(&last).unwrap();
+        assert_eq!([a[0], b[0], c[0], d[0]], [0x50, 0xd0, 0xd0, 0x90]);
+        assert_eq!(reconstruct(&[&sequence, &a, &b, &c, &d]), expected);
+    }
+
+    #[test]
+    fn split_checks_explicit_and_implicit_element_lengths() {
+        assert_eq!(
+            split_payload(&[0x08, 2, 8, 1, 2, 0x30, 2]),
+            Some([vec![0x08, 2, 8, 1], vec![0, 2, 0x30, 2]])
+        );
+        assert_eq!(
+            split_payload(&[0xf0, 1, 2, 2, 0x30, 3, 0x30, 4]),
+            Some([vec![0x90, 2], vec![0x60, 2, 0x30, 3, 0x30, 4]])
+        );
+        assert_eq!(
+            split_payload(&[0x00, 4, 0x30, 1, 2, 3]),
+            Some([vec![0x50, 0x30, 1], vec![0x90, 2, 3]])
+        );
+        for invalid in [
+            &[0x10, 1][..],
+            &[0, 0x80],
+            &[0, 0],
+            &[0x20, 1, 1],
+            &[0x98, 1, 2],
+        ] {
+            assert!(split_payload(invalid).is_none());
+        }
     }
 
     #[test]

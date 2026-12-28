@@ -26,6 +26,7 @@ mod window;
 
 pub use native::NativeSource;
 
+#[derive(Clone, Copy)]
 pub struct Limits {
     /// Owner-reserved positions, at most 4096. Copy evidence retains at most
     /// one value per additional registered extension kind at each position.
@@ -164,6 +165,33 @@ impl<T: Clone> MediaIdentity<T> {
         }
     }
 
+    /// Epoch errors can also be transient. Only a fenced source must be retired.
+    pub const fn is_fenced(&self) -> bool {
+        self.fenced
+    }
+
+    /// Place a verified observation on the ledger's signed clock axis.
+    /// Reports and reordered media just before rollover can precede local zero.
+    pub(crate) fn local_timestamp(&self, timestamp: i64) -> Option<i64> {
+        let [.., a, b, c, d] = timestamp.to_be_bytes();
+        let raw = u32::from_be_bytes([a, b, c, d]);
+        match self.clock {
+            Clock::Tracking(high) => {
+                crate::rtp_serial::extend_feedback::<32>(raw, Some(i64::try_from(high).ok()?))
+            }
+            // Leave room for a slower encoding's first sample before zero.
+            Clock::Unanchored => Some((1_i64 << 32) | i64::from(raw)),
+            Clock::Ambiguous => None,
+        }
+    }
+
+    /// A verified source report may precede the first media sample across rollover.
+    pub(crate) fn seed_timestamp(&mut self, anchor: u64) {
+        if matches!(self.clock, Clock::Unanchored) {
+            self.clock = Clock::Tracking(anchor);
+        }
+    }
+
     pub fn can_replay(&self, position: u64, now: Instant) -> bool {
         !self.fenced
             && self.ledger.get(&position).is_some_and(|entry| {
@@ -203,6 +231,14 @@ impl<T: Clone> MediaIdentity<T> {
             Position::AuthenticatedPrimary(sequence) if !matches!(&input, Input::Media(copy) if copy.is_repair) => {
                 sequence
             }
+            // An RTX OSN is not a replay-checked primary index. Without an
+            // anchor it could name a different cycle of this same source.
+            Position::LowSequence(_)
+                if self.window.high.is_none()
+                    && matches!(&input, Input::Media(copy) if copy.is_repair) =>
+            {
+                return Err(Rejected::PreOrigin);
+            }
             Position::LowSequence(low) if !idle => self
                 .window
                 .high
@@ -240,6 +276,13 @@ impl<T: Clone> MediaIdentity<T> {
                 PositionError::Stale => Rejected::Stale,
                 PositionError::Epoch => Rejected::Epoch,
             })?;
+        // A fresh RTX arrival cannot make expired evidence authoritative again.
+        let retained = self.ledger.get_mut(&sequence);
+        if retained.as_ref().is_some_and(|entry| {
+            now.saturating_duration_since(entry.admitted_at) > self.limits.max_age
+        }) {
+            return Err(Rejected::Stale);
+        }
         let (packet, primary) = match input {
             Input::PrimaryPadding => (None, true),
             Input::Media(copy) => {
@@ -282,10 +325,7 @@ impl<T: Clone> MediaIdentity<T> {
                 (Some(packet), !copy.is_repair)
             }
         };
-        if let Some(entry) = self.ledger.get_mut(&sequence) {
-            if now.saturating_duration_since(entry.admitted_at) > self.limits.max_age {
-                return Err(Rejected::Stale);
-            }
+        if let Some(entry) = retained {
             let accepted = match (entry.media.as_mut(), packet.as_ref()) {
                 (None, None) => Some(Admission::Padding {
                     sequence,

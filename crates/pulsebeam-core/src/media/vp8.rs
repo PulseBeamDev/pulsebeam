@@ -1,6 +1,6 @@
 //! VP8 RTP payload descriptors and partition packetization (RFC 7741).
 
-use pulsebeam_core::h264::MAX_ACCESS_UNIT_SIZE;
+use crate::h264::MAX_ACCESS_UNIT_SIZE;
 
 use super::{Packet, PacketBudget, PacketizeError};
 

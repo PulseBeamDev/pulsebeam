@@ -2,7 +2,11 @@
 use crate::h264::{MAX_ACCESS_UNIT_SIZE, Packetization, PacketizedChunk, Packetizer};
 use std::num::NonZeroUsize;
 
+pub mod av1;
 pub mod descriptor;
+pub mod independent;
+pub mod vp8;
+pub mod vp9;
 
 /// Packetized RTP, with independent frame boundaries (the Opus marker is not
 /// a frame end). Keep this value if the raw sender asks you to retry.
