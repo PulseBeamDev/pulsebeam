@@ -16,8 +16,9 @@ pub use pulsebeam_webrtc_sys::{
 use pulsebeam_webrtc_sys::{ControlledWorld, OutboundPacket};
 mod h264_fixture;
 pub use h264_fixture::{
-    NativeH264AccessUnit, NativeH264FixtureEncoding, stock_av1_keyframe, stock_h264_fixture,
-    stock_h264_fixture_for_encoding, stock_h264_solid_fixture,
+    NativeH264AccessUnit, NativeH264FixtureEncoding, StockPicture, stock_av1_keyframe,
+    stock_h264_fixture, stock_h264_fixture_for_encoding, stock_h264_solid_fixture, stock_periodic,
+    stock_splice,
 };
 
 use std::{
@@ -322,7 +323,19 @@ fn complete(
     panic!("signaling operation stalled: {operation:?}");
 }
 
-pub fn gathered_offer(
+pub fn local_offer(
+    world: &ControlledWorld,
+    session: &mut Session<ManagedRuntime>,
+    peer: SessionPeerId,
+) -> SessionDescription {
+    // Re-parsing serialized RID SDP loses native StreamParams CNAME. Apply the owned description first.
+    let setting = session
+        .set_local_description_auto(peer)
+        .expect("apply native offer");
+    gathered_offer(world, session, peer, setting)
+}
+
+fn gathered_offer(
     world: &ControlledWorld,
     session: &mut Session<ManagedRuntime>,
     peer: SessionPeerId,

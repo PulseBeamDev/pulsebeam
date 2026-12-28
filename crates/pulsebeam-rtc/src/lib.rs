@@ -42,12 +42,16 @@ mod test_support;
 pub use bootstrap::{
     CONTROL_MID, UdpRtpBootstrap, UdpRtpControl, UdpRtpControlStream, UdpRtpParameters, UdpRtpRole,
 };
-pub use connection::{AcceptedConnection, RtcConnection, RtpDataBatch, RtpDataChannel};
+pub use connection::{
+    AcceptedConnection, IndependentVideoConfig, IndependentVideoPolicy, IndependentVideoSender,
+    IndependentVideoSource, RtcConnection, RtpDataBatch, RtpDataChannel, VideoAdmission,
+    VideoInputError,
+};
 pub use id::{DataChannelId, SenderId};
 pub use io::{
     AcceptError, AuthenticatedPath, CloseReason, ConnectionState, ConnectionStats,
     ConnectionWarning, DataChannelEvent, EcnCodepoint, EncodingInfo, EncodingRetireReason,
-    EncodingStats, Event, NetworkInput, NetworkProtocol, Output, PictureFeedback, ReceiveError,
+    EncodingStats, Event, NetworkInput, NetworkProtocol, Output, PictureRequest, ReceiveError,
     ReceiverReport, RejectedData, RejectedRtp, RtpPayloadInfo, SenderStats, StatsSnapshot,
     Transmit, TransmitKind, TransmitTarget, WriteError,
 };

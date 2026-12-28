@@ -9,14 +9,19 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
 mod data_rtp;
+mod independent;
 pub use data_rtp::{RtpDataBatch, RtpDataChannel};
+pub use independent::{
+    IndependentVideoConfig, IndependentVideoPolicy, IndependentVideoSender, IndependentVideoSource,
+    VideoAdmission, VideoInputError,
+};
 
 use crate::{
     AcceptError, AuthenticatedRtp, CloseReason, ConnectionConfig, ConnectionEntropy,
     ConnectionState, ConnectionStats, ConnectionWarning, DataChannelConfig, Event,
     MediaPayloadBitrate, NetworkInput, Output, PacketFeedbackKind, ReceiveError, RejectedData,
     RejectedRtp, RtpWrite, SdpAnswer, SdpOffer, SessionInfo, StatsSnapshot, Transmit, WriteError,
-    egress::{MediaEgress, MediaLayout, PrepareResult},
+    egress::{BatchStart, MediaEgress, MediaLayout, PrepareResult},
     ingress::IngressOwner,
     negotiation,
     rtp::RtpObserver,
@@ -78,6 +83,7 @@ enum HandoffState {
     Offered,
     Submitted,
     Retired,
+    SenderRemoved,
 }
 
 struct MediaHandoff {
@@ -295,7 +301,9 @@ impl RtcConnection {
             return Ok(());
         };
         if update.outbound {
-            self.egress.set_encoding_active(primary, active)?;
+            self.egress
+                .set_encoding_active(primary, active, self.time.last())?;
+            self.cancel_paused_offer();
         } else {
             self.ingress.set_encoding_active(primary, active)?;
         }
@@ -386,14 +394,28 @@ impl RtcConnection {
         let inbound = self.rtp_configuration.payload_types(&update, false);
         let outbound = self.rtp_configuration.payload_types(&update, true);
         for ssrc in self.egress.retiring_ssrcs(&egress) {
-            self.commit.history.retire_source(ssrc);
+            // A submitted send still owns its preflighted feedback slot until
+            // the writer settles it, even if the sender is removed first.
+            if !self.handoff.as_ref().is_some_and(|handoff| {
+                !matches!(handoff.state, HandoffState::Offered)
+                    && handoff.prepared.rtp.is_some_and(|rtp| rtp.ssrc == ssrc)
+            }) {
+                self.commit.history.retire_source(ssrc);
+            }
         }
         let retired = self.ingress.commit_configuration(ingress);
         debug_assert!(retired.iter().eq(retiring.iter()));
         self.transport.retire_inbound_ssrcs(retired);
-        if self.egress.commit_configuration(egress) {
-            self.handoff = None;
+        if self.egress.commit_configuration(egress, self.time.last())
+            && let Some(handoff) = self.handoff.as_mut()
+        {
+            if matches!(handoff.state, HandoffState::Offered) {
+                self.handoff = None;
+            } else {
+                handoff.state = HandoffState::SenderRemoved;
+            }
         }
+        self.cancel_paused_offer();
         self.transport.reserve_inbound_ssrcs(reserved, &new_inbound);
         self.transport.configure_rtp_mappings(
             inbound,
@@ -440,11 +462,32 @@ impl RtcConnection {
         self.ingress.typed_receive_binding(primary)
     }
 
+    /// Resolve a configured rank only while the complete inbound group still
+    /// matches. Paused encodings retain their rank and negotiated metadata.
+    pub fn rtp_receive_binding_at(
+        &self,
+        group: &crate::CompiledRtpBinding,
+        rank: usize,
+    ) -> Option<crate::RtpReceiveBinding<'_>> {
+        let primary = self.rtp_configuration.inbound_primary_at(group, rank)?;
+        self.ingress.typed_receive_binding(primary)
+    }
+
     /// Receive metadata for an authenticated, discovered SDP primary in a
     /// single-primary section. This describes transport state, not publication
     /// authorization, and never substitutes for an uncommitted typed binding.
     pub fn sdp_receive_binding(&self, primary: u32) -> Option<crate::RtpReceiveBinding<'_>> {
         self.ingress.sdp_receive_binding(primary)
+    }
+
+    /// Negotiated format of this outbound primary, independent of its payload
+    /// type. Without an SSRC, the MID must identify a single active encoding.
+    pub fn rtp_egress_profile(
+        &self,
+        mid: &str,
+        primary: Option<u32>,
+    ) -> Option<crate::CodecProfile> {
+        self.egress.profile(mid, primary)
     }
 
     /// Wire form for the installed primary, including while paused. Without a
@@ -643,21 +686,71 @@ impl RtcConnection {
                 packet,
             });
         }
-        let fid = self
-            .transport
-            .direct_udp_rtp_epoch()
-            .map(|_| AnswerFidBudget {
-                pair,
-                source_primary_plaintext_bytes: None,
-            });
+        let fid = self.fabric_fid_budget(Some(pair));
         self.write_rtp_bounded_with_fid(at, mid, primary, packet, policy, fid)
     }
 
-    pub const MAX_RTP_ADMISSION_BATCH: usize = 64;
+    fn fabric_fid_budget(&self, pair: Option<[u32; 2]>) -> Option<AnswerFidBudget> {
+        pair.filter(|_| self.transport.direct_udp_rtp_epoch().is_some())
+            .map(|pair| AnswerFidBudget {
+                pair,
+                source_primary_plaintext_bytes: None,
+            })
+    }
+
+    /// Packetization limit on the current client path, retaining MID and
+    /// reserving negotiated RTX. Admission rechecks the path for every write.
+    pub fn fabric_rtp_payload_budget(
+        &self,
+        mid: &str,
+        primary: Option<u32>,
+        extensions: &[crate::RtpExtension],
+        max_wire_bytes: usize,
+    ) -> Result<pulsebeam_core::media::PacketBudget, WriteError> {
+        self.check_writable()?;
+        if self.transport.state() != TransportState::Connected {
+            return Err(WriteError::InvalidState);
+        }
+        let (original, repair) = self.egress.rtp_sizes(mid, primary, 0, extensions, true)?;
+        let overhead = self.protected_rtp_size(original.max(repair.unwrap_or_default()))?;
+        max_wire_bytes
+            .min(pulsebeam_core::fabric::MAX_CLIENT_RTP_BYTES)
+            .checked_sub(overhead)
+            .and_then(pulsebeam_core::media::PacketBudget::new)
+            .ok_or(WriteError::RtpTooLarge)
+    }
+
+    fn protected_rtp_size(&self, plaintext: usize) -> Result<usize, WriteError> {
+        self.transport
+            .rtp_wire_bytes(plaintext)
+            .map_err(|error| match error {
+                pulsebeam_transport::dtls_srtp::SrtpError::OutputTooLarge => {
+                    WriteError::RtpTooLarge
+                }
+                _ => WriteError::InvalidState,
+            })
+    }
+
+    /// Check the exact layout before staging a packet in a picture transaction.
+    pub fn check_fabric_rtp(
+        &self,
+        mid: &str,
+        primary: Option<u32>,
+        packet: &RtpWrite,
+        policy: crate::BoundedRtp,
+        pair: Option<[u32; 2]>,
+    ) -> Result<(), WriteError> {
+        self.bounded_rtp_layout(mid, primary, packet, policy, self.fabric_fid_budget(pair))
+            .map(|_| ())
+    }
+
+    // A portable 64 KiB message needs 84 packets at the 782-byte DD budget.
+    pub const MAX_RTP_ADMISSION_BATCH: usize = 84;
 
     /// Admit one sender's ordered RTP writes together, or leave its queue unchanged.
     /// The first write can replace the old queue; the batch must share one scope
-    /// owner. A successful admission does not guarantee contiguous transmission.
+    /// owner. A failed handoff abandons the unissued remainder of this unit;
+    /// it cannot undo earlier transmissions or reuse a protected index.
     pub fn write_fabric_rtp_batch(
         &mut self,
         at: Instant,
@@ -665,6 +758,18 @@ impl RtcConnection {
         primary: Option<u32>,
         packets: Vec<(RtpWrite, crate::BoundedRtp)>,
         pair: Option<[u32; 2]>,
+    ) -> Result<(), WriteError> {
+        self.write_scoped_batch(at, mid, primary, packets, pair, BatchStart::Regular)
+    }
+
+    fn write_scoped_batch(
+        &mut self,
+        at: Instant,
+        mid: &str,
+        primary: Option<u32>,
+        packets: Vec<(RtpWrite, crate::BoundedRtp)>,
+        pair: Option<[u32; 2]>,
+        start: BatchStart,
     ) -> Result<(), WriteError> {
         let at = self.time.observe(at);
         let owner = packets
@@ -675,12 +780,7 @@ impl RtcConnection {
         if packets.len() > Self::MAX_RTP_ADMISSION_BATCH {
             return Err(WriteError::InvalidRtp);
         }
-        let answer_budget = pair
-            .filter(|_| self.transport.direct_udp_rtp_epoch().is_some())
-            .map(|pair| AnswerFidBudget {
-                pair,
-                source_primary_plaintext_bytes: None,
-            });
+        let answer_budget = self.fabric_fid_budget(pair);
         let mut writes = Vec::with_capacity(packets.len());
         let mut previous = None;
         for (packet, policy) in packets {
@@ -694,7 +794,7 @@ impl RtcConnection {
             previous = Some(packet.sequence);
             writes.push((packet, policy, layout, 0));
         }
-        self.egress.admit_batch(at, mid, primary, writes)
+        self.egress.admit_batch(at, mid, primary, start, writes)
     }
 
     /// Preserve negotiated extensions while allowing MID omission for an exact
@@ -800,15 +900,7 @@ impl RtcConnection {
             for (bytes, primary_limit) in std::iter::once((original, policy.max_primary_wire_bytes))
                 .chain(repair.map(|repair| (repair, None)))
             {
-                let protected =
-                    self.transport
-                        .rtp_wire_bytes(bytes)
-                        .map_err(|error| match error {
-                            pulsebeam_transport::dtls_srtp::SrtpError::OutputTooLarge => {
-                                WriteError::RtpTooLarge
-                            }
-                            _ => WriteError::InvalidState,
-                        })?;
+                let protected = self.protected_rtp_size(bytes)?;
                 if protected > policy.max_wire_bytes
                     || primary_limit.is_some_and(|limit| protected > limit)
                 {
@@ -873,6 +965,9 @@ impl RtcConnection {
     /// Discard uncommitted writes without resetting primary numbering, repairs or congestion history.
     pub fn discard_pending_rtp(&mut self, mid: &str) -> Result<(), WriteError> {
         self.check_writable()?;
+        if self.egress.pending_primary_mid() == Some(mid) {
+            self.withdraw_handoff(false)?;
+        }
         self.egress.discard_pending(mid)
     }
 
@@ -916,6 +1011,19 @@ impl RtcConnection {
         self.send_feedback(self.ingress.repair_control(ssrc, position)?)
     }
 
+    /// Issue a fresh FIR on a negotiated, already discovered primary. A
+    /// suppressed request is not queued for retry.
+    pub fn request_full_intra(&mut self, at: Instant, ssrc: u32) -> Result<(), WriteError> {
+        self.check_writable()?;
+        self.ingress
+            .request_full_intra(self.time.observe(at), ssrc, |packet| {
+                self.transport
+                    .send_rtcp(packet)
+                    .map_err(|_| WriteError::InvalidState)
+            })
+    }
+
+    /// Report picture loss to a negotiated PLI sender.
     pub fn request_keyframe(&mut self, ssrc: u32) -> Result<(), WriteError> {
         self.check_writable()?;
         self.send_feedback(self.ingress.keyframe_control(ssrc)?)
@@ -1165,6 +1273,15 @@ impl RtcConnection {
         true
     }
 
+    fn cancel_paused_offer(&mut self) {
+        if let Some(handoff) = &self.handoff
+            && matches!(handoff.state, HandoffState::Offered)
+            && self.egress.pending_sender_paused()
+        {
+            self.resolve_handoff(handoff.id, false);
+        }
+    }
+
     fn withdraw_handoff(&mut self, retire: bool) -> Result<(), WriteError> {
         let handoff = self.handoff.as_mut().ok_or(WriteError::InvalidState)?;
         if matches!(handoff.state, HandoffState::Offered) {
@@ -1183,21 +1300,38 @@ impl RtcConnection {
         let Some(handoff) = self.handoff.take_if(|handoff| handoff.id == id) else {
             return false;
         };
+        let removed = matches!(handoff.state, HandoffState::SenderRemoved);
         let retired = matches!(handoff.state, HandoffState::Retired)
             .then(|| self.egress.pending_primary_scope())
             .flatten();
-        if !accepted || !self.transport.prepared_path_is_current(&handoff.prepared) {
-            self.egress.reject_protected(handoff.at);
+        let current = self.transport.prepared_path_is_current(&handoff.prepared);
+        if !accepted || !current {
+            let refused = current && matches!(handoff.state, HandoffState::Submitted);
+            self.egress.reject_protected(handoff.at, refused);
         } else if self
             .commit
-            .record_transport(handoff.at, &handoff.prepared, Some(&mut self.egress))
+            .record_transport(
+                handoff.at,
+                &handoff.prepared,
+                (!removed).then_some(&mut self.egress),
+            )
             .is_err()
         {
             self.abort();
             return false;
+        } else if removed {
+            // Keep wire and congestion accounting, never rebuild retired RTX state.
+            self.egress.commit_wire(
+                handoff.at,
+                &handoff.prepared,
+                self.commit.history.controller_inputs().bytes_in_flight,
+            );
         } else if let Some(scope) = retired {
             // Committing a first primary normally activates periodic reports.
             self.egress.retire_scope(scope);
+        }
+        if removed && let Some(rtp) = handoff.prepared.rtp {
+            self.commit.history.retire_source(rtp.ssrc);
         }
         true
     }
@@ -1308,7 +1442,7 @@ impl RtcConnection {
         {
             return Output::Event(Event::RepairMiss(miss));
         }
-        if let Some(event) = self.egress.poll_event() {
+        if let Some(event) = self.egress.poll_event(at) {
             return Output::Event(event);
         }
 
@@ -1464,7 +1598,7 @@ impl RtcConnection {
             return output;
         }
 
-        if let Some(event) = self.egress.poll_event() {
+        if let Some(event) = self.egress.poll_event(at) {
             return Output::Event(event);
         }
 
@@ -1543,8 +1677,8 @@ impl RtcConnection {
             } => {
                 let protection = crate::rtp::RtpProtection {
                     bytes: protected_bytes,
-                    index: Some(index),
-                    direct_full_tag: self.transport.direct_udp_rtp_epoch() == Some(path_epoch)
+                    index,
+                    current_full_tag: self.transport.authenticated_rtp_epoch() == Some(path_epoch)
                         && protected_bytes.checked_sub(bytes.len()) == Some(16),
                 };
                 self.ingress
@@ -1635,6 +1769,8 @@ impl RtcConnection {
                 transmitted_rtp_bytes: committed.rtp_bytes,
                 transmitted_rtcp_bytes: committed.rtcp_bytes,
                 transmitted_sctp_bytes: committed.sctp_bytes,
+                incomplete_sctp_messages: self.sctp.as_ref().map_or(0, |s| s.incomplete_messages),
+                unconfirmed_sctp_messages: self.sctp.as_ref().map_or(0, |s| s.unconfirmed_messages),
                 transmitted_protocol_bytes: committed.protocol_bytes,
                 transmitted_padding_bytes: committed.padding_bytes,
                 dropped_network_inputs: self
@@ -1700,13 +1836,14 @@ impl RtcConnection {
         let negotiated = negotiation::negotiate(&config, offer()?.borrow(), at, &mut entropy)?;
         let transport = crate::transport::from_session(&negotiated.facts, config.limits, at)
             .map_err(|_| AcceptError::CryptographicFailure)?;
-        let connection = Self::start(
+        let mut connection = Self::start(
             transport,
             config.limits,
             config.rtp_capabilities,
             InitialSession {
                 ingress: negotiated.facts.ingress_media(),
                 egress: negotiated.facts.egress_senders(),
+                bundle_reduced_size: negotiated.facts.bundle_reduced_size(),
                 feedback: negotiated.facts.feedback(),
                 inbound_feedback: negotiated.facts.inbound_feedback(),
                 sctp: negotiated.facts.sctp(),
@@ -1715,6 +1852,12 @@ impl RtcConnection {
             at,
             &mut entropy,
         )?;
+        if let Some((mid, ssrc)) = negotiated.audio_template {
+            connection
+                .rtp_configuration
+                .reserve_audio_template(mid, ssrc)
+                .map_err(|_| AcceptError::SessionLimitExceeded)?;
+        }
         Ok(AcceptedConnection {
             connection,
             answer: negotiated.answer,
@@ -1751,6 +1894,7 @@ impl RtcConnection {
         InitialSession {
             ingress: ingress_media,
             egress: egress_senders,
+            bundle_reduced_size,
             feedback,
             inbound_feedback,
             sctp,
@@ -1770,6 +1914,7 @@ impl RtcConnection {
         )?;
         let egress = MediaEgress::new(
             egress_senders,
+            bundle_reduced_size,
             &protocol_randomness,
             limits.max_queued_media_bytes,
             limits.max_retransmission_bytes,
@@ -1823,6 +1968,7 @@ impl RtcConnection {
 struct InitialSession {
     ingress: Box<[negotiation::IngressMediaFacts]>,
     egress: Box<[negotiation::EgressSenderFacts]>,
+    bundle_reduced_size: bool,
     feedback: Option<PacketFeedbackKind>,
     inbound_feedback: Option<PacketFeedbackKind>,
     sctp: Option<negotiation::SctpSessionFacts>,
@@ -2325,6 +2471,52 @@ mod tests {
     }
 
     #[test]
+    fn reduced_twcc_uses_the_bundle_tag_even_without_a_sender_on_that_mid() {
+        let now = Instant::now();
+        let offer = include_str!("../tests/fixtures/firefox-representative.sdp");
+        for reduced_tag in [false, true] {
+            // Only MID 1 sends to the browser. It has no local rtcp-rsize line.
+            let sdp = if reduced_tag {
+                offer.replace("a=mid:0", "a=mid:0\na=rtcp-rsize")
+            } else {
+                offer.to_owned()
+            };
+            let mut connection = RtcConnection::accept(
+                ConnectionConfig {
+                    local_candidates: vec![crate::LocalCandidate::Udp(
+                        "192.0.2.2:41000".parse().unwrap(),
+                    )],
+                    ..ConnectionConfig::default()
+                },
+                SdpOffer::new(sdp),
+                now,
+                ConnectionEntropy::new([43; 32]),
+            )
+            .unwrap()
+            .connection;
+            let (ssrc, _) = connection.egress.rtp_sender("1").unwrap();
+            let mut bytes = vec![
+                0x8f, 205, 0, 5, 0, 0, 0, 9, 0, 0, 0, 0, 0, 1, 0, 2, 0, 0, 0, 1, 0x20, 2, 1, 1,
+            ];
+            // The reduced NACK targets MID 1, unlike the transport receipts.
+            bytes.extend_from_slice(&[0x81, 205, 0, 3, 0, 0, 0, 9]);
+            bytes.extend_from_slice(&ssrc.to_be_bytes());
+            bytes.extend_from_slice(&[0, 1, 0, 0]);
+            connection.handle_transport_event(
+                now,
+                TransportEvent::Rtcp {
+                    arrival: now,
+                    path_epoch: crate::transport::PathEpoch::from_value(1),
+                    bytes,
+                },
+                None,
+            );
+            assert_eq!(connection.ingress.poll_feedback().is_some(), reduced_tag);
+            assert!(!connection.ingress.has_pending_output());
+        }
+    }
+
+    #[test]
     fn retired_sender_cleanup_progresses_without_transport_send_readiness() {
         let now = Instant::now();
         let mut connection = RtcConnection::accept(
@@ -2368,7 +2560,9 @@ mod tests {
             .egress
             .stage_configuration(&[], &[43; 32], &[], true)
             .unwrap();
-        connection.egress.commit_configuration(update);
+        connection
+            .egress
+            .commit_configuration(update, connection.time.last());
         assert!(connection.stats().senders.is_empty());
         assert_eq!(connection.stats().connection.queued_media_bytes, charged);
         let mut observed_successor = false;

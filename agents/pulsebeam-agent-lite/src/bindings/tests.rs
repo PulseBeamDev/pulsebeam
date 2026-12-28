@@ -334,18 +334,12 @@ fn local_install_is_paused_until_live_and_late_completion_cannot_revive_retired_
     for inner in [
         Event::KeyframeRequested {
             ssrc: actual.primary,
+            kind: pulsebeam_rtc::PictureRequest::Pli,
         },
         Event::ScopedKeyframeRequested {
             scope,
-            feedback: pulsebeam_rtc::PictureFeedback::Pli,
-        },
-        Event::ScopedKeyframeRequested {
-            scope,
-            feedback: pulsebeam_rtc::PictureFeedback::Fir,
-        },
-        Event::ScopedKeyframeRequested {
-            scope,
-            feedback: pulsebeam_rtc::PictureFeedback::Both,
+            last_primary: 1,
+            kind: pulsebeam_rtc::PictureRequest::Fir,
         },
     ] {
         assert!(

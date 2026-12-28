@@ -91,14 +91,14 @@ fn sender_report_correspondence_preserves_wire_facts() {
             );
             if sequence == 1 {
                 assert!(egress.rtcp_senders.is_empty());
-                egress.set_sender_active(1, false);
-                egress.set_sender_active(1, true);
+                egress.set_sender_active(1, false, start);
+                egress.set_sender_active(1, true, start);
                 assert!(egress.rtcp_senders.is_empty());
             } else {
                 assert!(egress.rtcp_senders.contains(&1));
             }
         } else {
-            egress.reject_protected(start);
+            egress.reject_protected(start, true);
         }
     }
 
@@ -129,6 +129,7 @@ fn sender_report_correspondence_preserves_wire_facts() {
                     congestion: false,
                     nack: false,
                     pli: false,
+                    fir: false,
                 },
                 payload_type: 111,
                 clock_rate: 48_000,

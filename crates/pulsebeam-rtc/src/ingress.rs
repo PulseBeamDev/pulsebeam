@@ -98,6 +98,7 @@ struct Encoding {
     retired: bool,
     payload_type: u8,
     receiver: ReceiveStream,
+    last_fir: Option<(Instant, u8)>,
 }
 
 impl IngressOwner {
@@ -770,15 +771,13 @@ impl IngressOwner {
             },
         );
         let clock_rate = primary_codec.clock_rate;
-        let encoding = self.find_encoding(media, primary_ssrc, rid);
-        let discovery = encoding.is_none();
-        let index = encoding.unwrap_or(primary_ssrc);
-        let state = self.encodings.get(&index);
+        let state = self.encodings.get(&primary_ssrc);
+        let discovery = state.is_none();
         // MID/RID may stop repeating after SSRC acknowledgment. Preserve the
         // authenticated association, but never hide an explicit RID conflict.
         if state.is_some_and(|state| {
             state.retired
-                || state.ssrc.is_some_and(|known| known != primary_ssrc)
+                || state.media != media
                 || state
                     .rid
                     .as_deref()
@@ -939,7 +938,8 @@ impl IngressOwner {
             self.drop();
             return;
         };
-        let Some(reservation) = self.prepare_runtime(index, media, discovery, repair, owned_bytes)
+        let Some(reservation) =
+            self.prepare_runtime(primary_ssrc, media, discovery, repair, owned_bytes)
         else {
             self.drop();
             return;
@@ -952,10 +952,11 @@ impl IngressOwner {
             retired: false,
             payload_type: primary_type,
             receiver: ReceiveStream::new(clock_rate, feedback.nack),
+            last_fir: None,
         });
         let Some(state) = new_encoding
             .as_mut()
-            .or_else(|| self.encodings.get_mut(&index))
+            .or_else(|| self.encodings.get_mut(&primary_ssrc))
         else {
             self.drop();
             return;
@@ -968,7 +969,6 @@ impl IngressOwner {
             .is_none()
             .then(|| rid.map(Box::<str>::from))
             .flatten();
-        state.ssrc = Some(primary_ssrc);
         if repair.is_none()
             && state.payload_type != primary_type
             && state.receiver.is_highest(sequence)
@@ -984,21 +984,21 @@ impl IngressOwner {
         }
         reservation.commit(self);
         if let Some(state) = new_encoding {
-            self.encodings.insert(index, state);
+            self.encodings.insert(primary_ssrc, state);
             self.encodings_by_media
                 .entry(media)
                 .or_default()
-                .insert(index);
+                .insert(primary_ssrc);
             self.media_by_ssrc.insert(primary_ssrc, media);
         }
         if let Some(rid) = learned_rid {
             self.encoding_by_rid
                 .entry(media)
                 .or_default()
-                .insert(rid, index);
+                .insert(rid, primary_ssrc);
         }
         if let Some(repair) = repair {
-            self.repair_by_ssrc.insert(repair, index);
+            self.repair_by_ssrc.insert(repair, primary_ssrc);
             self.media_by_ssrc.insert(repair, media);
         }
         if let Some(notice) = notice {
@@ -1346,6 +1346,52 @@ impl IngressOwner {
             .ok_or(crate::WriteError::WouldBlock)
     }
 
+    pub(crate) fn request_full_intra(
+        &mut self,
+        at: Instant,
+        ssrc: u32,
+        send: impl FnOnce(&[u8]) -> Result<(), crate::WriteError>,
+    ) -> Result<(), crate::WriteError> {
+        use crate::WriteError;
+        // A command belongs to one authenticated primary for its lifetime.
+        // Pausing a sender does not reset its command number.
+        let encoding = self
+            .encodings
+            .get(&ssrc)
+            .filter(|encoding| {
+                !encoding.retired
+                    && self.active.contains(&encoding.media)
+                    && self
+                        .media
+                        .get(&encoding.media)
+                        .and_then(|media| media.payload(encoding.payload_type))
+                        .is_some_and(|codec| codec.feedback.fir)
+            })
+            .ok_or(WriteError::UnknownEncoding)?;
+        let sequence = match encoding.last_fir {
+            None => 0,
+            Some((last, sequence)) => {
+                // No upstream RTT estimate is available on this receive leg.
+                if at.saturating_duration_since(last) < std::time::Duration::from_secs(1) {
+                    return Err(WriteError::WouldBlock);
+                }
+                sequence.wrapping_add(1)
+            }
+        };
+        let fir = pulsebeam_core::rtcp::fir(self.receiver_ssrc, ssrc, sequence);
+        let packet = self
+            .encoding_control(ssrc, fir.to_vec())
+            .ok_or(WriteError::WouldBlock)?;
+        let encoding = self
+            .encodings
+            .get_mut(&ssrc)
+            .ok_or(WriteError::UnknownEncoding)?;
+        send(&packet)?;
+        encoding.last_fir = Some((at, sequence));
+        self.control_queued(&packet);
+        Ok(())
+    }
+
     pub(crate) fn keyframe_control(&self, ssrc: u32) -> Result<Vec<u8>, crate::WriteError> {
         let packet = self.keyframe_request(ssrc)?;
         self.encoding_control(ssrc, packet.to_vec())
@@ -1533,7 +1579,7 @@ impl IngressOwner {
                 _ => {}
             }
         }
-        if self.strict
+        if (self.strict || !facts.rids.is_empty())
             && rid.is_some_and(|rid| !facts.rids.iter().any(|known| known.as_ref() == rid))
         {
             return None;
@@ -1554,10 +1600,14 @@ impl IngressOwner {
             .iter()
             .find_map(|&(rtx, primary)| (rtx == ssrc).then_some(primary));
         let learned = self.repair_by_ssrc.get(&ssrc).copied();
-        if !repair {
-            return (fid.is_none() && learned.is_none()).then_some(ssrc);
-        }
         let by_rid = rid.and_then(|rid| self.encoding_by_rid.get(&media)?.get(rid).copied());
+        if !repair {
+            // An SSRC discovered without a RID may only learn an unclaimed rank.
+            return (fid.is_none()
+                && learned.is_none()
+                && by_rid.is_none_or(|owner| owner == ssrc))
+            .then_some(ssrc);
+        }
         let primary = fid.or(learned).or(by_rid)?;
         if ssrc == primary
             || self.encodings.contains_key(&ssrc)
@@ -1580,14 +1630,6 @@ impl IngressOwner {
             return None;
         }
         Some(primary)
-    }
-
-    fn find_encoding(&self, media: u64, ssrc: u32, rid: Option<&str>) -> Option<u32> {
-        self.encodings
-            .get(&ssrc)
-            .filter(|encoding| encoding.media == media)
-            .map(|_| ssrc)
-            .or_else(|| self.encoding_by_rid.get(&media)?.get(rid?).copied())
     }
 
     fn drop(&mut self) {
@@ -1647,6 +1689,10 @@ mod tests {
     use crate::RtpReceiveExtension;
 
     fn rid_ingress(now: Instant) -> IngressOwner {
+        ingress_with_rids(now, "q")
+    }
+
+    fn ingress_with_rids(now: Instant, first: &str) -> IngressOwner {
         IngressOwner::new(
             Box::new([IngressMediaFacts {
                 kind: crate::MediaKind::Video,
@@ -1658,6 +1704,7 @@ mod tests {
                         congestion: true,
                         nack: true,
                         pli: true,
+                        fir: false,
                     },
                     payload_type: 96,
                     clock_rate: 90_000,
@@ -1671,7 +1718,7 @@ mod tests {
                 repairs: Box::new([(97, 96)]),
                 ssrc_repairs: Box::new([]),
                 ssrcs: Box::new([]),
-                rids: Box::new(["q".into(), "h".into()]),
+                rids: Box::new([first.into(), "h".into()]),
                 extensions: Box::new([
                     RtpReceiveExtension::without_attributes(1, crate::MID_EXTENSION),
                     RtpReceiveExtension::without_attributes(2, crate::RID_EXTENSION),
@@ -1807,6 +1854,200 @@ mod tests {
                     && extension.value.as_ref() == capture
             }));
         }
+    }
+
+    #[test]
+    fn independent_input_enforces_the_installed_fid_and_preserves_the_primary_cycle() {
+        use crate::{IndependentVideoSource, VideoInputError, rtp::RtpProtection};
+        use pulsebeam_core::media::independent::ingress::Transmission;
+
+        let now = Instant::now();
+        let mut ingress = rid_ingress(now);
+        let media = ingress.media.values_mut().next().unwrap();
+        media.ssrc_repairs = Box::new([(33, 11)]);
+        let source = IndependentVideoSource::new(
+            crate::RtpReceiveBinding {
+                mid: "v",
+                rid: Some("q"),
+                primary_ssrc: 11,
+                primary_codec: &media.payloads[0],
+                repair_payload_type: Some(97),
+                declared_repair_ssrc: Some(33),
+                receive_extensions: &media.extensions,
+                allow_mixed_extensions: false,
+            },
+            1280,
+            720,
+        )
+        .unwrap();
+        let binding = source.binding();
+        let by_rid = crate::RtpReceiveBinding {
+            declared_repair_ssrc: None,
+            ..binding
+        };
+        for changed in [
+            crate::RtpReceiveBinding {
+                rid: None,
+                ..by_rid
+            },
+            crate::RtpReceiveBinding {
+                receive_extensions: &binding.receive_extensions[..2],
+                ..by_rid
+            },
+            crate::RtpReceiveBinding {
+                repair_payload_type: None,
+                ..binding
+            },
+            crate::RtpReceiveBinding {
+                declared_repair_ssrc: Some(11),
+                ..binding
+            },
+            crate::RtpReceiveBinding {
+                repair_payload_type: Some(96),
+                ..binding
+            },
+        ] {
+            assert!(IndependentVideoSource::new(changed, 1280, 720).is_none());
+        }
+        let resolved = IndependentVideoSource::new(by_rid, 1280, 720).unwrap();
+        let other = IndependentVideoSource::new(
+            crate::RtpReceiveBinding {
+                declared_repair_ssrc: Some(34),
+                ..binding
+            },
+            1280,
+            720,
+        )
+        .unwrap();
+        let padding = |mut bytes: Vec<u8>| {
+            bytes[0] |= 0x20;
+            bytes.truncate(20);
+            bytes.extend_from_slice(&[0, 2]);
+            bytes
+        };
+        let mut empty = rid_packet(11, 4, Some(b'q'));
+        empty.pop();
+        let mut short = repair_packet(33, 53, 0, b'q');
+        short.truncate(22);
+        let mut attempts = Vec::new();
+        for (wire, index) in [
+            (rid_packet(11, 65535, Some(b'q')), Some(65535)),
+            (rid_packet(11, 1, Some(b'q')), Some(65537)),
+            (repair_packet(33, 50, 0, b'q'), Some(0x2_0032)),
+            (padding(repair_packet(33, 51, 0, b'q')), Some(51)),
+            (padding(rid_packet(11, 2, Some(b'q'))), Some(65538)),
+            (short, Some(53)),
+            (empty, Some(65540)),
+            (rid_packet(11, 5, Some(b'q')), None),
+            (rid_packet(11, 6, Some(b'q')), Some(65543)),
+        ] {
+            let proof = index.map(|index| RtpProtection {
+                bytes: wire.len() + 16,
+                index,
+                current_full_tag: true,
+            });
+            ingress.accept_rtp_observed(
+                now,
+                wire,
+                None,
+                proof,
+                Some(&mut |rtp: AuthenticatedRtp<'_>| {
+                    let primary = match rtp.wire_header().sequence {
+                        65535 => Some(65535),
+                        1 => Some(65537),
+                        2 => Some(65538),
+                        4 => Some(65540),
+                        _ => None,
+                    };
+                    assert_eq!(rtp.authenticated_primary_index(), primary);
+                    assert_eq!(
+                        other.receive(&rtp, now).err(),
+                        Some(VideoInputError::Binding)
+                    );
+                    assert_eq!(
+                        resolved.receive(&rtp, now).err(),
+                        Some(VideoInputError::Binding)
+                    );
+                    attempts.push(source.receive(&rtp, now).map(|input| {
+                        input.map(|p| {
+                            assert_eq!(
+                                p.payload,
+                                rtp.wire_payload()
+                                    .get(if rtp.is_repair { 2.. } else { 0.. })
+                                    .unwrap()
+                            );
+                            p.transmission
+                        })
+                    }));
+                }),
+            );
+        }
+        assert_eq!(
+            attempts,
+            [
+                Ok(Some(Transmission::Primary(65535))),
+                Ok(Some(Transmission::Primary(65537))),
+                Ok(Some(Transmission::Repair(0))),
+                Ok(None),
+                Ok(Some(Transmission::Padding(65538))),
+                Err(VideoInputError::Payload),
+                Err(VideoInputError::Payload),
+                Err(VideoInputError::Protection),
+                Err(VideoInputError::Protection),
+            ]
+        );
+    }
+
+    #[test]
+    fn independent_repair_follows_the_authenticated_rid_not_the_wire_sequence() {
+        use crate::{IndependentVideoSource, VideoInputError, rtp::RtpProtection};
+        use pulsebeam_core::media::independent::ingress::Transmission;
+
+        let now = Instant::now();
+        let mut ingress = rid_ingress(now);
+        let mut source = None;
+        let mut attempts = Vec::new();
+        let mut acknowledged = repair_packet(33, 53, 1, b'q');
+        acknowledged[0] = 0x80;
+        acknowledged.drain(12..20);
+        for wire in [
+            repair_packet(33, 49, 0, b'q'), // no primary yet
+            rid_packet(11, 65535, Some(b'q')),
+            rid_packet(22, 7, Some(b'h')),
+            repair_packet(33, 50, 0, b'q'),
+            repair_packet(33, 51, 1, b'h'), // another rank
+            repair_packet(34, 52, 1, b'q'), // replacement RTX
+            acknowledged,
+        ] {
+            let index = u64::from(u16::from_be_bytes([wire[2], wire[3]]));
+            let proof = RtpProtection {
+                bytes: wire.len() + 16,
+                index,
+                current_full_tag: true,
+            };
+            ingress.accept_rtp_observed(
+                now,
+                wire,
+                None,
+                Some(proof),
+                Some(&mut |packet: AuthenticatedRtp<'_>| {
+                    let input = source.get_or_insert_with(|| {
+                        IndependentVideoSource::new(packet.binding(), 1280, 720).unwrap()
+                    });
+                    let result = input.receive(&packet, now).map(|p| p.unwrap().transmission);
+                    attempts.push((packet.primary_ssrc, result));
+                }),
+            );
+        }
+        assert_eq!(
+            attempts,
+            [
+                (11, Ok(Transmission::Primary(65535))),
+                (22, Err(VideoInputError::Binding)),
+                (11, Ok(Transmission::Repair(0))),
+                (11, Ok(Transmission::Repair(1))),
+            ]
+        );
     }
 
     #[test]
@@ -1992,6 +2233,66 @@ mod tests {
             received_rids(&mut ingress),
             [(11, Some("q".into())), (22, Some("h".into()))]
         );
+    }
+
+    #[test]
+    fn unselected_alternative_cannot_claim_the_primary_or_repair_binding() {
+        let now = Instant::now();
+        let mut ingress = rid_ingress(now);
+        ingress.media.values_mut().next().unwrap().ssrc_repairs = Box::new([(33, 11)]);
+        ingress.accept_rtp(now, repair_packet(33, 49, 1, b'f'), None);
+        ingress.accept_rtp(now, rid_packet(11, 1, Some(b'f')), None);
+        assert!(ingress.encodings.is_empty());
+        ingress.accept_rtp(now, rid_packet(11, 1, Some(b'q')), None);
+        ingress.accept_rtp(now, repair_packet(33, 50, 2, b'f'), None);
+        assert!(ingress.repair_by_ssrc.is_empty());
+        assert_eq!(received_rids(&mut ingress), [(11, Some("q".into()))]);
+    }
+
+    #[test]
+    fn late_rid_discovery_cannot_displace_a_rank_or_redirect_its_repairs() {
+        let now = Instant::now();
+        for repair_first in [false, true] {
+            let mut ingress = rid_ingress(now);
+            ingress.accept_rtp(now, rid_packet(22, 100, None), None);
+            let first = if repair_first {
+                ingress.media.values_mut().next().unwrap().ssrc_repairs = Box::new([(33, 11)]);
+                repair_packet(33, 49, 1, b'q')
+            } else {
+                rid_packet(11, 1, Some(b'q'))
+            };
+            ingress.accept_rtp(now, first, None);
+            assert_eq!(
+                received_rids(&mut ingress),
+                [(22, None), (11, Some("q".into()))]
+            );
+            let mut observed = Vec::new();
+            for wire in [
+                rid_packet(22, 101, Some(b'q')),
+                repair_packet(33, 50, 2, b'q'),
+                rid_packet(22, 102, Some(b'h')),
+                rid_packet(11, 3, None),
+            ] {
+                ingress.accept_rtp_observed(
+                    now,
+                    wire,
+                    None,
+                    None,
+                    Some(&mut |packet: AuthenticatedRtp<'_>| {
+                        observed.push((packet.primary_ssrc, packet.rid.map(str::to_owned)));
+                    }),
+                );
+            }
+            assert_eq!(
+                observed,
+                [
+                    (11, Some("q".into())),
+                    (22, Some("h".into())),
+                    (11, Some("q".into()))
+                ]
+            );
+            assert_eq!(received_rids(&mut ingress), observed);
+        }
     }
 
     #[test]
@@ -2470,7 +2771,8 @@ mod tests {
     #[test]
     fn receive_runtime_bytes_cover_lazy_history_and_rid_until_terminal_retirement() {
         let now = Instant::now();
-        let mut ingress = rid_ingress(now);
+        let learned = "q".repeat(usize::from(u8::MAX));
+        let mut ingress = ingress_with_rids(now, &learned);
         let charge = runtime::bytes(&ingress.media[&0], false).unwrap();
         let facts = ingress.test_media_bytes();
         assert_eq!(ingress.runtime_bytes, facts);
@@ -2544,7 +2846,6 @@ mod tests {
         assert_eq!(ingress.encodings_by_media[&0].len(), 1);
         assert!(ingress.encoding_by_rid[&0].is_empty());
         // Receiver RID/loss backing is prepaid; queued copies have their own lifetime.
-        let learned = "q".repeat(usize::from(u8::MAX));
         let mut late = rid_packet(11, 20_000, None);
         late.truncate(12);
         late[0] = 0x90;
@@ -3057,6 +3358,63 @@ mod tests {
     }
 
     #[test]
+    fn fir_has_one_sequence_per_live_primary_and_commits_only_on_acceptance() {
+        use crate::WriteError;
+        use std::time::Duration;
+        let start = Instant::now();
+        let mut ingress = rid_ingress(start);
+        let reject = |_: &[u8]| panic!("unexpected FIR");
+        ingress.accept_rtp(start, rid_packet(11, 1, Some(b'q')), None);
+        assert_eq!(
+            ingress.request_full_intra(start, 11, reject),
+            Err(WriteError::UnknownEncoding)
+        );
+        let feedback = &mut ingress.media.get_mut(&0).unwrap().payloads[0].feedback;
+        feedback.fir = true;
+        feedback.pli = false;
+        assert_eq!(
+            ingress.keyframe_request(11),
+            Err(WriteError::UnknownEncoding)
+        );
+        assert_eq!(
+            ingress.request_full_intra(start, 12, reject),
+            Err(WriteError::UnknownEncoding)
+        );
+        ingress.accept_rtp(start, rid_packet(12, 1, Some(b'h')), None);
+        let check = |ssrc: u8, sequence| {
+            move |packet: &[u8]| {
+                assert!(packet.ends_with(&[
+                    0x84, 206, 0, 4, 0, 0, 0, 99, 0, 0, 0, 0, 0, 0, 0, ssrc, sequence, 0, 0, 0
+                ]));
+                Ok(())
+            }
+        };
+        assert_eq!(
+            ingress.request_full_intra(start, 11, |_| Err(WriteError::WouldBlock)),
+            Err(WriteError::WouldBlock)
+        );
+        assert!(!ingress.receiver_compound_queued);
+        for i in 0..=256u64 {
+            let at = start + Duration::from_secs(i);
+            ingress
+                .request_full_intra(at, 11, check(11, i as u8))
+                .unwrap();
+            assert_eq!(
+                ingress.request_full_intra(at + Duration::from_millis(999), 11, reject),
+                Err(WriteError::WouldBlock)
+            );
+            if i == 1 {
+                ingress.request_full_intra(at, 12, check(12, 0)).unwrap();
+            }
+        }
+        ingress.retire(11).unwrap();
+        assert_eq!(
+            ingress.request_full_intra(start + Duration::from_secs(300), 11, reject),
+            Err(WriteError::UnknownEncoding)
+        );
+    }
+
+    #[test]
     fn offered_primary_can_bootstrap_a_keyframe_without_discovering_an_encoding() {
         let facts = IngressMediaFacts {
             kind: crate::MediaKind::Video,
@@ -3068,6 +3426,7 @@ mod tests {
                     congestion: true,
                     nack: true,
                     pli: true,
+                    fir: false,
                 },
                 payload_type: 96,
                 clock_rate: 90_000,

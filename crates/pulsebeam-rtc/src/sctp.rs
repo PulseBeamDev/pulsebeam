@@ -140,6 +140,8 @@ pub(crate) struct Association {
     events: VecDeque<QueuedEvent>,
     lifecycles: BTreeMap<u64, usize>,
     next_lifecycle: u64,
+    pub(crate) incomplete_messages: u64,
+    pub(crate) unconfirmed_messages: u64,
     next_channel_lifetime: u64,
     resetting: BTreeMap<StreamId, ResetState>,
     ready_resets: BTreeSet<StreamId>,
@@ -257,6 +259,8 @@ impl Association {
             events: VecDeque::new(),
             lifecycles: BTreeMap::new(),
             next_lifecycle: 1,
+            incomplete_messages: 0,
+            unconfirmed_messages: 0,
             next_channel_lifetime: 1,
             resetting: BTreeMap::new(),
             ready_resets: BTreeSet::new(),
@@ -873,9 +877,15 @@ impl Association {
                     | SocketEvent::OnBufferedAmountLow(_)
                     | SocketEvent::OnTotalBufferedAmountLow()
                     | SocketEvent::OnLifecycleMessageFullySent(_)
-                    | SocketEvent::OnLifecycleMessageMaybeExpired(_)
-                    | SocketEvent::OnLifecycleMessageExpired(_)
                     | SocketEvent::OnLifecycleMessageDelivered(_) => {}
+                    // Only OnLifecycleEnd returns credit. A late SACK can
+                    // leave delivery uncertain even when all chunks arrived.
+                    SocketEvent::OnLifecycleMessageMaybeExpired(_) => {
+                        self.unconfirmed_messages = self.unconfirmed_messages.saturating_add(1);
+                    }
+                    SocketEvent::OnLifecycleMessageExpired(_) => {
+                        self.incomplete_messages = self.incomplete_messages.saturating_add(1);
+                    }
                     SocketEvent::OnStreamsResetFailed(streams) => {
                         for stream in streams {
                             self.fail_reset(stream);
@@ -2531,6 +2541,96 @@ mod tests {
         assert_eq!(pending.installation_state(installation), None);
         pending.abort();
         assert_eq!(pending.test_runtime_bytes(), 0);
+    }
+
+    #[test]
+    fn delayed_sacks_discard_an_unfinished_message_and_release_writer_credit() {
+        // Native maximum record: 65,536 bytes in 84 primaries with 24 bytes
+        // of framing per message. Use the same sizes with a plain RTP header.
+        let limits = ConnectionLimits {
+            max_buffered_data_bytes: 65_536 + 84 * 24,
+            ..ConnectionLimits::default()
+        };
+        let fragment = |tag| {
+            let size = if tag == 83 { 642 } else { 794 };
+            primary_packet(&vec![tag; size])
+        };
+        let (mut left, mut right, mut now) = connected_pair(limits, limits);
+        let sender = left.install(now, primary(2, Send)).unwrap();
+        let sibling = left.install(now, primary(3, Send)).unwrap();
+        let receiver = right.install(now, primary(2, Receive)).unwrap();
+        let other = right.install(now, primary(3, Receive)).unwrap();
+        drive(
+            &mut left,
+            &mut right,
+            &mut now,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+
+        let mut received = Vec::new();
+        for tag in 0..84 {
+            left.send_installed(now, sender, fragment(tag)).unwrap();
+        }
+        let healthy = primary_packet(b"healthy");
+        assert_eq!(
+            left.send_installed(now, sibling, healthy.clone()),
+            Err((WriteError::WouldBlock, healthy.clone()))
+        );
+        // Deliver every SCTP packet but defer SACKs until the sender's T3 timer.
+
+        while let Some(packet) = left.poll_packet() {
+            right.handle_input(now, &packet);
+        }
+        assert!(right.has_packet());
+        now = left.next_deadline().unwrap();
+        assert!(left.poll_event(now).is_none());
+        assert!(left.take_write_retry());
+        assert!(!left.take_write_retry());
+        left.send_installed(now, sibling, healthy.clone()).unwrap();
+        for _ in 0..100 {
+            drive(
+                &mut left,
+                &mut right,
+                &mut now,
+                &mut Vec::new(),
+                &mut received,
+            );
+            if left.buffered_payload_bytes() == 0 {
+                break;
+            }
+        }
+        assert_eq!(left.buffered_payload_bytes(), 0);
+        let mut tags = std::collections::BTreeSet::new();
+        let mut siblings = 0;
+        for event in received {
+            let Event::DataChannel(DataChannelEvent::Message {
+                installation,
+                message,
+                ..
+            }) = event
+            else {
+                panic!("unexpected channel transition")
+            };
+            if installation == other {
+                assert_eq!(message, healthy);
+                siblings += 1;
+            } else {
+                assert_eq!(installation, receiver);
+                let tag = *message.last().unwrap();
+                assert!(tag < 84);
+                assert_eq!(message, fragment(tag));
+                assert!(tags.insert(tag));
+            }
+        }
+        assert_eq!(siblings, 1);
+        assert_eq!(left.incomplete_messages, 1);
+        assert_eq!(tags.len() as u64 + left.incomplete_messages, 84);
+        assert!(left.unconfirmed_messages > 0);
+        assert_eq!(
+            (right.incomplete_messages, right.unconfirmed_messages),
+            (0, 0)
+        );
     }
 
     #[test]

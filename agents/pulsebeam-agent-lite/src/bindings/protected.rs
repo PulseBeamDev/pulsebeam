@@ -274,6 +274,69 @@ fn max_record_uses_protected_rtc_and_resumes_exactly_after_queue_pressure() {
     assert!(edge.rtp_receive_binding(instance.primary).is_none());
 }
 
+#[test]
+fn opaque_refresh_can_overtake_first_activation_but_not_cross_a_pause_or_retirement() {
+    let at = Instant::now();
+    let (mut client, mut edge, profiles) = pair(at);
+    let scope = MediaScope::new(1.try_into().unwrap());
+    let mut now = connect(&mut client, &mut edge, at, scope);
+    for primary in [401, 403, 405, 407] {
+        let instance = LiteRtpInstance {
+            require_descriptor: false,
+            mid: format!("data{primary}"),
+            primary,
+            repair: Some(primary + 1),
+            cname: "publisher".into(),
+        };
+        let mut binding = profiles
+            .binding(Direction::ClientToEdge, 4, &instance)
+            .unwrap();
+        bindings::install(&mut edge, Direction::EdgeToClient, binding.clone()).unwrap();
+        binding.encodings[0].active = false;
+        bindings::install(&mut client, Direction::ClientToEdge, binding).unwrap();
+    }
+    let drain = |client: &mut RtcConnection, edge: &mut RtcConnection, now| {
+        let mut events = Vec::new();
+        for _ in 0..3 {
+            pump(
+                client,
+                edge,
+                now,
+                scope,
+                |_| true,
+                |event| {
+                    if let Event::KeyframeRequested { ssrc, kind } = event {
+                        assert_eq!(kind, pulsebeam_rtc::PictureRequest::Pli);
+                        events.push(ssrc);
+                    }
+                },
+            );
+        }
+        events
+    };
+
+    // 403 has been live before. 405 will be retired, 407 will time out.
+    client.set_rtp_encoding_active(403, true).unwrap();
+    client.set_rtp_encoding_active(403, false).unwrap();
+    for _ in 0..2 {
+        now += Duration::from_millis(500);
+        for primary in [401, 403, 405, 407] {
+            edge.request_keyframe(primary).unwrap();
+        }
+        assert!(drain(&mut client, &mut edge, now).is_empty());
+    }
+    bindings::retire(&mut client, 405).unwrap();
+    for primary in [401, 403] {
+        client.set_rtp_encoding_active(primary, true).unwrap();
+    }
+    assert_eq!(drain(&mut client, &mut edge, now), [401]);
+    now += Duration::from_millis(4500);
+    client.set_rtp_encoding_active(407, true).unwrap();
+    assert!(drain(&mut client, &mut edge, now).is_empty());
+    edge.request_keyframe(403).unwrap();
+    assert_eq!(drain(&mut client, &mut edge, now), [403]);
+}
+
 fn connect(
     client: &mut RtcConnection,
     edge: &mut RtcConnection,

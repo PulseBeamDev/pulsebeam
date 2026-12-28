@@ -106,6 +106,7 @@ pub(crate) struct RepairRequest {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct KeyframeRequest {
+    pub(crate) received_at: Instant,
     pub(crate) media_ssrc: u32,
     pub(crate) fir: Option<(u32, u8)>,
 }
@@ -234,6 +235,7 @@ pub(crate) fn parse(
             }
             Some(FeedbackPacket::Pli(pli)) => {
                 keyframes.push(KeyframeRequest {
+                    received_at,
                     media_ssrc: pli.media_ssrc(),
                     fir: None,
                 });
@@ -241,6 +243,7 @@ pub(crate) fn parse(
             Some(FeedbackPacket::Fir(fir)) => {
                 for entry in fir.entries() {
                     keyframes.push(KeyframeRequest {
+                        received_at,
                         media_ssrc: entry.ssrc(),
                         fir: Some((fir.sender_ssrc(), entry.sequence_number())),
                     });
@@ -584,19 +587,23 @@ mod tests {
         ];
         let mut compound = pli.to_vec();
         compound.extend_from_slice(&fir);
-        let parsed = parse(&compound, at(), PathEpoch::from_value(1), None).unwrap();
+        let received_at = at();
+        let parsed = parse(&compound, received_at, PathEpoch::from_value(1), None).unwrap();
         assert_eq!(
             parsed.keyframes,
             [
                 KeyframeRequest {
+                    received_at,
                     media_ssrc: 7,
                     fir: None
                 },
                 KeyframeRequest {
+                    received_at,
                     media_ssrc: 7,
                     fir: Some((9, 255))
                 },
                 KeyframeRequest {
+                    received_at,
                     media_ssrc: 8,
                     fir: Some((9, 3))
                 },

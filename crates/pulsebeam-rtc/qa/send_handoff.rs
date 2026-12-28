@@ -194,6 +194,7 @@ fn transmit_commit_survives_local_loss_and_queue_discard() {
                 let prepared = &rtc.handoff.as_ref().unwrap().prepared;
                 assert_eq!(prepared.rtp.unwrap().index, FIRST);
                 assert_eq!(prepared.wire_len, transmit.payload.len());
+                rtc.discard_pending_rtp("audio").unwrap();
                 assert!(!rtc.resolve_handoff(id + 1, true), "wrong ID");
                 assert!(rtc.handoff_pending(id));
                 assert!(matches!(
@@ -233,13 +234,19 @@ fn transmit_commit_survives_local_loss_and_queue_discard() {
 enum Refusal {
     Adapter,
     ScopeDiscard,
+    MidDiscard,
     StalePath,
 }
 
 #[test]
 fn declined_or_cancelled_protection_gets_no_send_credit() {
     let scope = crate::MediaScope::new(NonZeroU128::MIN);
-    for refusal in [Refusal::Adapter, Refusal::ScopeDiscard, Refusal::StalePath] {
+    for refusal in [
+        Refusal::Adapter,
+        Refusal::ScopeDiscard,
+        Refusal::MidDiscard,
+        Refusal::StalePath,
+    ] {
         let (now, mut rtc) = local_send_owner();
         rtc.write_rtp_bounded(
             now,
@@ -276,6 +283,7 @@ fn declined_or_cancelled_protection_gets_no_send_credit() {
         match refusal {
             Refusal::Adapter => assert!(rtc.resolve_handoff(id, false)),
             Refusal::ScopeDiscard => rtc.discard_pending_rtp_scope(scope).unwrap(),
+            Refusal::MidDiscard => rtc.discard_pending_rtp(MID).unwrap(),
             Refusal::StalePath => {
                 rtc.transport.reselect_path_for_test().unwrap();
                 assert!(!rtc.handoff_pending(id));
@@ -351,6 +359,23 @@ fn submitted_primary_keeps_its_disposition_through_scope_retirement() {
                 accepted(before, FIRST, transmit.payload.len())
             );
             assert_committed_history_identity(&rtc, now, FIRST, transmit.payload.len());
+
+            // A submitted primary still gets send credit, but a replacement
+            // on this SSRC cannot revive its retired repair authorization.
+            let at = now + std::time::Duration::from_millis(20);
+            rtc.write_rtp(at, MID, packet(SECOND)).unwrap();
+            let Output::Transmit(next) = next_output(&mut rtc, at, false) else {
+                panic!("replacement did not resume after retirement");
+            };
+            assert_original(&rtc, &next, SECOND);
+            let ssrc = sender(&rtc).ssrc;
+            rtc.egress.request_repair(at, ssrc, u16::MAX);
+            rtc.egress.request_repair(at, ssrc, 0);
+            assert_eq!(
+                rtc.egress.test_retained_repair_pending(ssrc, u16::MAX),
+                Some(false)
+            );
+            assert_eq!(rtc.egress.test_retained_repair_pending(ssrc, 0), Some(true));
         } else {
             assert_eq!(accounting(&rtc), before);
         }

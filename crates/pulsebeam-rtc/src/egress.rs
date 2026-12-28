@@ -12,7 +12,7 @@ use std::{
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Event, MediaKind, MediaPayloadBitrate, RtpWrite, SenderStats, WriteError,
+    Event, MediaKind, MediaPayloadBitrate, PictureRequest, RtpWrite, SenderStats, WriteError,
     congestion::{
         Config, ControllerInput, EcnValidation, FeedbackSample, Readiness, SafeRtpEnvelope,
         ScreamController, UpdateError,
@@ -58,6 +58,7 @@ pub(crate) struct MediaEgress {
     runtime_bytes: usize,
     original_workspace: Vec<u8>,
     retained: BTreeMap<u64, BTreeMap<u16, RetainedPacket>>,
+    repair_scopes: BTreeMap<RepairScope, Retention>,
     // Each retained position is in exactly one index. Evicting a payload
     // transfers its existing expiry slot without extending the packet's life.
     retained_expiry: BTreeSet<(Instant, RetainedKey)>,
@@ -66,8 +67,11 @@ pub(crate) struct MediaEgress {
     retained_runtime_bytes: usize,
     repair_requests: BTreeMap<RepairRequest, RetainedKey>,
     next_repair_request: Option<u64>,
+    bundle_reduced_size: bool,
     next_twcc: u64,
     pending: Option<PendingTransmit>,
+    // One handoff at a time; poll_event precedes the next media preparation.
+    primary_loss: Option<(u64, crate::MediaScope, Option<u64>)>,
     last_send_attempt: Option<Instant>,
     scheduler: SenderScheduler,
     controller: ScreamController,
@@ -120,11 +124,13 @@ struct Sender {
     media_scope: Option<crate::MediaScope>,
     scope_retired: bool,
     highest_sequence: Option<u64>,
+    highest_issued: Option<u64>,
     highest_sender_report: Option<u64>,
     queue: VecDeque<QueuedMedia>,
     queued_payload_bytes: usize,
     requested_repairs: BTreeMap<u64, RepairRequest>,
-    keyframe_scope: Option<RefreshScope>,
+    refresh: PendingRefresh,
+    refresh_window: RefreshWindow,
     reported_sequence: Option<u32>,
     pending_report: Option<(Instant, u32)>,
     fir_sequences: BTreeMap<u32, u8>,
@@ -146,17 +152,38 @@ impl Sender {
 
     fn allows_refresh(&self, request: &crate::rtcp::KeyframeRequest) -> bool {
         if request.fir.is_some() {
-            self.facts.fir
-        } else {
-            self.facts.pli
+            return self.live() && self.facts.fir;
         }
+        self.facts.pli
+            && !self.scope_retired
+            && match self.refresh_window {
+                RefreshWindow::Live | RefreshWindow::Entry(_) => self.active,
+                RefreshWindow::Initial(since) => request.received_at >= since,
+                RefreshWindow::LiveAfter(at) => self.active && request.received_at > at,
+            }
     }
 }
 
-#[derive(Clone, Copy)]
+enum RefreshWindow {
+    Live,
+    // An opaque PLI may overtake the control reply activating its sender.
+    Initial(Instant),
+    // On first issue or resume, fence requests still in the receive queue.
+    LiveAfter(Instant),
+    // First committed primary of the current independent decoder chain.
+    Entry(Instant),
+}
+
+#[derive(Default)]
+struct PendingRefresh {
+    pli: Option<RefreshScope>,
+    fir: Option<RefreshScope>,
+}
+
 enum RefreshScope {
+    Initial(Instant),
     Ssrc,
-    Scoped(crate::MediaScope, crate::PictureFeedback),
+    Scoped(crate::MediaScope, u64),
 }
 
 #[derive(Clone, Copy)]
@@ -212,12 +239,27 @@ impl PreparedRtp<'_> {
             self.index,
             self.reservation,
             self.policy.replace_queued,
+            BatchStart::Regular,
             std::iter::once((self.packet, self.policy, self.layout, self.transport)),
         );
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BatchStart {
+    Regular,
+    DecoderEntry,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnitBoundary {
+    Start(BatchStart),
+    Continuation,
+    Discard,
+}
+
 struct QueuedMedia {
+    boundary: UnitBoundary,
     enqueued_at: Duration,
     media: RtpWrite,
     layout: MediaLayout,
@@ -256,6 +298,20 @@ impl RepairMiss {
     pub fn expires(self) -> Instant {
         self.expires
     }
+}
+
+// Retiring a branch must not walk every cached packet. One fence lives
+// exactly as long as its last retained payload or repair mapping.
+type RepairScope = (std::num::NonZeroU128, Option<std::num::NonZeroU64>);
+
+fn repair_scope(scope: crate::MediaScope) -> RepairScope {
+    (scope.owner(), scope.provenance())
+}
+
+#[derive(Default)]
+struct Retention {
+    packets: usize,
+    retired: bool,
 }
 
 struct RetainedPacket {
@@ -325,6 +381,7 @@ impl MediaEgress {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         facts: Box<[EgressSenderFacts]>,
+        bundle_reduced_size: bool,
         randomness: &[u8; 32],
         max_payload_bytes: usize,
         max_retransmission_bytes: usize,
@@ -355,11 +412,13 @@ impl MediaEgress {
                         media_scope: None,
                         scope_retired: false,
                         highest_sequence: None,
+                        highest_issued: None,
                         highest_sender_report: None,
                         queue: VecDeque::new(),
                         queued_payload_bytes: 0,
                         requested_repairs: BTreeMap::new(),
-                        keyframe_scope: None,
+                        refresh: PendingRefresh::default(),
+                        refresh_window: RefreshWindow::Live,
                         reported_sequence: None,
                         pending_report: None,
                         fir_sequences: BTreeMap::new(),
@@ -422,6 +481,7 @@ impl MediaEgress {
             max_runtime_bytes,
             runtime_bytes,
             retained: BTreeMap::new(),
+            repair_scopes: BTreeMap::new(),
             retained_expiry: BTreeSet::new(),
             mapping_expiry: BTreeSet::new(),
             retained_bytes: 0,
@@ -429,8 +489,10 @@ impl MediaEgress {
             original_workspace: Vec::new(),
             repair_requests: BTreeMap::new(),
             next_repair_request: Some(0),
+            bundle_reduced_size,
             next_twcc: u64::from(u16::from_be_bytes([twcc_seed[0], twcc_seed[1]])),
             pending: None,
+            primary_loss: None,
             last_send_attempt: None,
             scheduler: SenderScheduler::default(),
             controller: ScreamController::new(Config::default())
@@ -497,7 +559,7 @@ impl MediaEgress {
     ) -> Option<[u32; 2]> {
         let sender = self.sender_description(mid, primary)?;
         ((!answer_only || sender.declared_in_answer)
-            && sender.facts.kind == MediaKind::Video
+            && sender.facts.profile.kind() == MediaKind::Video
             && sender.facts.retransmission_payload_type.is_some()
             && sender.rid.is_none()
             && sender.ssrc != sender.rtx_ssrc)
@@ -533,6 +595,10 @@ impl MediaEgress {
         (sender.facts.mid.as_ref() == mid).then_some(sender)
     }
 
+    pub(crate) fn profile(&self, mid: &str, primary: Option<u32>) -> Option<crate::CodecProfile> {
+        Some(self.sender_description(mid, primary)?.facts.profile)
+    }
+
     pub(crate) fn extension_form(
         &self,
         mid: &str,
@@ -546,6 +612,17 @@ impl MediaEgress {
         media_extension_id(self.sender_description(mid, primary)?, uri)
     }
 
+    pub(crate) fn idle_primary(&self, mid: &str, primary: u32) -> Result<(), WriteError> {
+        let sender = self
+            .sender_description(mid, Some(primary))
+            .filter(|sender| sender.active)
+            .ok_or(WriteError::UnknownStream)?;
+        if !sender.queue.is_empty() {
+            return Err(WriteError::WouldBlock);
+        }
+        Ok(())
+    }
+
     pub(crate) fn progress(
         &self,
         mid: &str,
@@ -555,6 +632,7 @@ impl MediaEgress {
         Some(crate::RtpEgressProgress {
             sender: sender.facts.id,
             primary: sender.highest_sequence,
+            issued: sender.highest_issued,
             sender_report: sender.highest_sender_report,
         })
     }
@@ -566,6 +644,23 @@ impl MediaEgress {
         media: &RtpWrite,
         emit_mid: bool,
     ) -> Result<(usize, Option<usize>), WriteError> {
+        self.rtp_sizes(
+            mid,
+            primary,
+            media.payload.len(),
+            &media.extensions,
+            emit_mid,
+        )
+    }
+
+    pub(crate) fn rtp_sizes(
+        &self,
+        mid: &str,
+        primary: Option<u32>,
+        payload: usize,
+        extensions: &[crate::RtpExtension],
+        emit_mid: bool,
+    ) -> Result<(usize, Option<usize>), WriteError> {
         let sender = self
             .senders
             .get(
@@ -574,17 +669,17 @@ impl MediaEgress {
                     .ok_or(WriteError::UnknownStream)?,
             )
             .ok_or(WriteError::UnknownStream)?;
-        let original = layout::original(sender, media, emit_mid).ok_or(WriteError::InvalidRtp)?;
-        let repair = if sender.facts.retransmission_payload_type.is_some() {
-            Some(
-                layout::repair(sender, media, emit_mid)
-                    .ok_or(WriteError::InvalidRtp)?
-                    .wire_bytes(),
-            )
-        } else {
-            None
+        let bytes = |repair| {
+            layout::packet(sender, payload, extensions, emit_mid, repair)
+                .map(layout::PacketLayout::wire_bytes)
+                .ok_or(WriteError::InvalidRtp)
         };
-        Ok((original.wire_bytes(), repair))
+        let repair = sender
+            .facts
+            .retransmission_payload_type
+            .map(|_| bytes(true))
+            .transpose()?;
+        Ok((bytes(false)?, repair))
     }
 
     #[cfg(test)]
@@ -655,6 +750,7 @@ impl MediaEgress {
         at: Instant,
         mid: &str,
         primary: Option<u32>,
+        start: BatchStart,
         mut writes: Vec<(RtpWrite, crate::BoundedRtp, MediaLayout, usize)>,
     ) -> Result<(), WriteError> {
         let replace = writes
@@ -668,7 +764,7 @@ impl MediaEgress {
             *transport = self.measure_media(index, packet, *layout, &mut cost)?;
         }
         let reservation = self.fund_media(index, &cost)?;
-        self.commit_media(at, index, reservation, replace, writes);
+        self.commit_media(at, index, reservation, replace, start, writes);
         Ok(())
     }
 
@@ -678,11 +774,13 @@ impl MediaEgress {
         primary: Option<u32>,
         replace: bool,
     ) -> Result<u64, WriteError> {
-        if replace && self.pending.is_some() {
+        let index = self
+            .active_sender(mid, primary)
+            .ok_or(WriteError::UnknownStream)?;
+        if replace && self.pending_primary() == Some(index) {
             return Err(WriteError::WouldBlock);
         }
-        self.active_sender(mid, primary)
-            .ok_or(WriteError::UnknownStream)
+        Ok(index)
     }
 
     fn measure_media(
@@ -748,10 +846,12 @@ impl MediaEgress {
         index: u64,
         reservation: runtime::MediaReservation,
         replace: bool,
+        start: BatchStart,
         writes: impl IntoIterator<Item = (RtpWrite, crate::BoundedRtp, MediaLayout, usize)>,
     ) {
         self.commit_reservation(index, reservation);
         if replace {
+            self.primary_loss.take_if(|(key, ..)| *key == index);
             while self.pop_head(index).is_some() {}
         }
         let enqueued_at = self.queue_time_at(at);
@@ -760,7 +860,8 @@ impl MediaEgress {
             reason = "fund_media reserved this sender synchronously"
         )]
         let state = self.senders.get_mut(&index).expect("reserved sender");
-        for (media, policy, layout, transport_estimate) in writes {
+        for (offset, (media, policy, layout, transport_estimate)) in writes.into_iter().enumerate()
+        {
             let payload_bytes = media.payload.len();
             self.offered_bytes = self.offered_bytes.saturating_add(payload_bytes as u64);
             self.queued_payload_bytes += payload_bytes;
@@ -772,6 +873,11 @@ impl MediaEgress {
                 .saturating_add(enqueued_at.as_nanos());
             self.eligible.entry(index).or_insert(transport_estimate);
             state.queue.push_back(QueuedMedia {
+                boundary: if offset == 0 {
+                    UnitBoundary::Start(start)
+                } else {
+                    UnitBoundary::Continuation
+                },
                 enqueued_at,
                 media,
                 layout,
@@ -788,36 +894,74 @@ impl MediaEgress {
         self.desired_bitrate = bitrate.map_or(0, MediaPayloadBitrate::as_bps);
     }
 
+    fn pending_primary(&self) -> Option<u64> {
+        let PendingTransmit::Original { sender, .. } = self.pending.as_ref()? else {
+            return None;
+        };
+        Some(*sender)
+    }
+
+    pub(crate) fn pending_primary_mid(&self) -> Option<&str> {
+        Some(&self.senders.get(&self.pending_primary()?)?.facts.mid)
+    }
+
+    pub(crate) fn pending_sender_paused(&self) -> bool {
+        self.pending
+            .as_ref()
+            .and_then(|pending| self.senders.get(&pending.sender()))
+            .is_some_and(|sender| !sender.active)
+    }
+
+    fn discard_unsent(&mut self, index: u64) {
+        // A submitted primary still needs its head for the writer receipt.
+        let keep = usize::from(self.pending_primary() == Some(index));
+        let Some(state) = self.senders.get_mut(&index) else {
+            return;
+        };
+        for queued in state.queue.drain(keep..) {
+            state.queued_payload_bytes = state
+                .queued_payload_bytes
+                .saturating_sub(queued.payload_bytes);
+            Self::debit_queue(
+                &queued,
+                &mut self.runtime_bytes,
+                &mut self.queue_enqueued_time_sum,
+                &mut self.queued_packets,
+                &mut self.queued_payload_bytes,
+                &mut self.queued_transport_bytes,
+            );
+        }
+        if state.queue.is_empty() {
+            self.eligible.remove(&index);
+        }
+    }
+
     pub(crate) fn discard_pending(&mut self, mid: &str) -> Result<(), WriteError> {
-        if self.pending.is_some() {
-            return Err(WriteError::InvalidState);
-        }
-        let indexes: Vec<_> = self
-            .by_mid
-            .get(mid)
-            .into_iter()
-            .flatten()
-            .copied()
-            .collect();
-        if indexes.is_empty() {
-            return Err(WriteError::UnknownStream);
-        }
+        let indexes = self.by_mid.get(mid).ok_or(WriteError::UnknownStream)?;
+        let indexes: Vec<_> = indexes.iter().copied().collect();
         for index in indexes {
-            while self.pop_head(index).is_some() {}
+            self.discard_unsent(index);
         }
         self.refresh_pacer_queue(self.queue_time_updated_at);
         Ok(())
     }
 
     pub(crate) fn retire_scope(&mut self, scope: crate::MediaScope) {
+        self.primary_loss
+            .take_if(|(_, lost, _)| scope.includes(*lost));
         self.discard_pending_scope(scope);
+        let first = repair_scope(scope);
+        let last = (first.0, first.1.or(Some(std::num::NonZeroU64::MAX)));
+        for (_, retention) in self.repair_scopes.range_mut(first..=last) {
+            retention.retired = true;
+        }
         for (&key, sender) in &mut self.senders {
             if sender
                 .media_scope
                 .is_some_and(|current| scope.includes(current))
             {
                 sender.scope_retired = true;
-                sender.keyframe_scope = None;
+                sender.refresh = PendingRefresh::default();
                 self.keyframe_ready.remove(&key);
                 self.rtcp_senders.remove(&key);
                 self.padding_senders.remove(&key);
@@ -826,21 +970,38 @@ impl MediaEgress {
     }
 
     pub(crate) fn pending_primary_scope(&self) -> Option<crate::MediaScope> {
-        let PendingTransmit::Original { sender, .. } = self.pending.as_ref()? else {
-            return None;
-        };
-        self.senders.get(sender)?.queue.front()?.scope
+        self.senders
+            .get(&self.pending_primary()?)?
+            .queue
+            .front()?
+            .scope
     }
 
     pub(crate) fn discard_pending_scope(&mut self, scope: crate::MediaScope) {
+        let pending = self.pending_primary();
         for (&index, state) in &mut self.senders {
             let before = state.queue.len();
-            // An issued primary still owns its queue head until writer settlement.
-            let mut issued = matches!(&self.pending, Some(PendingTransmit::Original { sender, .. }) if *sender == index);
-            state.queue.retain(|queued| {
-                if std::mem::take(&mut issued)
-                    || queued.scope.is_none_or(|queued| !scope.includes(queued))
+            // A unit can span several parents. Removing just the matching
+            // fragments would leave an unsendable prefix or tail.
+            let mut issued = pending == Some(index);
+            for unit in state
+                .queue
+                .make_contiguous()
+                .chunk_by_mut(|_, next| next.boundary == UnitBoundary::Continuation)
+            {
+                let protected = usize::from(std::mem::take(&mut issued));
+                if unit
+                    .iter()
+                    .any(|q| q.scope.is_some_and(|s| scope.includes(s)))
                 {
+                    // The issued head belongs to the writer until settlement.
+                    for queued in unit.iter_mut().skip(protected) {
+                        queued.boundary = UnitBoundary::Discard;
+                    }
+                }
+            }
+            state.queue.retain(|queued| {
+                if queued.boundary != UnitBoundary::Discard {
                     return true;
                 }
                 Self::debit_queue(
@@ -901,7 +1062,7 @@ impl MediaEgress {
             }
             if let Some(key) = self.primary_key(encoding.primary) {
                 let sender = self.senders.get(&key).ok_or(Error::ConnectionState)?;
-                let mut facts = physical.egress_facts(sender.facts.id);
+                let mut facts = physical.egress_facts(sender.facts.id)?;
                 // Typed adoption cannot renegotiate an established SDP wire form.
                 if physical
                     .binding
@@ -933,7 +1094,7 @@ impl MediaEgress {
             let key = update.next_sender.ok_or(Error::Capacity)?;
             let id = crate::id::SenderId::new(key).ok_or(Error::Capacity)?;
             update.next_sender = key.checked_add(1);
-            let facts = physical.egress_facts(id);
+            let facts = physical.egress_facts(id)?;
             let (_, fallback_repair, rtx_sequence) = sender_rtp_identity(randomness, id);
             update.new_senders.insert(
                 key,
@@ -955,11 +1116,13 @@ impl MediaEgress {
                     media_scope: None,
                     scope_retired: false,
                     highest_sequence: None,
+                    highest_issued: None,
                     highest_sender_report: None,
                     queue: VecDeque::new(),
                     queued_payload_bytes: 0,
                     requested_repairs: BTreeMap::new(),
-                    keyframe_scope: None,
+                    refresh: PendingRefresh::default(),
+                    refresh_window: RefreshWindow::Live,
                     reported_sequence: None,
                     pending_report: None,
                     fir_sequences: BTreeMap::new(),
@@ -985,15 +1148,6 @@ impl MediaEgress {
             );
         }
         update.removed.retain(|key| !update.adopted.contains(key));
-        // Leave unrelated offers untouched. Exact retirement cancels an offer
-        // from the retired sender only after the configuration commits.
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| !update.removed.contains(&pending.sender()))
-        {
-            return Err(Error::ConnectionState);
-        }
         for key in &update.removed {
             update.active.remove(key);
         }
@@ -1023,25 +1177,40 @@ impl MediaEgress {
         &mut self,
         primary: u32,
         active: bool,
+        at: Instant,
     ) -> Result<(), crate::RtpConfigurationError> {
         let key = self
             .primary_key(primary)
             .ok_or(crate::RtpConfigurationError::ConnectionState)?;
-        self.set_sender_active(key, active);
+        self.set_sender_active(key, active, at);
         Ok(())
     }
 
-    fn set_sender_active(&mut self, key: u64, active: bool) {
+    fn set_sender_active(&mut self, key: u64, active: bool, at: Instant) {
         let Some(sender) = self.senders.get_mut(&key) else {
             return;
         };
+        if !sender.active && matches!(sender.refresh_window, RefreshWindow::Initial(_)) {
+            if !active {
+                return;
+            }
+            if sender.refresh.pli.is_some() {
+                self.keyframe_ready.insert(key);
+            }
+        } else if sender.active != active && sender.facts.profile == crate::CodecProfile::Opaque {
+            sender.refresh_window = RefreshWindow::LiveAfter(at);
+        }
         sender.active = active;
         if !active {
-            sender.keyframe_scope = None;
+            sender.refresh = PendingRefresh::default();
             self.keyframe_ready.remove(&key);
             self.rtcp_senders.remove(&key);
             self.padding_senders.remove(&key);
-            self.cancel_sender_work(key);
+            if self.pending_primary() == Some(key) {
+                self.discard_unsent(key);
+            } else {
+                self.cancel_sender_work(key);
+            }
         } else if !sender.scope_retired {
             if sender.canonical_offset.is_some() {
                 self.rtcp_senders.insert(key);
@@ -1052,8 +1221,8 @@ impl MediaEgress {
         }
     }
 
-    /// Returns whether an offered transmit was canceled by sender retirement.
-    pub(crate) fn commit_configuration(&mut self, update: EgressUpdate) -> bool {
+    /// Returns whether retirement detached the pending transmit from its sender.
+    pub(crate) fn commit_configuration(&mut self, update: EgressUpdate, at: Instant) -> bool {
         let cancel_pending = self
             .pending
             .as_ref()
@@ -1061,15 +1230,23 @@ impl MediaEgress {
         for key in update.removed {
             self.retire_sender(key);
         }
+        // Pausing can release queued bytes from the staged reservation.
+        self.commit_retirement(update.retirement);
         for (&key, &active) in &update.active {
             if let Some(sender) = self.senders.get_mut(&key)
                 && update.adopted.contains(&key)
             {
                 sender.bootstrap = false;
             }
-            self.set_sender_active(key, active);
+            self.set_sender_active(key, active, at);
         }
-        for (key, sender) in update.new_senders {
+        for (key, mut sender) in update.new_senders {
+            if !sender.active
+                && sender.facts.profile == crate::CodecProfile::Opaque
+                && sender.facts.pli
+            {
+                sender.refresh_window = RefreshWindow::Initial(at);
+            }
             self.by_mid
                 .entry(sender.facts.mid.clone())
                 .or_default()
@@ -1083,9 +1260,8 @@ impl MediaEgress {
             }
             self.senders.insert(key, sender);
         }
-        self.commit_retirement(update.retirement);
         if cancel_pending {
-            self.reject_protected(self.queue_time_updated_at);
+            self.reject_protected(self.queue_time_updated_at, false);
         }
         if self.senders.is_empty() {
             self.runtime_bytes = self
@@ -1099,6 +1275,7 @@ impl MediaEgress {
     }
 
     fn retire_sender(&mut self, key: u64) {
+        self.primary_loss.take_if(|(sender, ..)| *sender == key);
         let Some(sender) = self.senders.remove(&key) else {
             return;
         };
@@ -1147,6 +1324,12 @@ impl MediaEgress {
             // A paused job already owns the cleanup reservation and will also
             // reclaim this terminal sender's cache without a second allocation.
             debug_assert!(sender.queue.is_empty() && sender.requested_repairs.is_empty());
+        }
+    }
+
+    fn finish_paused_primary(&mut self, key: u64) {
+        if self.senders.get(&key).is_some_and(|sender| !sender.active) {
+            self.cancel_sender_work(key);
         }
     }
 
@@ -1324,7 +1507,9 @@ impl MediaEgress {
             .repair
             .retain(|request| sender(request.media_ssrc).is_some_and(|s| s.facts.nack));
         packet.keyframes.retain(|request| {
-            sender(request.media_ssrc).is_some_and(|s| s.allows_refresh(request))
+            self.primary_key(request.media_ssrc)
+                .and_then(|key| self.senders.get(&key))
+                .is_some_and(|s| (!reduced || s.reduced_size()) && s.allows_refresh(request))
         });
         packet
             .receipts
@@ -1341,7 +1526,8 @@ impl MediaEgress {
                 // TWCC addresses the transport sequence space, not one encoding.
                 FeedbackReport::Twcc { .. } => {
                     let mut live = self.senders.values().filter(|s| s.live()).peekable();
-                    live.peek().is_some() && (!reduced || live.all(Sender::reduced_size))
+                    live.peek().is_some()
+                        && (!reduced || self.bundle_reduced_size || live.all(Sender::reduced_size))
                 }
             });
     }
@@ -1353,10 +1539,20 @@ impl MediaEgress {
         let Some(sender) = self
             .senders
             .get_mut(&key)
-            .filter(|s| s.live() && s.allows_refresh(&request))
+            .filter(|s| s.allows_refresh(&request))
         else {
             return;
         };
+        if request.fir.is_none() && matches!(sender.refresh_window, RefreshWindow::Initial(_)) {
+            sender
+                .refresh
+                .pli
+                .get_or_insert(RefreshScope::Initial(request.received_at));
+            if sender.active {
+                self.keyframe_ready.insert(key);
+            }
+            return;
+        }
         if let Some((requester, sequence)) = request.fir {
             if let Some(previous) = sender.fir_sequences.get_mut(&requester) {
                 let distance = sequence.wrapping_sub(*previous);
@@ -1378,21 +1574,36 @@ impl MediaEgress {
                 self.runtime_bytes = total;
             }
         }
-        sender.keyframe_scope = Some(sender.media_scope.map_or(RefreshScope::Ssrc, |scope| {
-            use crate::PictureFeedback::{Both, Fir, Pli};
-            let scope = scope.installation();
-            let received = if request.fir.is_some() { Fir } else { Pli };
-            let feedback = match sender.keyframe_scope {
-                Some(RefreshScope::Scoped(previous, pending))
-                    if previous == scope && pending != received =>
-                {
-                    Both
-                }
-                _ => received,
-            };
-            RefreshScope::Scoped(scope, feedback)
-        }));
+        // A report can wait in the receive queue across a splice. Consume
+        // its FIR sequence first so a retry cannot target the new chain.
+        if let RefreshWindow::Entry(at) = sender.refresh_window
+            && request.received_at < at
+        {
+            return;
+        }
+        let pending = if request.fir.is_some() {
+            &mut sender.refresh.fir
+        } else {
+            &mut sender.refresh.pli
+        };
+        *pending = Some(match sender.media_scope {
+            None => RefreshScope::Ssrc,
+            Some(scope) => {
+                let Some(primary) = sender.highest_sequence else {
+                    return;
+                };
+                RefreshScope::Scoped(scope.installation(), primary)
+            }
+        });
         self.keyframe_ready.insert(key);
+    }
+
+    fn repair_live(&self, packet: &RetainedPacket) -> bool {
+        packet.scope.is_none_or(|scope| {
+            self.repair_scopes
+                .get(&repair_scope(scope))
+                .is_some_and(|r| !r.retired)
+        })
     }
 
     pub(crate) fn request_repair(
@@ -1411,7 +1622,10 @@ impl MediaEgress {
             sender,
             index: packet.index,
         };
-        if at >= packet.expires || state.requested_repairs.contains_key(&key.index) {
+        if at >= packet.expires
+            || !self.repair_live(packet)
+            || state.requested_repairs.contains_key(&key.index)
+        {
             return None;
         }
         if packet.missing.is_some() {
@@ -1456,7 +1670,8 @@ impl MediaEgress {
             .filter(|state| state.live() && state.facts.nack)?
             .ssrc;
         let retained = self.retained_packet(key)?;
-        if retained.scope != Some(miss.scope)
+        if !self.repair_live(retained)
+            || retained.scope != Some(miss.scope)
             || retained.expires != miss.expires
             || at >= retained.expires
             || usize::from(retained.missing?.get()) != payload.len()
@@ -1523,18 +1738,43 @@ impl MediaEgress {
         self.report_ready.insert(key);
     }
 
-    pub(crate) fn poll_event(&mut self) -> Option<Event> {
+    pub(crate) fn poll_event(&mut self, at: Instant) -> Option<Event> {
+        if let Some((_, scope, refused_continuation)) = self.primary_loss.take() {
+            return Some(Event::ScopedPrimaryLost {
+                scope,
+                refused_continuation,
+            });
+        }
         if let Some(estimate) = self.estimate_changed.take() {
             return Some(Event::BandwidthEstimate(estimate));
         }
         if let Some(key) = self.keyframe_ready.pop_first() {
             let sender = self.senders.get_mut(&key)?;
-            return match sender.keyframe_scope.take()? {
-                RefreshScope::Ssrc => Some(Event::KeyframeRequested { ssrc: sender.ssrc }),
-                RefreshScope::Scoped(scope, feedback) => {
-                    Some(Event::ScopedKeyframeRequested { scope, feedback })
+            let (kind, target) = if let Some(pli) = sender.refresh.pli.take() {
+                if sender.refresh.fir.is_some() {
+                    self.keyframe_ready.insert(key);
                 }
+                (PictureRequest::Pli, pli)
+            } else {
+                (PictureRequest::Fir, sender.refresh.fir.take()?)
             };
+            return Some(match target {
+                RefreshScope::Initial(arrival)
+                    if at.saturating_duration_since(arrival) >= Duration::from_secs(5)
+                        || sender.highest_issued.is_some() =>
+                {
+                    return None;
+                }
+                RefreshScope::Initial(_) | RefreshScope::Ssrc => Event::KeyframeRequested {
+                    ssrc: sender.ssrc,
+                    kind,
+                },
+                RefreshScope::Scoped(scope, last_primary) => Event::ScopedKeyframeRequested {
+                    scope,
+                    last_primary,
+                    kind,
+                },
+            });
         }
         let key = self.report_ready.pop_first()?;
         let sender = self.senders.get_mut(&key)?;
@@ -1553,6 +1793,7 @@ impl MediaEgress {
     }
 
     pub(crate) fn begin_shutdown(&mut self) {
+        self.primary_loss = None;
         for sender in self.senders.values_mut() {
             for queued in sender.queue.drain(..) {
                 self.runtime_bytes = self
@@ -1592,6 +1833,7 @@ impl MediaEgress {
         self.release_idle_retirement();
         self.eligible.clear();
         self.retained.clear();
+        self.repair_scopes.clear();
         self.retained_expiry.clear();
         self.mapping_expiry.clear();
         self.retained_bytes = 0;
@@ -1639,6 +1881,18 @@ impl MediaEgress {
         )
     }
 
+    fn begin_send(&mut self, at: Instant, bytes_in_flight: u64) -> bool {
+        self.last_send_attempt = Some(at);
+        let now = at.saturating_duration_since(self.controller_origin);
+        if self.controller.ready(now, bytes_in_flight, 1) == Readiness::Ready {
+            return true;
+        }
+        // Advancing debt can reopen the burst window at this very tick.
+        // The attempted-send fence suppresses another wake at the same time.
+        self.controller.process_idle(now);
+        self.controller.ready(now, bytes_in_flight, 1) == Readiness::Ready
+    }
+
     pub(crate) fn prepare_one(
         &mut self,
         at: Instant,
@@ -1661,10 +1915,7 @@ impl MediaEgress {
         {
             return result;
         }
-        self.last_send_attempt = Some(at);
-        let now = at.saturating_duration_since(self.controller_origin);
-        if self.controller.ready(now, bytes_in_flight, 1) != Readiness::Ready {
-            self.controller.process_idle(now);
+        if !self.begin_send(at, bytes_in_flight) {
             return PrepareResult::Blocked;
         }
         if let Some(envelope) = self.envelope
@@ -1689,8 +1940,14 @@ impl MediaEgress {
         let Some(queued) = sender.queue.front() else {
             return PrepareResult::Fatal;
         };
-        if !queued.layout.matches_path(transport) {
-            self.pop_head(sender_index);
+        if !queued.layout.matches_path(transport)
+            || queued
+                .scope
+                .and_then(crate::MediaScope::expires)
+                .is_some_and(|expires| at >= expires)
+        {
+            self.abandon_unit(sender_index, false);
+            self.refresh_pacer_queue(at);
             return PrepareResult::Blocked;
         }
         let media = &queued.media;
@@ -1734,6 +1991,16 @@ impl MediaEgress {
             admission,
         ) {
             Ok(()) => {
+                // A refused handoff still consumes the protected index, but
+                // cannot advance sender reports or authorize retransmission.
+                let Some(sender) = self.senders.get_mut(&sender_index) else {
+                    return PrepareResult::Fatal;
+                };
+                // A queued cold PLI cannot refer to this or any later primary.
+                if matches!(sender.refresh_window, RefreshWindow::Initial(_)) {
+                    sender.refresh_window = RefreshWindow::LiveAfter(at);
+                }
+                sender.highest_issued = sender.highest_issued.max(Some(index));
                 self.pending = Some(PendingTransmit::Original {
                     sender: sender_index,
                     sequence,
@@ -1840,6 +2107,26 @@ impl MediaEgress {
         prepared.rtp == Some(expected)
     }
 
+    pub(crate) fn commit_wire(
+        &mut self,
+        at: Instant,
+        prepared: &PreparedTransmit,
+        post_send_flight: u64,
+    ) {
+        if let Some(rtp) = prepared.rtp {
+            self.controller.commit_send(
+                at.saturating_duration_since(self.controller_origin),
+                prepared.wire_len,
+                post_send_flight,
+                rtp.service == RtpService::Padding,
+            );
+            self.rtp_bytes_in_flight = post_send_flight;
+            if rtp.twcc_sequence.is_some() {
+                self.next_twcc = self.next_twcc.saturating_add(1);
+            }
+        }
+    }
+
     pub(crate) fn commit(
         &mut self,
         at: Instant,
@@ -1849,20 +2136,11 @@ impl MediaEgress {
         let Some(pending) = self.pending.take() else {
             return;
         };
-        if !matches!(pending, PendingTransmit::Control { .. }) {
-            self.controller.commit_send(
-                at.saturating_duration_since(self.controller_origin),
-                prepared.wire_len,
-                post_send_flight,
-                matches!(pending, PendingTransmit::Padding { .. }),
-            );
-            self.rtp_bytes_in_flight = post_send_flight;
-        }
+        self.commit_wire(at, prepared, post_send_flight);
         match pending {
             PendingTransmit::Original {
                 sender,
                 timestamp,
-                twcc,
                 packet,
                 ..
             } => {
@@ -1874,13 +2152,19 @@ impl MediaEgress {
                     self.recycle_original(packet);
                     return;
                 };
-                if queued.clock.is_some() {
+                if state.active && queued.clock.is_some() {
                     self.rtcp_senders.insert(sender);
                 } else {
                     self.rtcp_senders.remove(&sender);
                 }
-                if state.scope_retired && state.facts.retransmission_payload_type.is_some() {
+                if state.active
+                    && state.scope_retired
+                    && state.facts.retransmission_payload_type.is_some()
+                {
                     self.padding_senders.insert(sender);
+                }
+                if queued.boundary == UnitBoundary::Start(BatchStart::DecoderEntry) {
+                    state.refresh_window = RefreshWindow::Entry(at);
                 }
                 state.scope_retired = false;
                 state.media_scope = queued.scope;
@@ -1896,9 +2180,6 @@ impl MediaEgress {
                             previous.max(queued.media.sequence)
                         }),
                 );
-                if twcc.is_some() {
-                    self.next_twcc = self.next_twcc.saturating_add(1);
-                }
                 state.committed_packets = state.committed_packets.saturating_add(1);
                 state.committed_payload_bytes = state
                     .committed_payload_bytes
@@ -1912,12 +2193,12 @@ impl MediaEgress {
                     prepared.wire_len,
                     queued.layout,
                 );
+                self.finish_paused_primary(sender);
             }
             PendingTransmit::Repair {
                 sender,
                 request,
                 original_index,
-                twcc,
                 ..
             } => {
                 let Some(state) = self.senders.get_mut(&sender) else {
@@ -1931,9 +2212,6 @@ impl MediaEgress {
                     .filter(|packet| packet.index == original_index)
                 {
                     retained.last_repair_at = Some(at);
-                }
-                if twcc.is_some() {
-                    self.next_twcc = self.next_twcc.saturating_add(1);
                 }
                 self.finish_repair_request(
                     request,
@@ -1953,17 +2231,12 @@ impl MediaEgress {
                 }
                 self.advance_reports(at, sender);
             }
-            PendingTransmit::Padding {
-                sender, ssrc, twcc, ..
-            } => {
+            PendingTransmit::Padding { sender, ssrc, .. } => {
                 let Some(state) = self.senders.get_mut(&sender) else {
                     return;
                 };
                 debug_assert_eq!(ssrc, state.rtx_ssrc);
                 state.next_rtx_sequence = state.next_rtx_sequence.saturating_add(1);
-                if twcc.is_some() {
-                    self.next_twcc = self.next_twcc.saturating_add(1);
-                }
             }
         }
         self.refresh_pacer_queue(at);
@@ -1971,7 +2244,7 @@ impl MediaEgress {
 
     /// Drop a protected datagram refused by the final handoff. Protection
     /// already consumed its index; no sender, pacing or repair credit follows.
-    pub(crate) fn reject_protected(&mut self, at: Instant) {
+    pub(crate) fn reject_protected(&mut self, at: Instant, refused: bool) {
         let Some(pending) = self.pending.take() else {
             return;
         };
@@ -1979,8 +2252,9 @@ impl MediaEgress {
         // SRTP indexes, TWCC advances only on a committed transport send.
         match pending {
             PendingTransmit::Original { sender, packet, .. } => {
-                self.pop_head(sender);
+                self.abandon_unit(sender, refused);
                 self.recycle_original(packet);
+                self.finish_paused_primary(sender);
             }
             PendingTransmit::Repair {
                 sender,
@@ -2011,11 +2285,14 @@ impl MediaEgress {
 
     pub(crate) fn maintenance_deadline(&self, at: Instant) -> Option<Instant> {
         [
-            (!self.retiring.is_empty()).then_some(at),
+            (!self.retiring.is_empty()
+                || !self.keyframe_ready.is_empty()
+                || !self.report_ready.is_empty())
+            .then_some(at),
             self.first_expiry().map(|(expires, _)| expires),
             self.repair_requests
                 .first_key_value()
-                .filter(|(request, key)| self.requested_repair(**key) != Some(**request))
+                .filter(|(request, key)| self.requested_packet(**request, **key).is_none())
                 .map(|_| at),
         ]
         .into_iter()
@@ -2074,12 +2351,12 @@ impl MediaEgress {
     }
 
     fn next_packet_transport_bytes(&self, at: Instant) -> Option<usize> {
-        if let Some((_, key)) = self
+        if let Some((&request, &key)) = self
             .repair_requests
             .first_key_value()
             .filter(|(request, _)| request.eligible_at <= at)
         {
-            let retained = self.retained_packet(*key)?;
+            let retained = self.requested_packet(request, key)?;
             let sender = self.senders.get(&key.sender)?;
             let original = RtpPacket::parse(&retained.packet).ok()?;
             let forwarded = original
@@ -2160,6 +2437,24 @@ impl MediaEgress {
             .diagnostics()
             .initial_probe_started
             .and_then(|started| self.controller_origin.checked_add(started))
+    }
+
+    fn abandon_unit(&mut self, sender: u64, refused: bool) {
+        if let Some(head) = self.pop_head(sender)
+            && let Some(scope) = head.scope
+        {
+            let continuation = (refused && head.boundary == UnitBoundary::Continuation)
+                .then_some(head.media.sequence);
+            self.primary_loss = Some((sender, scope, continuation));
+        }
+        while self
+            .senders
+            .get(&sender)
+            .and_then(|state| state.queue.front())
+            .is_some_and(|q| q.boundary == UnitBoundary::Continuation)
+        {
+            self.pop_head(sender);
+        }
     }
 
     fn pop_head(&mut self, sender: u64) -> Option<QueuedMedia> {
@@ -2317,6 +2612,15 @@ impl MediaEgress {
             self.retained.remove(&key.sender);
             released = released.saturating_add(runtime::RETAINED_GROUP_BYTES);
         }
+        if let Some(scope) = packet.scope.map(repair_scope)
+            && let Some(retention) = self.repair_scopes.get_mut(&scope)
+        {
+            retention.packets = retention.packets.strict_sub(1);
+            if retention.packets == 0 {
+                self.repair_scopes.remove(&scope);
+                released = released.strict_add(runtime::REPAIR_SCOPE_BYTES);
+            }
+        }
         let wire = if packet.missing.is_some() {
             self.mapping_expiry.remove(&(packet.expires, key));
             0
@@ -2469,7 +2773,15 @@ impl MediaEgress {
         let mut replacement = None;
         let mut reservation = None;
         for evictions in 0..=REPAIR_MAINTENANCE_BUDGET {
-            let Some(charge) = entry_bytes.checked_add(if self.retained.contains_key(&sender) {
+            let mut charge = entry_bytes;
+            if let Some(key) = scope.map(repair_scope) {
+                match self.repair_scopes.get(&key) {
+                    Some(r) if r.retired => return false,
+                    Some(_) => {}
+                    None => charge = charge.saturating_add(runtime::REPAIR_SCOPE_BYTES),
+                }
+            }
+            let Some(charge) = charge.checked_add(if self.retained.contains_key(&sender) {
                 0
             } else {
                 runtime::RETAINED_GROUP_BYTES
@@ -2529,6 +2841,10 @@ impl MediaEgress {
             self.original_workspace = buffer;
         }
         let key = RetainedKey { sender, index };
+        if let Some(key) = scope.map(repair_scope) {
+            let retention = self.repair_scopes.entry(key).or_default();
+            retention.packets = retention.packets.strict_add(1);
+        }
         self.retained.entry(sender).or_default().insert(
             sequence,
             RetainedPacket {
@@ -2563,12 +2879,24 @@ impl MediaEgress {
         }
     }
 
+    fn requested_packet(
+        &self,
+        request: RepairRequest,
+        key: RetainedKey,
+    ) -> Option<&RetainedPacket> {
+        if self.requested_repair(key) != Some(request) {
+            return None;
+        }
+        self.retained_packet(key)
+            .filter(|packet| self.repair_live(packet))
+    }
+
     fn clean_repair_requests(&mut self) {
         for _ in 0..REPAIR_MAINTENANCE_BUDGET {
             let Some((&request, &key)) = self.repair_requests.first_key_value() else {
                 break;
             };
-            if self.requested_repair(key) == Some(request) {
+            if self.requested_packet(request, key).is_some() {
                 break;
             }
             self.finish_repair_request(request, key);
@@ -2586,11 +2914,8 @@ impl MediaEgress {
         if request.eligible_at > at {
             return None;
         }
-        if self.requested_repair(key) != Some(request) {
-            return Some(PrepareResult::Blocked);
-        }
-        let Some(retained) = self.retained_packet(key) else {
-            self.finish_repair_request(request, key);
+        let Some(retained) = self.requested_packet(request, key) else {
+            // Bounded cleanup has more work. Do not stall fresh media.
             return None;
         };
         if !retained.layout.matches_path(transport) {
@@ -3080,7 +3405,7 @@ mod tests {
     fn audio_egress(start: Instant) -> MediaEgress {
         let facts = EgressSenderFacts {
             id: crate::id::SenderId::new(1).unwrap(),
-            kind: MediaKind::Audio,
+            profile: crate::CodecProfile::Opus,
             rtcp: Some(crate::RtcpParameters {
                 cname: "test-egress".into(),
                 reduced_size: false,
@@ -3099,6 +3424,7 @@ mod tests {
         };
         MediaEgress::new(
             Box::new([facts]),
+            false,
             &[7; 32],
             1_024,
             1_024,
@@ -3117,6 +3443,7 @@ mod tests {
         second.mid = "other".into();
         MediaEgress::new(
             Box::new([first, second]),
+            false,
             &[7; 32],
             1_024,
             retransmission_bytes,
@@ -3163,6 +3490,7 @@ mod tests {
                 start,
                 "audio",
                 None,
+                BatchStart::Regular,
                 vec![write(2, 256, next, true), write(3, 768, next, false)]
             ),
             Err(WriteError::WouldBlock)
@@ -3176,6 +3504,7 @@ mod tests {
                 start,
                 "audio",
                 None,
+                BatchStart::Regular,
                 vec![write(2, 256, next, true), write(3, 256, next, false)],
             )
             .unwrap();
@@ -3203,7 +3532,7 @@ mod tests {
             egress.padding_senders.iter().copied().collect::<Vec<_>>(),
             [2]
         );
-        egress.set_sender_active(1, true);
+        egress.set_sender_active(1, true, Instant::now());
         assert!(
             !egress.padding_senders.contains(&1),
             "activation cannot revive a retired scope"
@@ -3286,6 +3615,13 @@ mod tests {
             .retained
             .len()
             .checked_mul(runtime::RETAINED_GROUP_BYTES)
+            .unwrap()
+            .checked_add(
+                owner
+                    .repair_scopes
+                    .len()
+                    .strict_mul(runtime::REPAIR_SCOPE_BYTES),
+            )
             .unwrap()
             .checked_add(
                 owner
@@ -3657,7 +3993,7 @@ mod tests {
             twcc: Some(wire_u16(before_twcc)),
             packet,
         });
-        owner.reject_protected(now);
+        owner.reject_protected(now, true);
         assert!(owner.pending.is_none());
         assert_eq!(owner.next_twcc, before_twcc);
         assert_eq!(owner.runtime_bytes, runtime_owned_bytes(&owner));
@@ -3699,6 +4035,7 @@ mod tests {
         });
         egress = MediaEgress::new(
             Box::new([facts]),
+            false,
             &[7; 32],
             1024,
             1024,
@@ -3811,7 +4148,7 @@ mod tests {
             .stage_configuration(&[], &[7; 32], &[ssrc], false)
             .unwrap();
         assert_eq!(egress.runtime_bytes, before);
-        egress.commit_configuration(update);
+        egress.commit_configuration(update, start);
         assert_eq!(egress.runtime_bytes, runtime::ISSUED_SSRC_BYTES);
         assert_eq!(egress.runtime_bytes, runtime_owned_bytes(&egress));
     }
@@ -3820,7 +4157,7 @@ mod tests {
     fn fir_and_shared_mid_reservations_survive_pause_and_retirement() {
         let start = Instant::now();
         let mut facts = audio_egress(start).senders.remove(&1).unwrap().facts;
-        facts.kind = MediaKind::Video;
+        facts.profile = crate::CodecProfile::Vp8;
         facts.pli = true;
         facts.fir = true;
         facts.mid = "video".into();
@@ -3830,6 +4167,7 @@ mod tests {
         sibling.id = crate::id::SenderId::new(2).unwrap();
         let mut egress = MediaEgress::new(
             Box::new([facts, sibling]),
+            false,
             &[7; 32],
             1024,
             1024,
@@ -3859,72 +4197,66 @@ mod tests {
             .unwrap();
         let ssrc = egress.senders[&1].ssrc;
         let request = |requester, sequence| crate::rtcp::KeyframeRequest {
+            received_at: start,
             media_ssrc: ssrc,
             fir: Some((requester, sequence)),
         };
         let pli = crate::rtcp::KeyframeRequest {
+            received_at: start,
             media_ssrc: ssrc,
             fir: None,
         };
         egress.senders.get_mut(&1).unwrap().facts.fir = false;
         egress.request_keyframe(request(0, 250));
-        assert!(egress.poll_event().is_none());
+        assert!(egress.poll_event(start).is_none());
         assert!(egress.senders[&1].fir_sequences.is_empty());
         egress.request_keyframe(pli);
         assert!(matches!(
-            egress.poll_event(),
+            egress.poll_event(start),
             Some(Event::KeyframeRequested { .. })
         ));
         egress.senders.get_mut(&1).unwrap().facts.fir = true;
         egress.senders.get_mut(&1).unwrap().facts.pli = false;
         egress.request_keyframe(pli);
-        assert!(egress.poll_event().is_none());
+        assert!(egress.poll_event(start).is_none());
         egress.senders.get_mut(&1).unwrap().facts.pli = true;
+        egress.senders.get_mut(&1).unwrap().refresh_window = RefreshWindow::Entry(start);
+        egress.request_keyframe(crate::rtcp::KeyframeRequest {
+            received_at: start.checked_sub(Duration::from_millis(1)).unwrap(),
+            ..request(1, 249)
+        });
+        assert!(egress.poll_event(start).is_none(), "obsolete command");
+        egress.request_keyframe(request(1, 249));
+        assert!(
+            egress.poll_event(start).is_none(),
+            "retry of obsolete command"
+        );
         for requester in 0..257 {
             egress.request_keyframe(request(requester, 250));
             assert!(
-                matches!(egress.poll_event(), Some(Event::KeyframeRequested { ssrc: known }) if known == ssrc)
+                matches!(egress.poll_event(start), Some(Event::KeyframeRequested { ssrc: known, kind: PictureRequest::Fir }) if known == ssrc)
             );
         }
         let scope = crate::MediaScope::new(std::num::NonZeroU128::MIN);
         egress.senders.get_mut(&1).unwrap().media_scope = Some(scope);
+        egress.senders.get_mut(&1).unwrap().highest_sequence = Some(65535);
         for _ in 0..3 {
+            egress.request_keyframe(request(1, 251));
             egress.request_keyframe(pli);
         }
         assert_eq!(egress.keyframe_ready.len(), 1);
         egress.senders.get_mut(&1).unwrap().media_scope = None;
-        assert!(
-            matches!(egress.poll_event(), Some(Event::ScopedKeyframeRequested { scope: queued, feedback: crate::PictureFeedback::Pli }) if queued == scope)
-        );
-        egress.senders.get_mut(&1).unwrap().media_scope = Some(scope);
-        for (sequence, first) in [(251, true), (252, false)] {
-            let fir = request(1, sequence);
-            for command in if first {
-                [fir, pli, fir]
-            } else {
-                [pli, fir, pli]
-            } {
-                egress.request_keyframe(command);
-            }
-            assert!(
-                matches!(egress.poll_event(), Some(Event::ScopedKeyframeRequested { scope: queued, feedback: crate::PictureFeedback::Both }) if queued == scope)
-            );
-            egress.request_keyframe(fir);
-            assert!(egress.poll_event().is_none());
+        egress.senders.get_mut(&1).unwrap().highest_sequence = Some(65536);
+        for expected in [PictureRequest::Pli, PictureRequest::Fir] {
+            assert!(matches!(egress.poll_event(start),
+                Some(Event::ScopedKeyframeRequested { scope: queued, last_primary: 65535, kind })
+                    if queued == scope && kind == expected));
         }
-        egress.request_keyframe(pli);
-        let next = crate::MediaScope::new(std::num::NonZeroU128::MAX);
-        egress.senders.get_mut(&1).unwrap().media_scope = Some(next);
-        egress.request_keyframe(request(1, 253));
-        assert!(
-            matches!(egress.poll_event(), Some(Event::ScopedKeyframeRequested { scope: queued, feedback: crate::PictureFeedback::Fir }) if queued == next)
-        );
-        egress.senders.get_mut(&1).unwrap().media_scope = None;
-        assert!(egress.poll_event().is_none());
+        assert!(egress.poll_event(start).is_none());
         assert_eq!(egress.senders[&1].fir_sequences.len(), 257);
         assert_eq!(egress.runtime_bytes, egress.max_runtime_bytes);
         egress.request_keyframe(request(257, 0));
-        assert!(egress.poll_event().is_none());
+        assert!(egress.poll_event(start).is_none());
         egress
             .admit_encoding(
                 start,
@@ -3943,31 +4275,32 @@ mod tests {
         assert_eq!(egress.runtime_bytes, egress.max_runtime_bytes);
         for sequence in [250, 249, 122] {
             egress.request_keyframe(request(0, sequence));
-            assert!(egress.poll_event().is_none());
+            assert!(egress.poll_event(start).is_none());
         }
         egress.request_keyframe(request(0, 1));
         assert!(matches!(
-            egress.poll_event(),
+            egress.poll_event(start),
             Some(Event::KeyframeRequested { .. })
         ));
         egress.senders.get_mut(&1).unwrap().active = false;
         egress.cancel_sender_work(1);
         egress.request_keyframe(request(0, 2));
-        assert!(egress.poll_event().is_none());
+        assert!(egress.poll_event(start).is_none());
         egress.senders.get_mut(&1).unwrap().active = true;
         egress.request_keyframe(request(0, 1));
-        assert!(egress.poll_event().is_none());
+        assert!(egress.poll_event(start).is_none());
         egress.request_keyframe(request(0, 2));
         assert!(matches!(
-            egress.poll_event(),
+            egress.poll_event(start),
             Some(Event::KeyframeRequested { .. })
         ));
         egress.request_keyframe(crate::rtcp::KeyframeRequest {
+            received_at: start,
             media_ssrc: ssrc,
             fir: None,
         });
         assert!(matches!(
-            egress.poll_event(),
+            egress.poll_event(start),
             Some(Event::KeyframeRequested { .. })
         ));
         assert_eq!(egress.runtime_bytes, runtime_owned_bytes(&egress));
@@ -3976,16 +4309,17 @@ mod tests {
         assert_eq!(egress.keyframe_ready.len(), 1);
         egress.retire_scope(scope);
         assert!(egress.keyframe_ready.is_empty());
-        assert!(egress.senders[&1].keyframe_scope.is_none());
+        assert!(egress.senders[&1].refresh.pli.is_none());
+        assert!(egress.senders[&1].refresh.fir.is_none());
         egress.request_keyframe(pli);
-        assert!(egress.poll_event().is_none());
+        assert!(egress.poll_event(start).is_none());
         assert_eq!(egress.runtime_bytes, runtime_owned_bytes(&egress));
 
         let first = egress.senders[&1].runtime_bytes;
         let update = egress
             .stage_configuration(&[], &[7; 32], &[ssrc], false)
             .unwrap();
-        egress.commit_configuration(update);
+        egress.commit_configuration(update, start);
         assert_eq!(egress.by_mid.len(), 1);
         assert_eq!(egress.by_mid["video"], BTreeSet::from([2]));
         assert_eq!(egress.runtime_bytes, initial.checked_sub(first).unwrap());
@@ -3994,7 +4328,7 @@ mod tests {
         let update = egress
             .stage_configuration(&[], &[7; 32], &[], true)
             .unwrap();
-        egress.commit_configuration(update);
+        egress.commit_configuration(update, start);
         egress.clean_retired(start);
         assert!(egress.by_mid.is_empty());
         assert_eq!(egress.primary_key(ssrc), None);
@@ -4021,6 +4355,7 @@ mod tests {
                     .values()
                     .map(|sender| sender.facts.clone())
                     .collect(),
+                false,
                 &[7; 32],
                 1024,
                 128,
@@ -4202,7 +4537,7 @@ mod tests {
         assert_eq!(egress.runtime_bytes, initial);
         let original = packet(ssrc, 7, 64);
         let pointer = original.as_ptr();
-        egress.max_runtime_bytes = exact;
+        egress.max_runtime_bytes = exact.strict_add(runtime::REPAIR_SCOPE_BYTES);
         let original_scope = crate::MediaScope::new(std::num::NonZeroU128::MIN).with_source(
             0x1_0001,
             Some((
@@ -4226,7 +4561,7 @@ mod tests {
         assert_eq!(egress.pending_scope(), Some(original_scope));
         egress.pending = None;
         assert_eq!(egress.retained[&1][&7].packet.as_ptr(), pointer);
-        assert_eq!(egress.runtime_bytes, exact);
+        assert_eq!(egress.runtime_bytes, egress.max_runtime_bytes);
         assert_eq!(egress.retained_bytes, 64);
         assert_eq!(egress.runtime_bytes, runtime_owned_bytes(&egress));
         egress.retain_original(2, 8, 0, packet(sibling, 8, 64), start, 64);
@@ -4308,6 +4643,60 @@ mod tests {
         packet.extend_from_slice(&ssrc.to_be_bytes());
         packet.push(value);
         packet
+    }
+
+    #[test]
+    fn a_replacement_primary_cannot_revive_retired_repairs_or_pending_misses() {
+        use std::num::{NonZeroU64, NonZeroU128};
+
+        let at = Instant::now();
+        let mut egress = repair_egress(at, 1024);
+        let initial = egress.runtime_bytes;
+        let ssrc = egress.senders[&1].ssrc;
+        let owner = crate::MediaScope::new(NonZeroU128::MIN);
+        let expires = at + Duration::from_secs(1);
+        let old = owner.with_source(1, Some((NonZeroU64::MIN, expires)));
+        let other = owner.with_source(2, Some((NonZeroU64::MAX, expires)));
+        let next = crate::MediaScope::new(NonZeroU128::MAX);
+        let commit = |egress: &mut MediaEgress, scope, index| {
+            let sender = egress.senders.get_mut(&1).unwrap();
+            sender.media_scope = Some(scope);
+            sender.scope_retired = false;
+            egress.retain_original(1, index, 0, retained_test_packet(ssrc, index, 7), at, 64);
+        };
+        commit(&mut egress, old, 65533);
+        egress.release_payload(RetainedKey {
+            sender: 1,
+            index: 65533,
+        });
+        let miss = egress.request_repair(at, ssrc, 65533).unwrap();
+        commit(&mut egress, old.repacketized(), 65534);
+        egress.request_repair(at, ssrc, 65534);
+        commit(&mut egress, other, 65535);
+        egress.request_repair(at, ssrc, 65535);
+        assert_eq!(egress.repair_requests.len(), 2);
+        egress.retire_scope(old);
+        assert_eq!(egress.maintenance_deadline(at), Some(at));
+        egress.clean_repair_requests();
+        assert_eq!(egress.repair_requests.len(), 1);
+        assert!(egress.restore_repair(at, miss, &[7]).is_none());
+        assert!(egress.request_repair(at, ssrc, 65533).is_none());
+        assert_eq!(egress.test_retained_repair_pending(ssrc, 65535), Some(true));
+
+        egress.retire_scope(owner);
+        commit(&mut egress, next, 65536);
+        egress.clean_repair_requests();
+        for sequence in [65533, 65534, 65535] {
+            assert!(egress.request_repair(at, ssrc, sequence).is_none());
+        }
+        assert!(egress.repair_requests.is_empty());
+        assert!(egress.restore_repair(at, miss, &[7]).is_none());
+        egress.request_repair(at, ssrc, 0);
+        assert_eq!(egress.test_retained_repair_pending(ssrc, 0), Some(true));
+        assert_eq!(egress.runtime_bytes, runtime_owned_bytes(&egress));
+        egress.expire_repair(at + Duration::from_secs(3));
+        assert_eq!(egress.runtime_bytes, initial);
+        assert_eq!(egress.runtime_bytes, runtime_owned_bytes(&egress));
     }
 
     #[test]
@@ -4567,7 +4956,7 @@ mod tests {
         assert_eq!(egress.stats().1[0].ssrc, continuing_ssrc);
         assert!(egress.has_issued_ssrc(retired_ssrc));
         assert!(egress.has_issued_ssrc(continuing_ssrc));
-        assert!(egress.poll_event().is_none());
+        assert!(egress.poll_event(start).is_none());
         assert_eq!(
             egress
                 .admit(
@@ -4720,6 +5109,57 @@ mod tests {
     }
 
     #[test]
+    fn idle_tick_cannot_hide_a_newly_eligible_queued_primary() {
+        let start = Instant::now();
+        let mut egress = audio_egress(start);
+        egress.set_desired_bitrate(Some(MediaPayloadBitrate::from_bps(2_000_000)));
+        egress
+            .update_controller(start, Some((1, true)), &[], Duration::ZERO, false, 0)
+            .unwrap();
+        egress
+            .admit(
+                start,
+                "audio",
+                RtpWrite {
+                    sequence: 0,
+                    timestamp: 0,
+                    marker: false,
+                    payload: vec![0; 128].into(),
+                    extensions: Vec::new(),
+                },
+            )
+            .unwrap();
+        // Match the initial burst in the committed transport feedback trace.
+        let mut flight = 0;
+        for _ in 0..4 {
+            assert_eq!(
+                egress.controller.ready(Duration::ZERO, flight, 540),
+                Readiness::Ready
+            );
+            flight += 540;
+            egress
+                .controller
+                .commit_send(Duration::ZERO, 540, flight, false);
+        }
+        assert!(!egress.begin_send(start + Duration::from_millis(10), flight));
+        let tick = Duration::from_millis(20);
+        let bytes = egress.next_packet_transport_bytes(start + tick).unwrap();
+        assert!(matches!(
+            egress.controller.ready(tick, flight, bytes),
+            Readiness::Pacing { .. }
+        ));
+        assert!(egress.begin_send(start + tick, flight));
+        assert_eq!(
+            egress.controller.ready(tick, flight, bytes),
+            Readiness::Ready
+        );
+        assert_eq!(
+            egress.controller.diagnostics().charged_bytes,
+            u128::from(flight)
+        );
+    }
+
+    #[test]
     fn admitted_queue_age_drains_native_media_without_changing_estimate() {
         let start = Instant::now();
         let mut egress = audio_egress(start);
@@ -4865,7 +5305,7 @@ mod tests {
         let ssrc = egress.senders[&1].ssrc;
         // Local writes and commits are not receiver confirmation.
         egress.senders.get_mut(&1).unwrap().committed_packets = 100;
-        assert!(egress.poll_event().is_none());
+        assert!(egress.poll_event(start).is_none());
         egress.observe_receipt(
             start,
             crate::rtcp::ReportReceipt {
@@ -4873,7 +5313,7 @@ mod tests {
                 highest_sequence: 99,
             },
         );
-        assert!(egress.poll_event().is_none());
+        assert!(egress.poll_event(start).is_none());
         for (millis, sequence) in (0..).zip([u32::MAX - 1, u32::MAX, 0, 2, 1, 2]) {
             egress.observe_receipt(
                 start + Duration::from_millis(millis),
@@ -4887,17 +5327,17 @@ mod tests {
             egress.update_estimate(rate);
         }
         assert!(
-            matches!(egress.poll_event(), Some(Event::BandwidthEstimate(rate))
+            matches!(egress.poll_event(start), Some(Event::BandwidthEstimate(rate))
             if rate.as_bps() == 96_000)
         );
         assert!(
-            matches!(egress.poll_event(), Some(Event::ReceiverReport(report))
+            matches!(egress.poll_event(start), Some(Event::ReceiverReport(report))
             if report.mid.as_ref() == "audio" && report.ssrc == ssrc
                 && report.arrival == start + Duration::from_millis(3)
                 && report.extended_highest_sequence == 2)
         );
         assert!(
-            egress.poll_event().is_none(),
+            egress.poll_event(start).is_none(),
             "reports coalesce into one fact per sender"
         );
         egress.observe_receipt(
@@ -4908,7 +5348,7 @@ mod tests {
             },
         );
         assert!(
-            egress.poll_event().is_none(),
+            egress.poll_event(start).is_none(),
             "a delayed old report cannot reverse progress"
         );
         let receipt = crate::rtcp::ReportReceipt {
@@ -4920,7 +5360,7 @@ mod tests {
         egress.retire_sender(1);
         assert!(egress.report_ready.is_empty());
         egress.observe_receipt(start, receipt);
-        assert!(egress.poll_event().is_none());
+        assert!(egress.poll_event(start).is_none());
     }
 
     #[test]
@@ -4930,7 +5370,9 @@ mod tests {
         let sender = egress.senders.values_mut().next().unwrap();
         sender.latest_rtp = Some(u64::from(u32::MAX) - 5);
         sender.canonical_offset = Some(u32::MAX - 8);
-        sender.highest_sender_report = Some(u64::from(u32::MAX) - 5);
+        // Media kept advancing while the report clock was unavailable.
+        // The previous report alone would put the next one a cycle behind.
+        sender.highest_sender_report = Some(3);
         let time = crate::SenderReportTime {
             opus_rtp: 12,
             video_rtp: 22,

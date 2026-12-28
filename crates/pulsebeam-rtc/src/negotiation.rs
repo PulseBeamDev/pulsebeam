@@ -49,6 +49,7 @@ pub(crate) struct NegotiationResult {
     pub(crate) answer: SdpAnswer,
     pub(crate) session: SessionInfo,
     pub(crate) rtp_templates: Vec<crate::RtpTemplate>,
+    pub(crate) audio_template: Option<(Box<str>, Option<u32>)>,
     pub(crate) facts: NegotiatedSessionFacts,
 }
 
@@ -103,7 +104,7 @@ impl IngressMediaFacts {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct EgressSenderFacts {
     pub(crate) id: SenderId,
-    pub(crate) kind: crate::MediaKind,
+    pub(crate) profile: crate::CodecProfile,
     pub(crate) rtcp: Option<crate::RtcpParameters>,
     pub(crate) mid: Box<str>,
     pub(crate) payload_type: u8,
@@ -129,6 +130,12 @@ pub(crate) struct SctpSessionFacts {
 impl NegotiatedSessionFacts {
     pub(crate) const fn feedback(&self) -> Option<PacketFeedbackKind> {
         self.feedback
+    }
+
+    // validate_bundle requires the first section to be the accepted BUNDLE tag.
+    // rtcp-rsize there applies to the transport (RFC 8859 §5.10, RFC 9143 §7.1.3).
+    pub(crate) fn bundle_reduced_size(&self) -> bool {
+        self.media.first().is_some_and(|tag| tag.rtcp_reduced_size)
     }
 
     pub(crate) const fn inbound_feedback(&self) -> Option<PacketFeedbackKind> {
@@ -177,6 +184,7 @@ impl NegotiatedSessionFacts {
                                         .is_some_and(|mode| codec.supports_feedback(mode)),
                                     nack: codec.nack,
                                     pli: codec.pli,
+                                    fir: codec.fir,
                                 },
                                 payload_type: codec.payload_type,
                                 clock_rate: codec.clock_rate,
@@ -204,8 +212,7 @@ impl NegotiatedSessionFacts {
                     rids: section
                         .inbound_rids
                         .iter()
-                        .cloned()
-                        .map(String::into_boxed_str)
+                        .map(|rid| Box::from(rid.id.as_str()))
                         .collect(),
                     extensions: section
                         .extensions
@@ -248,11 +255,7 @@ impl NegotiatedSessionFacts {
                         cname: cname.clone(),
                         reduced_size: section.rtcp_reduced_size,
                     }),
-                    kind: match section.kind {
-                        SectionKind::Audio => crate::MediaKind::Audio,
-                        SectionKind::Video => crate::MediaKind::Video,
-                        SectionKind::Application => return None,
-                    },
+                    profile: codec.profile,
                     mid: section.mid.clone().into_boxed_str(),
                     payload_type: codec.payload_type,
                     retransmission_payload_type: codec.retransmission_payload_type,
@@ -376,7 +379,7 @@ struct NegotiatedMediaSection {
     codecs: Box<[crate::CodecInfo]>,
     extensions: Box<[HeaderExtensionFacts]>,
     allow_mixed_extensions: bool,
-    inbound_rids: Box<[String]>,
+    inbound_rids: Box<[InboundRid]>,
     ssrcs: Box<[u32]>,
     ssrc_groups: Box<[SsrcGroupFacts]>,
     rtcp_reduced_size: bool,
@@ -385,8 +388,8 @@ struct NegotiatedMediaSection {
 
 struct SectionBuild {
     facts: NegotiatedMediaSection,
+    ranks: Vec<Vec<RidOffer>>,
     accepted_payloads: Vec<u8>,
-    explicit_capabilities: bool,
     single_codec: bool,
 }
 
@@ -430,6 +433,17 @@ impl SectionBuild {
             *pt == selected.payload_type || Some(*pt) == selected.retransmission_payload_type
         });
         self.facts.codecs = Box::new([selected]);
+        Ok(())
+    }
+
+    fn commit_rids(&mut self) -> Result<(), NegotiationError> {
+        let primary = match self.facts.codecs.as_ref() {
+            [codec] if self.single_codec && self.facts.direction.allows_receive() => {
+                Some(codec.payload_type)
+            }
+            _ => None,
+        };
+        self.facts.inbound_rids = select_rids(std::mem::take(&mut self.ranks), primary)?;
         Ok(())
     }
 
@@ -478,7 +492,10 @@ impl SectionBuild {
         templates: &mut Vec<crate::RtpTemplate>,
     ) -> Result<(), NegotiationError> {
         let facts = &self.facts;
-        if !self.explicit_capabilities || facts.disabled || facts.kind == SectionKind::Application {
+        let Some(capabilities) = config.rtp_capabilities.as_ref() else {
+            return Ok(());
+        };
+        if facts.disabled || facts.kind == SectionKind::Application {
             return Ok(());
         }
         let directions = match facts.direction {
@@ -511,7 +528,7 @@ impl SectionBuild {
                     name: Some(name.to_owned()),
                     clock_rate: codec.clock_rate,
                     channels: codec.channels.map(u16::from),
-                    fmtp: codec_fmtp(raw, codec.payload_type)?,
+                    fmtp: negotiated_fmtp(raw, codec.payload_type, name, capabilities)?,
                     feedback: payload_feedback,
                 },
             };
@@ -603,6 +620,24 @@ impl ValidatedOffer {
             .get(index)
             .ok_or(AcceptError::InvalidOffer)?;
         codec_fmtp(raw, payload).map_err(Into::into)
+    }
+
+    /// The sole payload of an inactive Web audio template, if offered.
+    /// Normal codec, feedback and binding validation still applies.
+    pub fn audio_template_fmtp(&self) -> Option<BTreeMap<String, String>> {
+        let template = self.media.iter().find(|section| {
+            section.kind == SectionKind::Audio
+                && section.direction == Direction::Inactive
+                && !section.disabled
+        })?;
+        let line = self
+            .parsed
+            .media_lines
+            .get(usize::try_from(template.media_index).ok()?)?;
+        let [pt] = line.pts.as_slice() else {
+            return None;
+        };
+        self.codec_fmtp(template.media_index, **pt).ok()
     }
 
     /// Select one primary per RTP section, in offer order, for a fixed-format
@@ -934,7 +969,17 @@ fn negotiate_validated(
         .map_err(|_| NegotiationError(AcceptError::CryptographicFailure))?;
 
     let mut rtp_templates = Vec::new();
+    let mut audio_template = None;
     for (section, raw) in builds.iter().zip(&raw.sections) {
+        if inactive_audio_template(section, config) {
+            if audio_template.is_some() {
+                return Err(NegotiationError::conflict());
+            }
+            audio_template = Some((
+                section.facts.mid.as_str().into(),
+                section.facts.ssrcs.first().copied(),
+            ));
+        }
         section.append_rtp_templates(
             raw,
             config,
@@ -946,6 +991,7 @@ fn negotiate_validated(
         answer: SdpAnswer::new(answer_text),
         session,
         rtp_templates,
+        audio_template,
         facts: NegotiatedSessionFacts {
             local_ice,
             local_candidates: local_candidates.into_boxed_slice(),
@@ -980,12 +1026,14 @@ fn inactive_audio_template(section: &SectionBuild, config: &ConnectionConfig) ->
         && section.facts.direction == Direction::Inactive
         && !section.facts.disabled
         && section.supports_feedback(PacketFeedbackKind::TransportWide, false)
+        && section.facts.extensions.iter().any(|ext| {
+            ext.direction == Direction::Bidirectional && TWCC_URIS.contains(&ext.uri.as_str())
+        })
         && section
             .facts
             .extensions
             .iter()
-            .any(|ext| TWCC_URIS.contains(&ext.uri.as_str()))
-        && section.facts.ssrcs.is_empty()
+            .any(|ext| ext.direction == Direction::Bidirectional && ext.uri == MID_URI)
         && config
             .rtp_capabilities
             .as_ref()
@@ -1022,6 +1070,15 @@ fn lower_initial_media(
             .collect();
     }
     validate_bundle_namespaces(&builds)?;
+    if builds.iter().any(|section| {
+        config.rtp_capabilities.is_some()
+            && section.facts.kind == SectionKind::Audio
+            && section.facts.direction == Direction::Inactive
+            && !section.facts.disabled
+            && !inactive_audio_template(section, config)
+    }) {
+        return Err(NegotiationError(AcceptError::MissingPacketFeedback));
+    }
 
     let active = builds
         .iter()
@@ -1050,31 +1107,37 @@ fn lower_initial_media(
             )
         })
         .collect::<Vec<_>>();
-    let inbound = active
-        .iter()
-        .copied()
-        .filter(|section| section.facts.direction.allows_receive())
-        .collect::<Vec<_>>();
-    let inbound_feedback = select_feedback(&inbound, false);
+    let require_ccfb = config
+        .rtp_capabilities
+        .as_ref()
+        .is_some_and(|caps| caps.feedback == PacketFeedbackKind::Rfc8888);
     let feedback = if outbound.is_empty() {
         None
     } else {
         Some(
-            select_feedback(&outbound, true)
+            select_feedback(&outbound, true, require_ccfb)
                 .ok_or(NegotiationError(AcceptError::MissingPacketFeedback))?,
         )
     };
-    if config
-        .rtp_capabilities
-        .as_ref()
-        .is_some_and(|caps| caps.feedback == PacketFeedbackKind::Rfc8888)
-        && ((!inbound.is_empty() && inbound_feedback != Some(PacketFeedbackKind::Rfc8888))
-            || (!outbound.is_empty() && feedback != Some(PacketFeedbackKind::Rfc8888)))
-    {
+    // A bidirectional section may discard an earlier primary for lack of
+    // outbound feedback. Only the committed PT can select its publisher RIDs
+    // or participate in the inbound feedback intersection.
+    for section in &mut builds {
+        section.commit_codec(feedback)?;
+        section.commit_rids()?;
+    }
+    let inbound = builds
+        .iter()
+        .filter(|section| {
+            section.facts.kind != SectionKind::Application
+                && section.facts.direction.allows_receive()
+        })
+        .collect::<Vec<_>>();
+    let inbound_feedback = select_feedback(&inbound, false, require_ccfb);
+    if require_ccfb && !inbound.is_empty() && inbound_feedback.is_none() {
         return Err(NegotiationError(AcceptError::MissingPacketFeedback));
     }
     for section in &mut builds {
-        section.commit_codec(feedback)?;
         // An inactive template has no feedback runtime; keep its negotiated
         // mapping so libwebrtc can offer it again on a fresh audio MID.
         let template = inactive_audio_template(section, config);
@@ -1138,7 +1201,7 @@ fn lower_initial_media(
                     .facts
                     .inbound_rids
                     .iter()
-                    .map(|rid| Arc::from(rid.as_str()))
+                    .map(|rid| Arc::from(rid.id.as_str()))
                     .collect(),
             })
         })
@@ -1403,6 +1466,14 @@ fn parse_section(
     }
     validate_rids(raw, kind)?;
     validate_simulcast(raw, kind)?;
+    let ranks = inbound_rids(raw)?;
+    if capabilities.is_some()
+        && !disabled
+        && kind == SectionKind::Audio
+        && direction == Direction::Inactive
+    {
+        validate_audio_template(raw, &codecs)?;
+    }
     let (ssrcs, groups) = parse_ssrcs(raw, kind)?;
     if let Some(accept) = codec_filter
         && !codecs.is_empty()
@@ -1410,24 +1481,12 @@ fn parse_section(
         codecs.retain(|codec| {
             codec_fmtp(raw, codec.payload_type).is_ok_and(|fmtp| accept(*codec, fmtp))
         });
-        for rid in raw
-            .iter()
-            .filter(|_| direction.allows_receive())
-            .filter_map(|line| line.strip_prefix("a=rid:"))
-        {
-            for list in rid
-                .split_whitespace()
-                .skip(2)
-                .flat_map(|field| field.split(';'))
-                .filter_map(|param| param.strip_prefix("pt="))
-            {
-                let pts = list
-                    .split(',')
-                    .map(str::parse::<u8>)
-                    .collect::<Result<BTreeSet<_>, _>>()
-                    .map_err(|_| NegotiationError::invalid())?;
-                codecs.retain(|codec| pts.contains(&codec.payload_type));
-            }
+        if direction.allows_receive() {
+            codecs.retain(|codec| {
+                ranks
+                    .iter()
+                    .all(|rank| rank.iter().any(|rid| rid.accepts(codec.payload_type)))
+            });
         }
         if codecs.is_empty() {
             return Err(NegotiationError(AcceptError::NoMatchingCodec));
@@ -1457,14 +1516,14 @@ fn parse_section(
             codecs: codecs.into_boxed_slice(),
             extensions: extensions.into_boxed_slice(),
             allow_mixed_extensions: allow_mixed,
-            inbound_rids: inbound_rids(raw)?.into_boxed_slice(),
+            inbound_rids: Box::default(),
             ssrcs: ssrcs.into_boxed_slice(),
             ssrc_groups: groups.into_boxed_slice(),
             rtcp_reduced_size: raw.iter().any(|line| line == "a=rtcp-rsize"),
             sctp,
         },
         accepted_payloads,
-        explicit_capabilities: capabilities.is_some(),
+        ranks,
         single_codec: codec_filter.is_some(),
     })
 }
@@ -1502,7 +1561,7 @@ fn parse_codecs(
         };
         if let Some(name) = name {
             let capability = if let Some(capabilities) = capabilities {
-                let fmtp = codec_fmtp(raw, pt)?;
+                let fmtp = negotiated_fmtp(raw, pt, name, capabilities)?;
                 let Some(capability) = capabilities.codecs.iter().find(|capability| {
                     let parameters = &capability.parameters;
                     parameters
@@ -1599,10 +1658,43 @@ fn parse_codecs(
     Ok((codecs, payloads))
 }
 
+fn negotiated_fmtp(
+    raw: &[String],
+    payload: u8,
+    name: &str,
+    capabilities: &crate::RtpCapabilities,
+) -> Result<BTreeMap<String, String>, NegotiationError> {
+    let offered = codec_fmtp(raw, payload)?;
+    if name != "av1" || !offered.is_empty() {
+        return Ok(offered);
+    }
+    // AOMedia AV1 RTP §7.2. Keep the raw offer/answer implicit, but use
+    // the advertised representation for capability matching and templates.
+    let mut av1 = capabilities
+        .codecs
+        .iter()
+        .map(|c| &c.parameters)
+        .filter(|p| {
+            p.name
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case("av1"))
+        });
+    if av1.clone().any(|p| p.fmtp.is_empty()) {
+        return Ok(offered);
+    }
+    let defaults = crate::rtp_config::av1_profile(&offered);
+    Ok(av1
+        .find(|p| p.fmtp.len() == 3 && p.profile() == defaults)
+        .map_or(offered, |p| p.fmtp.clone()))
+}
+
 fn codec_fmtp(raw: &[String], payload: u8) -> Result<BTreeMap<String, String>, NegotiationError> {
     let mut fmtp = BTreeMap::new();
     for value in raw.iter().filter_map(|line| line.strip_prefix("a=fmtp:")) {
         let Some((pt, parameters)) = value.split_once(char::is_whitespace) else {
+            if value.parse::<u8>() == Ok(payload) {
+                return Err(NegotiationError::invalid());
+            }
             continue;
         };
         if pt.parse::<u8>() != Ok(payload) {
@@ -1631,21 +1723,27 @@ fn codec_feedback(raw: &[String], payload: u8, feedback: &str) -> bool {
         .any(|(pt, name)| (pt == "*" || pt.parse::<u8>() == Ok(payload)) && name.trim() == feedback)
 }
 
-fn select_feedback(sections: &[&SectionBuild], outbound: bool) -> Option<PacketFeedbackKind> {
+fn select_feedback(
+    sections: &[&SectionBuild],
+    outbound: bool,
+    require_ccfb: bool,
+) -> Option<PacketFeedbackKind> {
     if sections.is_empty() {
         return None;
     }
-    if sections.iter().all(|section| {
-        section.supports_feedback(PacketFeedbackKind::TransportWide, outbound)
-            && section.facts.extensions.iter().any(|extension| {
-                TWCC_URIS.contains(&extension.uri.as_str())
-                    && if outbound {
-                        extension.direction.allows_send()
-                    } else {
-                        extension.direction.allows_receive()
-                    }
-            })
-    }) {
+    if !require_ccfb
+        && sections.iter().all(|section| {
+            section.supports_feedback(PacketFeedbackKind::TransportWide, outbound)
+                && section.facts.extensions.iter().any(|extension| {
+                    TWCC_URIS.contains(&extension.uri.as_str())
+                        && if outbound {
+                            extension.direction.allows_send()
+                        } else {
+                            extension.direction.allows_receive()
+                        }
+                })
+        })
+    {
         Some(PacketFeedbackKind::TransportWide)
     } else if sections
         .iter()
@@ -1823,46 +1921,120 @@ fn validate_rids(raw: &[String], kind: SectionKind) -> Result<(), NegotiationErr
     Ok(())
 }
 
-fn inbound_rids(raw: &[String]) -> Result<Vec<String>, NegotiationError> {
-    let declared = raw
-        .iter()
-        .filter_map(|line| line.strip_prefix("a=rid:"))
-        .filter_map(|value| {
-            let mut fields = value.split_whitespace();
-            let rid = fields.next()?;
-            (fields.next() == Some("send")).then_some(rid)
-        })
-        .collect::<Vec<_>>();
-    if declared.len() > MAX_RIDS {
-        return Err(NegotiationError::limit());
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct InboundRid {
+    id: String,
+    paused: bool,
+}
+
+struct RidOffer {
+    rid: InboundRid,
+    dependent: bool,
+    payloads: Option<BTreeSet<u8>>,
+}
+
+impl RidOffer {
+    fn accepts(&self, primary: u8) -> bool {
+        // A fixed-format rank must decode without any other RID (RFC 8851 §5).
+        !self.dependent
+            && self
+                .payloads
+                .as_ref()
+                .is_none_or(|pts| pts.contains(&primary))
     }
-    let mut rids = Vec::new();
+}
+
+// Commas separate alternatives, not ranks. Prefer the first running alternative
+// in offer order; a wholly paused rank still reserves its selected identity.
+fn select_rids(
+    ranks: Vec<Vec<RidOffer>>,
+    primary: Option<u8>,
+) -> Result<Box<[InboundRid]>, NegotiationError> {
+    ranks
+        .into_iter()
+        .map(|rank| {
+            rank.into_iter()
+                .filter(|offer| primary.is_none_or(|pt| offer.accepts(pt)))
+                .map(|offer| offer.rid)
+                .min_by_key(|rid| rid.paused)
+                .ok_or(NegotiationError(AcceptError::NoMatchingCodec))
+        })
+        .collect()
+}
+
+fn inbound_rids(raw: &[String]) -> Result<Vec<Vec<RidOffer>>, NegotiationError> {
+    let mut declared = BTreeMap::new();
+    let mut order = Vec::new();
+    for value in raw.iter().filter_map(|line| line.strip_prefix("a=rid:")) {
+        let mut fields = value.split_whitespace();
+        let id = fields.next().ok_or_else(NegotiationError::invalid)?;
+        if fields.next() != Some("send") {
+            continue;
+        }
+        if declared.len() >= MAX_RIDS {
+            return Err(NegotiationError::limit());
+        }
+        let mut payloads = None;
+        let mut dependent = false;
+        for param in fields.flat_map(|field| field.split(';')) {
+            dependent |= param.starts_with("depend=");
+            let Some(list) = param.strip_prefix("pt=") else {
+                continue;
+            };
+            if payloads.is_some() {
+                return Err(NegotiationError::invalid());
+            }
+            let pts = list
+                .split(',')
+                .map(str::parse::<u8>)
+                .collect::<Result<BTreeSet<_>, _>>()
+                .map_err(|_| NegotiationError::invalid())?;
+            if pts.iter().any(|pt| *pt > 127) {
+                return Err(NegotiationError::invalid());
+            }
+            payloads = Some(pts);
+        }
+        declared.insert(id, (payloads, dependent));
+        order.push(id);
+    }
+    let mut topology = None;
     for value in raw
         .iter()
         .filter_map(|line| line.strip_prefix("a=simulcast:"))
     {
         let fields = value.split_whitespace().collect::<Vec<_>>();
         for pair in fields.as_chunks::<2>().0 {
-            let ["send", rid_list] = pair else {
-                continue;
-            };
-            for rid in rid_list
-                .split([';', ','])
-                .map(|rid| rid.strip_prefix('~').unwrap_or(rid))
+            if let ["send", list] = pair
+                && topology.replace(*list).is_some()
             {
-                if !declared.contains(&rid) {
-                    return Err(NegotiationError::invalid());
-                }
-                if !rids.iter().any(|existing| existing == rid) {
-                    rids.push(rid.to_owned());
-                }
+                return Err(NegotiationError::invalid());
             }
         }
     }
-    if rids.is_empty() {
-        rids.extend(declared.into_iter().map(str::to_owned));
+    let mut take = |token: &str| {
+        let id = token.strip_prefix('~').unwrap_or(token);
+        let (id, (payloads, dependent)) = declared
+            .remove_entry(id)
+            .ok_or_else(NegotiationError::invalid)?;
+        Ok(RidOffer {
+            rid: InboundRid {
+                id: id.to_owned(),
+                paused: token.starts_with('~'),
+            },
+            dependent,
+            payloads,
+        })
+    };
+    match topology {
+        Some(list) => list
+            .split(';')
+            .map(|rank| rank.split(',').map(&mut take).collect())
+            .collect(),
+        None => order
+            .into_iter()
+            .map(|id| take(id).map(|rid| vec![rid]))
+            .collect(),
     }
-    Ok(rids)
 }
 
 fn validate_simulcast(raw: &[String], kind: SectionKind) -> Result<(), NegotiationError> {
@@ -1882,6 +2054,48 @@ fn validate_simulcast(raw: &[String], kind: SectionKind) -> Result<(), Negotiati
             })
         {
             return Err(NegotiationError::invalid());
+        }
+    }
+    Ok(())
+}
+
+// Firefox declares a local CNAME on the inactive Opus MID. It is an
+// identity reservation, not permission to send media or configure repair.
+fn validate_audio_template(
+    raw: &[String],
+    accepted: &[crate::CodecInfo],
+) -> Result<(), NegotiationError> {
+    // Native offers alternatives (RED, DTMF, etc.). Only the selected
+    // Opus coordinate may be used for the two dynamic profiles.
+    if accepted.len() != 1 {
+        return Err(NegotiationError::conflict());
+    }
+    let mut declared = false;
+    for attribute in raw {
+        if let Some(value) = attribute.strip_prefix("a=ssrc:") {
+            let (id, cname) = value
+                .split_once(" cname:")
+                .ok_or_else(NegotiationError::invalid)?;
+            if declared
+                || !id.bytes().all(|b| b.is_ascii_digit())
+                || !id.parse::<u32>().is_ok_and(|id| id != 0)
+                || cname.is_empty()
+                || cname.len() > usize::from(u8::MAX)
+                || cname.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(NegotiationError::invalid());
+            }
+            declared = true;
+        } else if ["a=ssrc-group:", "a=rid:", "a=simulcast:", "a=msid:"]
+            .iter()
+            .any(|prefix| attribute.starts_with(prefix))
+            || attribute
+                .strip_prefix("a=rtpmap:")
+                .and_then(|value| value.split_ascii_whitespace().nth(1))
+                .and_then(|codec| codec.split_once('/'))
+                .is_some_and(|(name, _)| name.eq_ignore_ascii_case("rtx"))
+        {
+            return Err(NegotiationError::conflict());
         }
     }
     Ok(())
@@ -1942,6 +2156,28 @@ fn parse_ssrcs(
             semantics: semantics.to_ascii_uppercase(),
             members: members.into_boxed_slice(),
         });
+    }
+    let mut simulcast = groups.iter().filter(|group| group.semantics == "SIM");
+    if let Some(group) = simulcast.next() {
+        let repairs = groups
+            .iter()
+            .filter(|group| group.semantics == "FID")
+            .filter_map(|group| group.members.get(1).copied())
+            .collect::<HashSet<_>>();
+        let mut primaries = ssrcs
+            .iter()
+            .copied()
+            .filter(|id| !repairs.contains(id))
+            .collect::<HashSet<_>>();
+        if simulcast.next().is_some()
+            || group.members.iter().any(|id| !primaries.remove(id))
+            || !primaries.is_empty()
+        {
+            return Err(NegotiationError::invalid());
+        }
+        // SSRC attributes are unordered. Only SIM declares the primary ranks.
+        ssrcs.retain(|id| repairs.contains(id));
+        ssrcs.splice(..0, group.members.iter().copied());
     }
     Ok((ssrcs, groups))
 }
@@ -2320,8 +2556,8 @@ fn format_answer_section(
             || line == "a=rtcp-mux-only"
             || line == "a=extmap-allow-mixed"
             || line == "a=rtcp-rsize"
-            || ((!section.single_codec || section.facts.direction.allows_receive())
-                && (line.starts_with("a=rid:") || line.starts_with("a=simulcast:")))
+            || line.starts_with("a=rid:")
+            || line.starts_with("a=simulcast:")
             || line.starts_with("a=sctp-port:")
             || keep_payload
             || keep_extension;
@@ -2338,7 +2574,10 @@ fn format_answer_section(
                     .map(|extension| format_extension(extension, section.facts.direction))
                     .unwrap_or_else(|| line.clone())
             } else if line.starts_with("a=rid:") || line.starts_with("a=simulcast:") {
-                invert_direction(line, section)
+                let Some(answer) = answer_rid_or_simulcast(line, section) else {
+                    continue;
+                };
+                answer
             } else {
                 line.clone()
             };
@@ -2397,11 +2636,27 @@ fn format_answer_section(
     output
 }
 
-fn invert_direction(line: &str, section: &SectionBuild) -> String {
+fn answer_rid_or_simulcast(line: &str, section: &SectionBuild) -> Option<String> {
+    // Fixed-format output has one sender, not a negotiated RID ladder.
+    // A sendrecv offer can still advertise independent publisher ranks.
+    let answer_direction = |offered: &str| match offered {
+        "send" if !section.single_codec || section.facts.direction.allows_receive() => Some("recv"),
+        "recv" if !section.single_codec => Some("send"),
+        _ => None,
+    };
     if let Some(value) = line.strip_prefix("a=rid:") {
         let mut fields = value.split_whitespace();
-        let id = fields.next().unwrap_or_default();
-        let direction = invert_direction_token(fields.next().unwrap_or_default());
+        let id = fields.next()?;
+        let direction = answer_direction(fields.next()?)?;
+        if direction == "recv"
+            && !section
+                .facts
+                .inbound_rids
+                .iter()
+                .any(|chosen| chosen.id == id)
+        {
+            return None;
+        }
         let mut restrictions = fields.collect::<Vec<_>>().join(" ");
         if section.single_codec
             && let [codec] = section.facts.codecs.as_ref()
@@ -2419,33 +2674,41 @@ fn invert_direction(line: &str, section: &SectionBuild) -> String {
                 .collect::<Vec<_>>()
                 .join(";");
         }
-        return if restrictions.is_empty() {
+        return Some(if restrictions.is_empty() {
             format!("a=rid:{id} {direction}")
         } else {
             format!("a=rid:{id} {direction} {restrictions}")
-        };
+        });
     }
-    let value = line.strip_prefix("a=simulcast:").unwrap_or_default();
+    let value = line.strip_prefix("a=simulcast:")?;
     let fields = value.split_whitespace().collect::<Vec<_>>();
-    let mut output = String::from("a=simulcast:");
-    for (index, pair) in fields.as_chunks::<2>().0.iter().enumerate() {
-        let [direction, alternatives] = pair;
-        if index != 0 {
+    let mut output = String::new();
+    for [direction, alternatives] in fields.as_chunks::<2>().0 {
+        let Some(answer) = answer_direction(direction) else {
+            continue;
+        };
+        if output.is_empty() {
+            output.push_str("a=simulcast:");
+        } else {
             output.push(' ');
         }
-        output.push_str(invert_direction_token(direction));
+        output.push_str(answer);
         output.push(' ');
-        output.push_str(alternatives);
+        if *direction == "send" {
+            for (i, rid) in section.facts.inbound_rids.iter().enumerate() {
+                if i != 0 {
+                    output.push(';');
+                }
+                if rid.paused {
+                    output.push('~');
+                }
+                output.push_str(&rid.id);
+            }
+        } else {
+            output.push_str(alternatives);
+        }
     }
-    output
-}
-
-fn invert_direction_token(direction: &str) -> &str {
-    match direction {
-        "send" => "recv",
-        "recv" => "send",
-        _ => direction,
-    }
+    (!output.is_empty()).then_some(output)
 }
 
 fn format_extension(extension: &HeaderExtensionFacts, media_direction: Direction) -> String {
@@ -2574,21 +2837,7 @@ mod tests {
         assert!(result.answer.as_str().contains("a=fmtp:121 apt=102"));
         assert!(result.answer.as_str().contains("a=rtcp-fb:102 nack"));
 
-        let mixed = offer.as_str()
-            .replace("m=video 9 UDP/TLS/RTP/SAVPF 102 121", "m=video 9 UDP/TLS/RTP/SAVPF 108 109 102 121")
-            .replace("a=rtpmap:102 H264/90000", concat!(
-                "a=rtpmap:108 H264/90000\n",
-                "a=fmtp:108 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f\n",
-                "a=rtpmap:109 rtx/90000\n",
-                "a=fmtp:109 apt=108\n",
-                "a=rtcp-fb:108 transport-cc\n",
-                "a=rtpmap:102 H264/90000",
-            ));
-        let select = |sdp: &str| {
-            let offer = ValidatedOffer::parse(SdpOffer::new(sdp.to_owned()))?
-                .with_single_codec(|_, _| true);
-            RtcConnection::accept_validated(config(), offer, at(), ConnectionEntropy::new([8; 32]))
-        };
+        let mixed = h264_alternatives();
         let ordered = mixed.replace("108 109 102 121", "102 121 108 109");
         let interleaved = mixed.replacen("packetization-mode=1", "packetization-mode=2", 1);
         let restricted = ordered.replace("a=rid:q send", "a=rid:q send pt=108,102;max-width=640");
@@ -2601,7 +2850,7 @@ mod tests {
             ordered.replace("a=rid:q send", "a=rid:q send pt=120"),
         ]
         .map(|sdp| {
-            select(&sdp).map(|selected| {
+            select_fixed(&sdp).map(|selected| {
                 selected
                     .answer
                     .as_str()
@@ -2622,50 +2871,13 @@ mod tests {
             ]
         );
         assert!(
-            select(&restricted)
+            select_fixed(&restricted)
                 .unwrap()
                 .answer
                 .as_str()
                 .contains("a=rid:q recv pt=102;max-width=640")
         );
-        let capabilities = crate::RtpCapabilities {
-            codecs: vec![
-                crate::RtpCodecCapability {
-                    parameters: crate::RtpCodecParameters {
-                        name: Some("opus".into()),
-                        clock_rate: 48000,
-                        channels: Some(2),
-                        fmtp: BTreeMap::new(),
-                        feedback: ["transport-cc".into()].into(),
-                    },
-                    repair: false,
-                },
-                crate::RtpCodecCapability {
-                    parameters: crate::RtpCodecParameters {
-                        name: Some("h264".into()),
-                        clock_rate: 90000,
-                        channels: None,
-                        fmtp: [
-                            ("level-asymmetry-allowed".into(), "1".into()),
-                            ("packetization-mode".into(), "1".into()),
-                            ("profile-level-id".into(), "42e01f".into()),
-                        ]
-                        .into(),
-                        feedback: ["transport-cc".into()].into(),
-                    },
-                    repair: true,
-                },
-            ],
-            extensions: [
-                "urn:ietf:params:rtp-hdrext:sdes:mid",
-                TWCC_URIS[0],
-                TWCC_URIS[1],
-            ]
-            .map(str::to_owned)
-            .into(),
-            feedback: PacketFeedbackKind::TransportWide,
-            limits: crate::RtpConfigurationLimits::default(),
-        };
+        let capabilities = h264_capabilities();
         for repair in [false, true] {
             let mut capabilities = capabilities.clone();
             capabilities.codecs[1].repair = repair;
@@ -2705,6 +2917,143 @@ mod tests {
                 Err(crate::RtpConfigurationError::CapabilityState)
             );
         }
+    }
+
+    fn h264_alternatives() -> String {
+        fixture("chrome").as_str().replace("a=sendonly", "a=sendrecv")
+            .replace("m=video 9 UDP/TLS/RTP/SAVPF 102 121", "m=video 9 UDP/TLS/RTP/SAVPF 108 109 102 121")
+            .replace("a=rtpmap:102 H264/90000", concat!(
+                "a=rtpmap:108 H264/90000\n",
+                "a=fmtp:108 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f\n",
+                "a=rtpmap:109 rtx/90000\n",
+                "a=fmtp:109 apt=108\n",
+                "a=rtcp-fb:108 transport-cc\n",
+                "a=rtpmap:102 H264/90000",
+            ))
+    }
+
+    fn select_fixed(sdp: &str) -> Result<crate::AcceptedConnection, AcceptError> {
+        let offer =
+            ValidatedOffer::parse(SdpOffer::new(sdp.to_owned()))?.with_single_codec(|_, _| true);
+        RtcConnection::accept_validated(config(), offer, at(), ConnectionEntropy::new([8; 32]))
+    }
+
+    fn h264_capabilities() -> crate::RtpCapabilities {
+        crate::RtpCapabilities {
+            codecs: vec![
+                crate::RtpCodecCapability {
+                    parameters: crate::RtpCodecParameters {
+                        name: Some("opus".into()),
+                        clock_rate: 48000,
+                        channels: Some(2),
+                        fmtp: BTreeMap::new(),
+                        feedback: ["transport-cc".into()].into(),
+                    },
+                    repair: false,
+                },
+                crate::RtpCodecCapability {
+                    parameters: crate::RtpCodecParameters {
+                        name: Some("h264".into()),
+                        clock_rate: 90000,
+                        channels: None,
+                        fmtp: [
+                            ("level-asymmetry-allowed".into(), "1".into()),
+                            ("packetization-mode".into(), "1".into()),
+                            ("profile-level-id".into(), "42e01f".into()),
+                        ]
+                        .into(),
+                        feedback: ["transport-cc".into()].into(),
+                    },
+                    repair: true,
+                },
+            ],
+            extensions: [
+                "urn:ietf:params:rtp-hdrext:sdes:mid",
+                TWCC_URIS[0],
+                TWCC_URIS[1],
+            ]
+            .map(str::to_owned)
+            .into(),
+            feedback: PacketFeedbackKind::TransportWide,
+            limits: crate::RtpConfigurationLimits::default(),
+        }
+    }
+
+    #[test]
+    fn fixed_format_ranks_follow_the_feedback_selected_payload() {
+        let alternatives = h264_alternatives()
+            .replace("a=rid:q send", "a=rid:q send pt=108;max-width=320")
+            .replace("a=rid:h send", "a=rid:h send pt=102;max-width=640")
+            .replace("a=simulcast:send q;h;f", "a=simulcast:send ~f;q,h");
+        let fallback = alternatives.replace("a=rtcp-fb:108 transport-cc\n", "");
+        let constrained = alternatives.replace("a=rid:f send", "a=rid:f send pt=102");
+        for offer in [&constrained, &fallback] {
+            let resolved = select_fixed(offer).unwrap();
+            let video = resolved
+                .session
+                .inbound_media
+                .iter()
+                .find(|m| m.kind == crate::MediaKind::Video)
+                .unwrap();
+            assert_eq!(video.codecs[0].payload_type, 102);
+            assert_eq!(video.codecs[0].retransmission_payload_type, Some(121));
+            assert_eq!(
+                video.rids.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
+                ["f", "h"]
+            );
+            let answer = resolved.answer.as_str();
+            assert!(answer.contains("a=simulcast:recv ~f;h"));
+            assert!(answer.contains("a=rid:h recv pt=102;max-width=640"));
+            assert!(!answer.contains("a=rid:q recv"));
+            assert!(answer.contains(&format!("a=extmap:4 {}", TWCC_URIS[1])));
+        }
+        let dependent = fallback.replace("a=rid:f send", "a=rid:f send depend=q");
+        assert!(matches!(
+            select_fixed(&dependent),
+            Err(AcceptError::NoMatchingCodec)
+        ));
+        let independent = dependent
+            .replace("a=rid:f send", "a=rid:g send pt=102\na=rid:f send")
+            .replace("~f;q,h", "f,~g;q,h");
+        let resolved = select_fixed(&independent).unwrap();
+        assert!(resolved.answer.as_str().contains("a=simulcast:recv ~g;h"));
+        assert!(!resolved.answer.as_str().contains("depend=q"));
+    }
+
+    #[test]
+    fn fixed_format_feedback_respects_the_configured_ccfb_leg() {
+        // Both payloads support CCFB. Discarding 108 must not let the
+        // remaining primary's receive-only TWCC override the configured leg.
+        let mut ccfb = h264_capabilities();
+        ccfb.feedback = PacketFeedbackKind::Rfc8888;
+        for codec in &mut ccfb.codecs {
+            codec.parameters.feedback.insert("ack ccfb".into());
+        }
+        let only_ccfb = h264_alternatives()
+            .replace("108 109 102 121", "102 121 108 109")
+            .replace("42001f", "42e01f")
+            .replace("a=extmap:4 ", "a=extmap:4/sendonly ")
+            .replace("a=rtcp-fb:108 transport-cc", "a=rtcp-fb:* ack ccfb")
+            .replace(
+                "a=rtcp-fb:111 transport-cc",
+                "a=rtcp-fb:111 transport-cc\na=rtcp-fb:111 ack ccfb",
+            );
+        let offer = ValidatedOffer::parse(SdpOffer::new(only_ccfb))
+            .unwrap()
+            .with_single_codec(|_, _| true);
+        let accepted = RtcConnection::accept_validated(
+            ConnectionConfig {
+                rtp_capabilities: Some(ccfb),
+                ..config()
+            },
+            offer,
+            at(),
+            ConnectionEntropy::new([8; 32]),
+        )
+        .expect("configured CCFB in both directions");
+        assert_eq!(accepted.session.feedback, Some(PacketFeedbackKind::Rfc8888));
+        assert!(accepted.answer.as_str().contains("a=rtcp-fb:* ack ccfb"));
+        assert!(!accepted.answer.as_str().contains("transport-cc"));
     }
 
     #[test]
@@ -2761,12 +3110,73 @@ mod tests {
                 extensions: [
                     "urn:ietf:params:rtp-hdrext:sdes:mid".into(),
                     TWCC_URIS[0].into(),
+                    TWCC_URIS[1].into(),
                 ]
                 .into(),
                 feedback: PacketFeedbackKind::TransportWide,
                 limits: crate::RtpConfigurationLimits::default(),
             };
             assert_eq!(capabilities.codecs[1].parameters.profile(), Some(profile));
+            let select = |raw: String| {
+                let offer =
+                    ValidatedOffer::parse(SdpOffer::new(raw))?.with_single_codec(|_, _| true);
+                RtcConnection::accept_validated(
+                    ConnectionConfig {
+                        rtp_capabilities: Some(capabilities.clone()),
+                        ..config()
+                    },
+                    offer,
+                    at(),
+                    ConnectionEntropy::new([8; 32]),
+                )
+            };
+            let both = offer.as_str().replace("a=sendonly", "a=sendrecv");
+            let restricted = if fmtp.is_empty() {
+                both.replace(
+                    "a=rtpmap:121",
+                    "a=fmtp:102 max-fs=3600;max-fr=30\na=rtpmap:121",
+                )
+            } else {
+                both.replace(fmtp, &format!("{fmtp};max-fs=3600;max-fr=30"))
+            };
+            assert!(matches!(
+                select(restricted.clone()),
+                Err(AcceptError::NoMatchingCodec)
+            ));
+            // Do not silently drop a format restriction or promise an outgoing
+            // RID. The second payload supports a single receiver stream.
+            let receiver = restricted
+                .replace("SAVPF 102 121", "SAVPF 102 121 110")
+                .replace(
+                    "a=rtpmap:102",
+                    &format!(
+                        "a=rtpmap:110 {name}/90000\n{}a=rtcp-fb:110 transport-cc\na=rtpmap:102",
+                        if fmtp.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}\n", fmtp.replace("102", "110"))
+                        }
+                    ),
+                )
+                .replace(
+                    "a=simulcast:send q;h;f",
+                    "a=rid:small recv pt=102;max-width=320\na=simulcast:recv small send q;h;f",
+                );
+            let selected = select(receiver).expect("one receiver output and three inbound ranks");
+            let sender = selected
+                .session
+                .senders
+                .iter()
+                .find(|sender| sender.kind == crate::MediaKind::Video)
+                .unwrap();
+            assert_eq!(
+                (sender.codec.profile, sender.codec.payload_type),
+                (profile, 110)
+            );
+            let answer = selected.answer.as_str();
+            assert!(!answer.contains("a=rtpmap:102"));
+            assert!(!answer.contains("a=rid:small send"));
+            assert!(answer.contains("a=simulcast:recv q;h;f\r\n"));
             let accepted = accept(ConnectionConfig {
                 rtp_capabilities: Some(capabilities),
                 ..config()
@@ -2840,7 +3250,7 @@ mod tests {
         let senders = result.facts.egress_senders();
         let audio = senders
             .iter()
-            .find(|sender| sender.kind == crate::MediaKind::Audio)
+            .find(|sender| sender.profile.kind() == crate::MediaKind::Audio)
             .expect("audio sender");
         let forwarded = |uri: &str| {
             audio
@@ -2868,7 +3278,7 @@ mod tests {
         }));
         let video = senders
             .iter()
-            .find(|sender| sender.kind == crate::MediaKind::Video)
+            .find(|sender| sender.profile.kind() == crate::MediaKind::Video)
             .expect("video sender");
         for uri in [
             DEPENDENCY_URIS[1],
@@ -3436,6 +3846,28 @@ mod tests {
     }
 
     #[test]
+    fn sim_ranks_are_a_permutation_of_primaries_not_repair_sources() {
+        let parse = |topology: &str| {
+            let raw = format!(
+                "a=ssrc:11\na=ssrc:22\na=ssrc:33\na=ssrc-group:SIM {topology}\na=ssrc-group:FID 11 22"
+            );
+            parse_ssrcs(
+                &raw.lines().map(String::from).collect::<Vec<_>>(),
+                SectionKind::Video,
+            )
+        };
+        assert_eq!(parse("33 11").unwrap().0, [33, 11, 22]);
+        for invalid in [
+            "11 22",
+            "11 11",
+            "33 11 22",
+            "33 11\na=ssrc-group:SIM 11 33",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn inbound_rids_preserve_send_topology_order_and_paused_alternatives() {
         let raw = [
             "a=rid:f send",
@@ -3445,14 +3877,30 @@ mod tests {
             "a=simulcast:recv remote send q;~h,f",
         ]
         .map(str::to_owned);
-        assert_eq!(inbound_rids(&raw).unwrap(), ["q", "h", "f"]);
-        assert_eq!(inbound_rids(&raw[..4]).unwrap(), ["f", "q", "h"]);
+        let chosen = |lines: &[String]| {
+            select_rids(inbound_rids(lines).unwrap(), None)
+                .unwrap()
+                .into_vec()
+                .into_iter()
+                .map(|rid| rid.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(chosen(&raw), ["q", "f"]);
+        assert_eq!(chosen(&raw[..4]), ["f", "q", "h"]);
         assert!(inbound_rids(&raw[3..4]).unwrap().is_empty());
     }
 
     #[test]
     fn inbound_simulcast_rejects_undeclared_and_wrong_direction_rids() {
-        for topology in ["q;phantom", "q;remote", "q;", "~~q"] {
+        for topology in [
+            "q;phantom",
+            "q;remote",
+            "q;",
+            "~~q",
+            "q;q",
+            "q,~q",
+            "q send q",
+        ] {
             let raw = vec![
                 "a=rid:q send".to_owned(),
                 "a=rid:remote recv".to_owned(),

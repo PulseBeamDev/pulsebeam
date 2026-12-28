@@ -37,6 +37,14 @@ use pulsebeam_rtc_simulation::{
     publish_opus, stock_av1_keyframe, stock_h264_fixture_for_encoding,
 };
 
+pub struct StockSource {
+    pub peer: PeerFixture,
+    pub source: pulsebeam_rtc::IndependentVideoSource,
+    pub captured: Instant,
+    pub entry: Vec<AuthenticatedVideoSample>,
+    pub successor: Vec<AuthenticatedVideoSample>,
+}
+
 pub struct MediaFixture {
     pub sender_mid: String,
 }
@@ -61,11 +69,15 @@ struct LoopbackEndpoint {
 type PacingProfileReader = fn(&RtcConnection) -> (u64, u64);
 
 pub struct AuthenticatedVideoSample {
+    pub wire_ssrc: u32,
+    pub primary_ssrc: u32,
+    pub arrival: Instant,
+    pub transmission: pulsebeam_core::media::independent::ingress::Transmission,
     pub sequence: u16,
     pub timestamp: u32,
     pub is_repair: bool,
     pub marker: bool,
-    pub codec_bytes: usize,
+    pub payload: Vec<u8>,
     pub protected_udp_bytes: usize,
     pub descriptor: Option<Vec<u8>>,
     pub payload_type: u8,
@@ -76,8 +88,26 @@ pub struct AuthenticatedVideoSample {
     pub extension_lengths: Vec<(u8, usize)>,
 }
 
+impl AuthenticatedVideoSample {
+    // Hold the observer's original for deterministic marker-before-repair replay.
+    pub fn received(
+        &self,
+        expires: Instant,
+    ) -> pulsebeam_core::media::independent::ingress::Received<'_> {
+        pulsebeam_core::media::independent::ingress::Received {
+            transmission: self.transmission,
+            marker: self.marker,
+            timestamp: self.timestamp,
+            arrival: self.arrival,
+            payload: &self.payload,
+            expires,
+        }
+    }
+}
+
 #[derive(Default)]
 struct AuthenticatedVideoCapture {
+    sources: BTreeMap<u32, pulsebeam_rtc::IndependentVideoSource>,
     pending_wire_sizes: BTreeMap<(u32, u16), usize>,
     samples: Vec<AuthenticatedVideoSample>,
 }
@@ -107,7 +137,7 @@ pub struct PeerFixture<M = MediaFixture> {
     bounded_udp: Option<BoundedUdpPath>,
     transmit_observations: Option<VecDeque<(Instant, pulsebeam_rtc::TransmitKind)>>,
     refuse_handoffs: VecDeque<u16>,
-    lose_after_handoff: Option<u16>,
+    lose_after_handoff: VecDeque<u16>,
     idle_observations: Option<VecDeque<(Instant, Option<Instant>)>>,
     extension_ids: FixtureExtensionIds,
     last_video_wire_header: Option<(u32, u16)>,
@@ -117,11 +147,13 @@ pub struct PeerFixture<M = MediaFixture> {
     connection_connected: bool,
     twcc_sent: usize,
     feedback_enabled: bool,
-    drop_source_after: Option<usize>,
+    drop_source_after: Option<(usize, usize)>,
     lost_source: Option<(u32, u16, u8)>,
     pub source_repair_packets: usize,
     authenticated_video: Option<AuthenticatedVideoCapture>,
     pub receiver_report: Option<pulsebeam_rtc::ReceiverReport>,
+    sender_reports: BTreeMap<u32, pulsebeam_rtc::SenderReport>,
+    video_transceiver: Option<pulsebeam_rtc_simulation::SessionTransceiverId>,
     network: DeterministicNetwork,
     native_target: Option<fn(&RtcConnection) -> Duration>,
     pacing_profile: Option<PacingProfileReader>,
@@ -364,6 +396,8 @@ impl<M> std::ops::Deref for PeerFixture<M> {
     }
 }
 
+const RID_ORDER: [&str; 3] = ["z", "a", "m"];
+
 impl PeerFixture<()> {
     pub fn connected_application_only() -> Self {
         let mut fixture = Self::build(
@@ -429,6 +463,262 @@ impl PeerFixture {
             pulsebeam_rtc::PacketFeedbackKind::Rfc8888,
             MediaKind::Video,
         )
+    }
+
+    pub fn stock_h264_source(index: u8) -> StockSource {
+        Self::connected_video_with_rfc8888().stock_encoded(
+            index,
+            EncodedVideoCodec::H264 {
+                base_layer_sync: false,
+            },
+        )
+    }
+
+    fn stock_encoded(mut self, index: u8, codec: EncodedVideoCodec) -> StockSource {
+        let [entry, delta] = pulsebeam_rtc_simulation::stock_splice(&self.world, codec, index)
+            .expect("stock splice");
+        let source = self.video_source.expect("encoded video source");
+        push_stock_video(&self.world, &mut self.session, source, entry, codec, true);
+        self.capture_splice(|peer| {
+            push_stock_video(&peer.world, &mut peer.session, source, delta, codec, false);
+        })
+    }
+
+    fn capture_splice(mut self, push_successor: impl FnOnce(&mut Self)) -> StockSource {
+        let captured = self.at();
+        self.authenticated_video = Some(AuthenticatedVideoCapture::default());
+        self.drop_source_burst_after(1, 2);
+        let mut packets = self.collect_keyframe();
+        let (primary, lost) = self.lost_source_packet();
+        let first = packets[0].header.sequence;
+        assert_eq!(lost, first.wrapping_add(1));
+        let expected = packets.last().expect("marker").position - packets[0].position + 1;
+        // The publisher can answer either NACK before or after the marker.
+        for _ in 0..2_000 {
+            if packets.len() as u64 == expected {
+                break;
+            }
+            if let Some(PeerEvent::Inbound(packet)) = self.step() {
+                packets.push(packet);
+            }
+        }
+        assert_eq!(packets.len() as u64, expected, "incomplete stock entry");
+        let mut capture = self
+            .authenticated_video
+            .take()
+            .expect("authenticated capture");
+        let source = capture
+            .sources
+            .remove(&primary)
+            .expect("authenticated input");
+        let binding = self
+            .connection
+            .sdp_receive_binding(primary)
+            .expect("discovered primary");
+        assert_eq!(source.binding(), binding);
+        let mut samples = capture.samples;
+        use pulsebeam_core::media::independent::ingress::Transmission;
+        packets.sort_by_key(|packet| packet.position);
+        samples.sort_by_key(|sample| sample.sequence.wrapping_sub(first));
+        assert_eq!(samples.len(), packets.len());
+        for (index, (sample, packet)) in samples.iter().zip(&packets).enumerate() {
+            assert_eq!(packet.position, packets[0].position + index as u64);
+            assert_eq!(packet.header.ssrc, primary);
+            assert_eq!(
+                packet.header.payload_type,
+                binding.primary_codec.payload_type
+            );
+            assert_eq!(sample.payload, packet.payload.as_ref());
+            assert_eq!(sample.timestamp, packet.header.timestamp);
+            assert_eq!(sample.marker, packet.header.marker);
+            if (1..=2).contains(&index) {
+                assert_eq!(Some(sample.wire_ssrc), binding.declared_repair_ssrc);
+                assert_eq!(Some(sample.payload_type), binding.repair_payload_type);
+                assert_eq!(
+                    sample.transmission,
+                    Transmission::Repair(packet.header.sequence)
+                );
+            } else {
+                assert_eq!(sample.wire_ssrc, primary);
+                assert_eq!(sample.transmission, Transmission::Primary(packet.position));
+            }
+        }
+        self.drive_for(Duration::from_millis(40));
+        self.authenticated_video = Some(AuthenticatedVideoCapture {
+            sources: BTreeMap::from([(primary, source)]),
+            ..Default::default()
+        });
+        push_successor(&mut self);
+        let next = self.collect_picture();
+        let mut capture = self.authenticated_video.take().expect("successor capture");
+        assert_eq!(next.len(), capture.samples.len());
+        let mut position = packets.last().expect("entry end").position;
+        for (sample, packet) in capture.samples.iter().zip(&next) {
+            position += 1;
+            assert_eq!(packet.position, position);
+            assert_eq!(sample.transmission, Transmission::Primary(position));
+            assert_eq!(sample.wire_ssrc, primary);
+            assert_eq!(sample.payload, packet.payload.as_ref());
+            assert_eq!(sample.timestamp, packet.header.timestamp);
+            assert_eq!(sample.marker, packet.header.marker);
+        }
+        StockSource {
+            peer: self,
+            source: capture.sources.remove(&primary).expect("same publisher"),
+            captured,
+            entry: samples,
+            successor: capture.samples,
+        }
+    }
+
+    pub fn source_report(&mut self, ssrc: u32, deadline: Instant) -> pulsebeam_rtc::SenderReport {
+        while self.at() < deadline {
+            if let Some(report) = self.sender_reports.get(&ssrc).copied() {
+                return report;
+            }
+            let _ = self.step_until(Some(deadline));
+        }
+        panic!("missing protected publisher report for {ssrc}");
+    }
+
+    pub fn stock_vp8_source(index: u8) -> StockSource {
+        Self::connect_media_with_feedback(
+            pulsebeam_rtc::PacketFeedbackKind::Rfc8888,
+            MediaKind::Vp8,
+        )
+        .stock_encoded(
+            index,
+            EncodedVideoCodec::Vp8 {
+                non_reference: false,
+                layer_sync: false,
+                key_index: None,
+            },
+        )
+    }
+
+    pub fn stock_simulcast(
+        name: &'static str,
+        ranks: usize,
+    ) -> (Self, pulsebeam_core::media::independent::Codec, Vec<u32>) {
+        let mut fixture = Self::connect_media_with_feedback(
+            pulsebeam_rtc::PacketFeedbackKind::Rfc8888,
+            MediaKind::Simulcast(name, ranks),
+        );
+        fixture.authenticated_video = Some(AuthenticatedVideoCapture::default());
+        fixture.drop_source_packet_after(1);
+        fixture.push_raw_video(48);
+        let deadline = fixture.at() + Duration::from_secs(1);
+        let capture = loop {
+            let capture = fixture.authenticated_video.as_ref().expect("capture");
+            if capture.sources.len() == ranks
+                && capture.sources.keys().all(|&primary| {
+                    capture
+                        .samples
+                        .iter()
+                        .any(|p| p.primary_ssrc == primary && p.marker)
+                })
+                && fixture.lost_source.is_some_and(|(primary, lost, _)| {
+                    capture.samples.iter().any(|p| {
+                        p.is_repair
+                            && p.primary_ssrc == primary
+                            && p.sequence == lost
+                            && p.wire_ssrc != primary
+                    })
+                })
+            {
+                break capture;
+            }
+            assert!(
+                fixture.at() < deadline,
+                "missing rank marker or repaired RID"
+            );
+            let _ = fixture.step_until(Some(deadline));
+        };
+        assert!(fixture.sender_reports.is_empty());
+        let primaries: Vec<_> = RID_ORDER[..ranks]
+            .iter()
+            .map(|rid| {
+                let binding = capture
+                    .sources
+                    .values()
+                    .map(|source| source.binding())
+                    .find(|b| b.rid == Some(*rid))
+                    .expect("negotiated rank");
+                assert_eq!(binding.mid, fixture.sender_mid);
+                assert!(binding.repair_payload_type.is_some());
+                assert!(binding.declared_repair_ssrc.is_none());
+                binding.primary_ssrc
+            })
+            .collect();
+        let first = &capture.sources[&primaries[0]];
+        assert!(
+            capture
+                .sources
+                .values()
+                .all(|s| s.binding().primary_codec == first.binding().primary_codec)
+        );
+        let codec = first.codec();
+        (fixture, codec, primaries)
+    }
+
+    pub fn take_simulcast(&mut self) -> Vec<AuthenticatedVideoSample> {
+        std::mem::take(&mut self.authenticated_video.as_mut().expect("capture").samples)
+    }
+
+    pub fn simulcast_frame(&mut self, stamp: u8, entry: bool) {
+        if entry {
+            let sender = self
+                .session
+                .sender(self.video_transceiver.expect("video"))
+                .expect("sender");
+            self.session
+                .generate_sender_keyframe(sender, &[])
+                .expect("request fresh entries");
+        }
+        self.push_raw_video(stamp);
+        self.drive_for(Duration::from_millis(100));
+    }
+
+    pub fn stock_vp9_source(index: u8) -> StockSource {
+        let mut fixture = Self::connect_media_with_feedback(
+            pulsebeam_rtc::PacketFeedbackKind::Rfc8888,
+            MediaKind::Vp9,
+        );
+        let stamp = 48 + 64 * index;
+        fixture.push_raw_video(stamp);
+        fixture.capture_splice(|peer| peer.push_raw_video(stamp + 32))
+    }
+
+    fn push_raw_video(&mut self, stamp: u8) {
+        let mut pixels = vec![128; 1280 * 720 * 3 / 2];
+        for (i, y) in pixels.iter_mut().take(1280 * 720).enumerate() {
+            *y = if i / 1280 < 64 && i % 1280 < 64 {
+                stamp
+            } else if (i / 1280 / 30 + i % 1280 / 32) % 2 == 0 {
+                48
+            } else {
+                176
+            };
+        }
+        let frame = pulsebeam_rtc_simulation::VideoFrame::i420(
+            1280,
+            720,
+            pixels,
+            i64::try_from(self.world.controlled.now().as_micros()).expect("capture time"),
+            0,
+        )
+        .expect("720p input");
+        self.session
+            .push_raw_video(self.video_source.expect("raw video source"), &frame)
+            .expect("stock raw video input");
+    }
+
+    pub fn stock_av1_source(index: u8) -> StockSource {
+        Self::connect_media_with_feedback(
+            pulsebeam_rtc::PacketFeedbackKind::Rfc8888,
+            MediaKind::Av1,
+        )
+        .stock_encoded(index, EncodedVideoCodec::Av1)
     }
 
     fn connect_media_with_feedback(
@@ -882,13 +1172,38 @@ impl<M> PeerFixture<M> {
             .bind_udp(server_addr.port())
             .expect("controlled server UDP socket");
         let video_dd = matches!(media, MediaKind::VideoDd);
-        let format = if matches!(media, MediaKind::Av1) {
-            VideoCodecFormat::new("AV1")
+        let (media, name, ranks) = match media {
+            MediaKind::Simulcast(name, ranks) => (
+                match name {
+                    "VP8" => MediaKind::Vp8,
+                    "VP9" => MediaKind::Vp9,
+                    "H264" => MediaKind::Video,
+                    "AV1" => MediaKind::Av1,
+                    _ => panic!("unknown stock codec"),
+                },
+                name,
+                ranks,
+            ),
+            _ => (media, "VP9", 0),
+        };
+        let rids = RID_ORDER[..ranks]
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        let raw = ranks != 0 || matches!(media, MediaKind::Vp9);
+        let format = if raw {
+            None
+        } else if matches!(media, MediaKind::Vp8) {
+            Some(VideoCodecFormat::new("VP8"))
+        } else if matches!(media, MediaKind::Av1) {
+            Some(VideoCodecFormat::new("AV1"))
         } else {
-            VideoCodecFormat::new("H264")
-                .with_parameter("level-asymmetry-allowed", "1")
-                .with_parameter("packetization-mode", "1")
-                .with_parameter("profile-level-id", "42e01f")
+            Some(
+                VideoCodecFormat::new("H264")
+                    .with_parameter("level-asymmetry-allowed", "1")
+                    .with_parameter("packetization-mode", "1")
+                    .with_parameter("profile-level-id", "42e01f"),
+            )
         };
         let runtime = world
             .controlled
@@ -899,7 +1214,7 @@ impl<M> PeerFixture<M> {
         let mut builder = Session::with_runtime(
             runtime,
             SessionConfig {
-                video_format: Some(format),
+                video_format: format,
             },
         )
         .encoded_audio();
@@ -917,7 +1232,13 @@ impl<M> PeerFixture<M> {
         };
         if let Some(crypto) = crypto {
             config.srtp = crypto;
-        } else if video_dd || (rfc8888 && (loopback.is_some() || matches!(media, MediaKind::Video)))
+        } else if video_dd
+            || (rfc8888
+                && (loopback.is_some()
+                    || matches!(
+                        media,
+                        MediaKind::Video | MediaKind::Vp8 | MediaKind::Vp9 | MediaKind::Av1
+                    )))
         {
             config.srtp = SrtpPreference::GcmFirst;
         }
@@ -948,11 +1269,22 @@ impl<M> PeerFixture<M> {
                     }
                     transceiver
                 }
-                (MediaKind::Video | MediaKind::VideoDd | MediaKind::Av1, _)
+                (
+                    MediaKind::Video
+                    | MediaKind::VideoDd
+                    | MediaKind::Av1
+                    | MediaKind::Vp8
+                    | MediaKind::Vp9
+                    | MediaKind::Simulcast(..),
+                    _,
+                )
                 | (MediaKind::VideoPublisherAudioSubscriber, 0) => {
-                    let source = session
-                        .create_video_source()
-                        .expect("native encoded video source");
+                    let source = if raw {
+                        session.create_raw_video_source()
+                    } else {
+                        session.create_video_source()
+                    }
+                    .expect("native video source");
                     let transceiver = session
                         .publish_video(
                             peer,
@@ -966,10 +1298,39 @@ impl<M> PeerFixture<M> {
                                 None if mixed => RtpTransceiverDirection::SendOnly,
                                 None => RtpTransceiverDirection::SendReceive,
                             },
-                            &[],
+                            &rids,
                         )
                         .expect("native video transceiver");
-                    if video_dd {
+                    if raw {
+                        let codecs: Vec<_> = session
+                            .get_rtp_sender_capabilities(pulsebeam_rtc_simulation::MediaType::Video)
+                            .expect("native sender capabilities")
+                            .into_iter()
+                            .filter(|codec| {
+                                let has = |key: &[u8], value: &[u8]| {
+                                    codec
+                                        .parameters()
+                                        .iter()
+                                        .any(|p| p.key == key && p.value == value)
+                                };
+                                codec.name_bytes().eq_ignore_ascii_case(b"rtx")
+                                    || codec.name_bytes() == name.as_bytes()
+                                        && match name {
+                                            "H264" => {
+                                                has(b"packetization-mode", b"1")
+                                                    && has(b"profile-level-id", b"42e01f")
+                                            }
+                                            "VP9" => has(b"profile-id", b"0"),
+                                            _ => true,
+                                        }
+                            })
+                            .collect();
+                        assert_eq!(codecs.len(), 2, "stock {name} and RTX");
+                        session
+                            .set_rtp_codec_preferences(transceiver, &codecs)
+                            .expect("video codec preference");
+                    }
+                    if video_dd || (loopback.is_none() && matches!(media, MediaKind::Av1)) {
                         let mut extensions = session
                             .header_extensions_to_negotiate(transceiver)
                             .expect("native extensions");
@@ -1020,7 +1381,11 @@ impl<M> PeerFixture<M> {
                 )
                 .expect("native DataChannel")
         });
-        let offer = explicit_offer(&world.controlled, &mut session, peer);
+        let offer = if ranks > 0 {
+            pulsebeam_rtc_simulation::local_offer(&world.controlled, &mut session, peer)
+        } else {
+            explicit_offer(&world.controlled, &mut session, peer)
+        };
         let connection_addr =
             SocketAddr::new(socket.local_address().ip(), socket.local_address().port());
         let mut config = ConnectionConfig {
@@ -1033,8 +1398,54 @@ impl<M> PeerFixture<M> {
         if let Some(limits) = limits {
             config.limits = limits;
         }
+        if loopback.is_none() && matches!(media, MediaKind::Vp8 | MediaKind::Vp9 | MediaKind::Av1) {
+            let (name, fmtp) = match media {
+                MediaKind::Av1 => (
+                    "av1",
+                    [
+                        ("level-idx".into(), "5".into()),
+                        ("profile".into(), "0".into()),
+                        ("tier".into(), "0".into()),
+                    ]
+                    .into(),
+                ),
+                MediaKind::Vp9 => ("vp9", [("profile-id".into(), "0".into())].into()),
+                _ => ("vp8", Default::default()),
+            };
+            config.rtp_capabilities = Some(pulsebeam_rtc::RtpCapabilities {
+                codecs: vec![pulsebeam_rtc::RtpCodecCapability {
+                    parameters: pulsebeam_rtc::RtpCodecParameters {
+                        name: Some(name.into()),
+                        clock_rate: 90_000,
+                        channels: None,
+                        fmtp,
+                        feedback: ["nack".into(), "nack pli".into(), "ack ccfb".into()].into(),
+                    },
+                    repair: true,
+                }],
+                extensions: [
+                    pulsebeam_rtc::MID_EXTENSION.into(),
+                    pulsebeam_rtc::RID_EXTENSION.into(),
+                    pulsebeam_rtc::REPAIRED_RID_EXTENSION.into(),
+                    pulsebeam_core::dd::URI.into(),
+                ]
+                .into(),
+                feedback: pulsebeam_rtc::PacketFeedbackKind::Rfc8888,
+                limits: Default::default(),
+            });
+        }
         let now = world.monotonic_now();
         let mut accepted = accept(config, SdpOffer::new(offer.sdp), now);
+        if ranks > 0 {
+            assert_eq!(accepted.session.inbound_media.len(), 1);
+            assert!(
+                accepted.session.inbound_media[0]
+                    .rids
+                    .iter()
+                    .map(AsRef::as_ref)
+                    .eq(rids.iter().map(String::as_str))
+            );
+        }
         if datachannels {
             assert_eq!(accepted.connection.data_channel_capacity(), None);
             accepted
@@ -1071,6 +1482,29 @@ impl<M> PeerFixture<M> {
             peer,
             accepted.answer.as_str(),
         );
+        if ranks > 0 {
+            let sender = session.sender(transceivers[0]).expect("native sender");
+            let mut parameters = session
+                .get_sender_parameters(sender)
+                .expect("native simulcast parameters");
+            let mut encodings = parameters.encodings();
+            assert_eq!(encodings.len(), ranks);
+            for (rank, encoding) in encodings.iter_mut().enumerate() {
+                assert_eq!(encoding.rid_bytes(), rids[rank].as_bytes());
+                encoding.set_scalability_mode(Some(b"L1T1"));
+                if name == "H264" {
+                    // Uncapped stock simulcast emits a level 3.2 SPS at 720p
+                    // despite negotiating 3.1. Keep the encoder within the offer.
+                    encoding.set_max_framerate(Some(15.0));
+                    encoding.set_max_bitrate_bps(Some(1_000_000));
+                }
+                encoding.set_scale_resolution_down_by(Some([1.0, 2.0, 4.0][ranks - 1 - rank]));
+            }
+            parameters.set_encodings(&encodings);
+            session
+                .set_sender_parameters(sender, &parameters)
+                .expect("independent sender configuration");
+        }
         if video_dd && loopback.is_none() {
             let sender = session.sender(transceivers[0]).expect("native sender");
             let mut parameters = session
@@ -1154,7 +1588,7 @@ impl<M> PeerFixture<M> {
             bounded_udp: None,
             transmit_observations: None,
             refuse_handoffs: VecDeque::new(),
-            lose_after_handoff: None,
+            lose_after_handoff: VecDeque::new(),
             idle_observations: None,
             extension_ids,
             last_video_wire_header: None,
@@ -1171,6 +1605,8 @@ impl<M> PeerFixture<M> {
             source_repair_packets: 0,
             authenticated_video: None,
             receiver_report: None,
+            sender_reports: BTreeMap::new(),
+            video_transceiver: transceivers.first().copied(),
             network: DeterministicNetwork::default(),
             native_target: None,
             pacing_profile: None,
@@ -1308,7 +1744,12 @@ impl<M> PeerFixture<M> {
     }
 
     pub fn drop_source_packet_after(&mut self, packets: usize) {
-        self.drop_source_after = Some(packets);
+        self.drop_source_burst_after(packets, 1);
+    }
+
+    fn drop_source_burst_after(&mut self, packets: usize, count: usize) {
+        assert!(count > 0);
+        self.drop_source_after = Some((packets, count));
         self.lost_source = None;
         self.source_repair_packets = 0;
     }
@@ -1461,11 +1902,11 @@ impl<M> PeerFixture<M> {
     }
 
     pub fn lose_next_handoff(&mut self, sequence: u16) {
-        self.lose_after_handoff = Some(sequence);
+        self.lose_after_handoff.push_back(sequence);
     }
 
     pub fn handoff_losses_consumed(&self) -> bool {
-        self.refuse_handoffs.is_empty() && self.lose_after_handoff.is_none()
+        self.refuse_handoffs.is_empty() && self.lose_after_handoff.is_empty()
     }
 
     /// Returns and clears the native-to-edge and edge-to-native UDP payload peaks.
@@ -1578,6 +2019,19 @@ impl<M> PeerFixture<M> {
 
     fn collect_stock_h264_keyframe(&mut self, layered: bool) -> Vec<RtpPacket> {
         self.push_stock_h264_keyframe(layered);
+        self.collect_keyframe()
+    }
+
+    fn collect_keyframe(&mut self) -> Vec<RtpPacket> {
+        let packets = self.collect_picture();
+        assert!(
+            packets.len() >= 3,
+            "stock keyframe includes a middle fragment"
+        );
+        packets
+    }
+
+    fn collect_picture(&mut self) -> Vec<RtpPacket> {
         let mut packets = Vec::<RtpPacket>::new();
         for _ in 0..2_000 {
             let Some(PeerEvent::Inbound(packet)) = self.step() else {
@@ -1589,14 +2043,10 @@ impl<M> PeerFixture<M> {
             let last = packet.header.marker;
             packets.push(packet);
             if last {
-                assert!(
-                    packets.len() >= 3,
-                    "stock keyframe includes a middle fragment"
-                );
                 return packets;
             }
         }
-        panic!("stock keyframe did not complete");
+        panic!("stock picture did not complete");
     }
 
     pub fn send_stock_h264_keyframe_with_repair(
@@ -1941,12 +2391,15 @@ impl<M> PeerFixture<M> {
                 let sequence = u16::from_be_bytes(
                     bytes[2..4].try_into().expect("fixed source sequence width"),
                 );
-                if self.drop_source_after == Some(0) {
-                    self.drop_source_after = None;
-                    self.lost_source = Some((ssrc, sequence, payload_type));
-                    return None;
+                if let Some((skip, count)) = self.drop_source_after {
+                    if skip == 0 {
+                        self.drop_source_after = (count > 1).then_some((0, count - 1));
+                        self.lost_source
+                            .get_or_insert((ssrc, sequence, payload_type));
+                        return None;
+                    }
+                    self.drop_source_after = Some((skip - 1, count));
                 }
-                self.drop_source_after = self.drop_source_after.map(|remaining| remaining - 1);
                 if let Some(capture) = self.authenticated_video.as_mut() {
                     capture
                         .pending_wire_sizes
@@ -2042,23 +2495,32 @@ impl<M> PeerFixture<M> {
                     now,
                     &mut |packet: pulsebeam_rtc::AuthenticatedRtp<'_>| {
                         let header = packet.wire_header();
-                        if !matches!(
-                            packet.primary_codec.profile,
-                            Some(pulsebeam_rtc::CodecProfile::H264 { .. })
-                        ) || packet.wire_payload().is_empty()
-                        {
+                        use pulsebeam_rtc::{CodecProfile, MediaKind};
+                        let kind = packet.primary_codec.profile.map(CodecProfile::kind);
+                        if kind != Some(MediaKind::Video) || packet.wire_payload().is_empty() {
                             return;
                         }
-                        let (sequence, payload) = if packet.is_repair {
-                            let [high, low, payload @ ..] = packet.wire_payload() else {
-                                return;
-                            };
-                            if payload.is_empty() {
-                                return;
-                            }
-                            (u16::from_be_bytes([*high, *low]), payload)
-                        } else {
-                            (header.sequence, packet.wire_payload())
+                        let source =
+                            capture
+                                .sources
+                                .entry(packet.primary_ssrc)
+                                .or_insert_with(|| {
+                                    pulsebeam_rtc::IndependentVideoSource::new(
+                                        packet.binding(),
+                                        1280,
+                                        720,
+                                    )
+                                    .expect("negotiated video input")
+                                });
+                        let input = source
+                            .receive(&packet, packet.arrival + Duration::from_secs(1))
+                            .expect("installed video binding")
+                            .expect("nonempty media");
+                        let sequence = match input.transmission {
+                            pulsebeam_core::media::independent::ingress::Transmission::Repair(
+                                osn,
+                            ) => osn,
+                            _ => header.sequence,
                         };
                         let descriptor = packet.wire_extensions().find_map(|(id, value)| {
                             packet
@@ -2075,11 +2537,15 @@ impl<M> PeerFixture<M> {
                             .remove(&(header.ssrc, header.sequence))
                             .expect("authenticated RTP matches a protected UDP datagram");
                         capture.samples.push(AuthenticatedVideoSample {
+                            wire_ssrc: header.ssrc,
+                            primary_ssrc: packet.primary_ssrc,
+                            arrival: input.arrival,
+                            transmission: input.transmission,
                             sequence,
-                            timestamp: header.timestamp,
+                            timestamp: input.timestamp,
                             is_repair: packet.is_repair,
-                            marker: header.marker,
-                            codec_bytes: payload.len(),
+                            marker: input.marker,
+                            payload: input.payload.to_vec(),
                             protected_udp_bytes,
                             descriptor,
                             payload_type: header.payload_type,
@@ -2141,8 +2607,8 @@ impl<M> PeerFixture<M> {
                         return None;
                     }
                     assert!(self.connection.resolve_handoff(id, true));
-                    if sequence.is_some() && sequence == self.lose_after_handoff {
-                        self.lose_after_handoff = None;
+                    if sequence.is_some() && sequence == self.lose_after_handoff.front().copied() {
+                        self.lose_after_handoff.pop_front();
                         return None;
                     }
                     ConnectionOutput::Transmit(transmit)
@@ -2285,6 +2751,10 @@ impl<M> PeerFixture<M> {
                 ConnectionOutput::Event(ConnectionEvent::DataChannel(event)) => {
                     return Some(PeerEvent::ConnectionData(event));
                 }
+                ConnectionOutput::Event(ConnectionEvent::SenderReport(report)) => {
+                    self.sender_reports.insert(report.ssrc, report);
+                    return None;
+                }
                 ConnectionOutput::Event(ConnectionEvent::ReceiverReport(report)) => {
                     self.receiver_report = Some(report);
                     return None;
@@ -2345,6 +2815,9 @@ enum MediaKind {
     Audio,
     Video,
     VideoDd,
+    Vp8,
+    Vp9,
+    Simulcast(&'static str, usize),
     Av1,
     VideoPublisherAudioSubscriber,
 }
@@ -2723,6 +3196,36 @@ pub fn stock_h264_keyframe_720p(world: &SimulationWorld, layered: bool) -> Nativ
     .expect("stock keyframe")
 }
 
+fn push_stock_video(
+    world: &SimulationWorld,
+    session: &mut Session<ManagedRuntime>,
+    source: SessionSourceId,
+    data: Vec<u8>,
+    codec: EncodedVideoCodec,
+    key_frame: bool,
+) {
+    world.advance_to(world.controlled.now() + Duration::from_micros(1));
+    session
+        .push_video(
+            source,
+            EncodedVideoAccessUnit {
+                data,
+                width: 1280,
+                height: 720,
+                timestamp_us: i64::try_from(world.controlled.now().as_micros())
+                    .expect("bounded native capture clock"),
+                key_frame,
+                qp: None,
+                metadata: EncodedVideoMetadata {
+                    codec,
+                    simulcast_index: None,
+                    temporal_index: None,
+                },
+            },
+        )
+        .expect("native stock video access unit");
+}
+
 fn push_stock_h264_keyframe(
     world: &SimulationWorld,
     session: &mut Session<ManagedRuntime>,
@@ -2835,27 +3338,14 @@ impl NativeMediaEndpoint {
 
     pub fn push_stock_av1(&mut self) {
         let data = stock_av1_keyframe(&self.world).expect("stock libaom keyframe");
-        self.world
-            .advance_to(self.world.controlled.now() + Duration::from_micros(1));
-        self.session
-            .push_video(
-                self.video_source.expect("configured native AV1 source"),
-                EncodedVideoAccessUnit {
-                    data,
-                    width: 1280,
-                    height: 720,
-                    timestamp_us: i64::try_from(self.world.controlled.now().as_micros())
-                        .expect("bounded native capture clock"),
-                    key_frame: true,
-                    qp: None,
-                    metadata: EncodedVideoMetadata {
-                        codec: EncodedVideoCodec::Av1,
-                        simulcast_index: None,
-                        temporal_index: None,
-                    },
-                },
-            )
-            .expect("native stock AV1 access unit");
+        push_stock_video(
+            &self.world,
+            &mut self.session,
+            self.video_source.expect("AV1 publisher"),
+            data,
+            EncodedVideoCodec::Av1,
+            true,
+        );
     }
 
     pub fn push_stock_h264(&mut self) {
@@ -2960,13 +3450,21 @@ pub fn assert_decoded_stock_av1_keyframe(frame: &EncodedReceivedVideoFrame) {
 }
 
 pub fn assert_decoded_stock_sequence(frames: &[&EncodedReceivedVideoFrame], name: &str) {
+    decode_stock_sequence(frames, name, |_, w, h, _| assert_eq!((w, h), (1280, 720)));
+}
+
+pub fn decode_stock_sequence(
+    frames: &[&EncodedReceivedVideoFrame],
+    name: &str,
+    mut check: impl FnMut(usize, usize, usize, &[u8]),
+) {
     assert!(frames[0].key_frame);
     let environment = Environment::builder().build().expect("decoder environment");
     let factory = VideoDecoderFactoryHandle::builtin().expect("stock decoder factory");
     let mut decoder = factory
         .create_decoder(&environment, &VideoCodecFormat::new(name))
         .expect("create fresh stock decoder");
-    for frame in frames {
+    for (index, frame) in frames.iter().enumerate() {
         assert!(
             frame
                 .mime_type
@@ -2976,10 +3474,12 @@ pub fn assert_decoded_stock_sequence(frames: &[&EncodedReceivedVideoFrame], name
             .decode(&frame.data, frame.rtp_timestamp, frame.key_frame)
             .expect("fresh stock decoder must output a picture");
         assert!(status >= 0);
-        assert_eq!([picture.width, picture.height], [1280, 720]);
+        let width = usize::try_from(picture.width).expect("width");
+        let height = usize::try_from(picture.height).expect("height");
         assert_eq!(picture.rtp_timestamp, frame.rtp_timestamp);
-        let luma = &picture.buffer.as_bytes()[..1280 * 720];
+        let luma = &picture.buffer.as_bytes()[..width * height];
         assert!(luma.windows(2).any(|pair| pair[0] != pair[1]));
+        check(index, width, height, luma);
     }
     assert_eq!(decoder.release(), 0);
 }

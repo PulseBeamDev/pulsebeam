@@ -86,6 +86,42 @@ pub enum CodecProfile {
 }
 
 impl CodecProfile {
+    /// Limits for the independent-picture adapter on one negotiated leg.
+    /// The format alone neither chooses the adapter nor authorizes a publication.
+    /// No additional 10-bit or monochrome decoder support is assumed.
+    pub fn independent_video(
+        self,
+        width: u16,
+        height: u16,
+    ) -> Option<pulsebeam_core::media::independent::Codec> {
+        use pulsebeam_core::media::independent::{Codec, av1, h264};
+        if width == 0 || height == 0 {
+            return None;
+        }
+        match self {
+            Self::H264 {
+                profile_level_id,
+                packetization_mode: 1,
+                ..
+            } => h264::Limits::negotiated(profile_level_id, width, height).map(Codec::H264),
+            Self::Vp8 => Some(Codec::Vp8 { width, height }),
+            Self::Vp9 { profile_id: 0 } => Some(Codec::Vp9 { width, height }),
+            Self::Av1 {
+                profile: 0,
+                level_idx: level @ 0..=23,
+                tier: tier @ 0..=1,
+            } => Some(Codec::Av1(av1::Limits {
+                width: width.into(),
+                height: height.into(),
+                level,
+                high_tier: tier == 1,
+                ten_bit: false,
+                monochrome: false,
+            })),
+            _ => None,
+        }
+    }
+
     pub const fn kind(self) -> MediaKind {
         match self {
             Self::Control => MediaKind::Control,
@@ -174,10 +210,10 @@ pub struct InboundMediaInfo {
     pub sender_index: u32,
     pub kind: MediaKind,
     pub mid: Arc<str>,
-    /// Incoming RID identities in offered simulcast order, including paused alternatives.
+    /// One negotiated incoming RID per signaled rank, including paused ranks.
     /// Without simulcast, uses send-direction RID declaration order; empty means no RID.
     pub rids: Arc<[Arc<str>]>,
-    /// Offered primary SSRCs, excluding FID repair members. These are signaling
+    /// Primary SSRCs in SIM order when signaled, otherwise unranked. These are signaling
     /// facts, not authenticated encoding discovery or an SSRC-to-RID binding.
     pub primary_ssrcs: Arc<[u32]>,
     pub receives_dependency_descriptor: bool,

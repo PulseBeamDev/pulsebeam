@@ -26,6 +26,7 @@ pub(super) const REPAIR_OWNER_BYTES: usize = size_of::<(u64, RepairRequest)>();
 pub(super) const REPAIR_INDEX_BYTES: usize = size_of::<(RepairRequest, RetainedKey)>();
 pub(super) const ISSUED_SSRC_BYTES: usize = size_of::<(u32, u64)>();
 pub(super) const MID_GROUP_BYTES: usize = size_of::<(Box<str>, BTreeSet<u64>)>();
+pub(super) const REPAIR_SCOPE_BYTES: usize = size_of::<(super::RepairScope, super::Retention)>();
 pub(super) const RETAINED_PACKET_BYTES: usize = size_of::<(u16, RetainedPacket)>();
 pub(super) const RETAINED_EXPIRY_BYTES: usize = size_of::<(std::time::Instant, RetainedKey)>();
 pub(super) const RETAINED_GROUP_BYTES: usize = size_of::<(u64, BTreeMap<u16, RetainedPacket>)>();

@@ -65,13 +65,12 @@ pub enum CloseReason {
     Timeout,
 }
 
-/// Distinct feedback coalesced for one sender installation. FIR command
-/// numbering and duplicate suppression terminate on the receiving leg.
+/// The transport terminates FIR sequence numbers. A new upstream command
+/// must use the reporter and sequencing of its own association.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PictureFeedback {
+pub enum PictureRequest {
     Pli,
     Fir,
-    Both,
 }
 
 #[derive(Debug)]
@@ -93,11 +92,22 @@ pub enum Event {
     },
     KeyframeRequested {
         ssrc: u32,
+        kind: PictureRequest,
     },
-    /// Authenticated refresh request for a previously submitted scoped sender.
+    /// Snapshot the committed primary when accepting the request, not the
+    /// sender's potentially newer scope when the adapter drains events.
     ScopedKeyframeRequested {
         scope: crate::MediaScope,
-        feedback: PictureFeedback,
+        last_primary: u64,
+        kind: PictureRequest,
+    },
+    /// A local path or writer refused a primary. The adapter decides whether
+    /// later units in this output depend on the abandoned one.
+    ScopedPrimaryLost {
+        scope: crate::MediaScope,
+        /// Extended primary index only for a submitted continuation refused
+        /// by the current writer, not an expired or withdrawn offer.
+        refused_continuation: Option<u64>,
     },
     /// A scoped original is still eligible for RTX but its payload was evicted.
     RepairMiss(crate::RepairMiss),
@@ -257,6 +267,11 @@ pub struct ConnectionStats {
     pub transmitted_rtp_bytes: u64,
     pub transmitted_rtcp_bytes: u64,
     pub transmitted_sctp_bytes: u64,
+    /// Local SCTP messages that expired before all chunks were sent.
+    pub incomplete_sctp_messages: u64,
+    /// Fully sent messages abandoned without conclusive delivery evidence.
+    /// Do not count these as known receiver loss.
+    pub unconfirmed_sctp_messages: u64,
     pub transmitted_protocol_bytes: u64,
     pub transmitted_padding_bytes: u64,
     pub dropped_network_inputs: u64,

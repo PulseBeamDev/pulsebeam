@@ -93,6 +93,8 @@ impl BoundedRtp {
 pub struct RtpEgressProgress {
     pub sender: crate::SenderId,
     pub primary: Option<u64>,
+    /// Highest protected primary index, including pending and refused handoffs.
+    pub issued: Option<u64>,
     pub sender_report: Option<u64>,
 }
 
@@ -132,6 +134,20 @@ impl MediaScope {
         self
     }
 
+    /// A repacketized payload can only be repaired from the outgoing cache.
+    /// Retain the original installation and expiration for authorization.
+    pub const fn repacketized(mut self) -> Self {
+        self.source_position = None;
+        self
+    }
+
+    pub(crate) fn repacketized_until(self, deadline: Instant) -> Self {
+        Self {
+            expires: Some(self.expires.map_or(deadline, |at| at.min(deadline))),
+            ..self.repacketized()
+        }
+    }
+
     pub const fn source_position(self) -> Option<u64> {
         self.source_position
     }
@@ -163,7 +179,7 @@ impl MediaScope {
 /// Output RTP clock correlation independent of an individual media timestamp.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RtpClockAnchor {
-    /// Extended output timestamp at the start of the output epoch.
+    /// Extended output timestamp used to resolve the report cycle.
     pub timestamp: u64,
     /// Fixed offset from canonical RTP to this output epoch.
     pub canonical_offset: u32,
@@ -188,6 +204,7 @@ pub struct RtpReceiveFeedback {
     pub congestion: bool,
     pub nack: bool,
     pub pli: bool,
+    pub fir: bool,
 }
 
 impl RtpReceiveFeedback {
@@ -195,6 +212,7 @@ impl RtpReceiveFeedback {
         (!requested.congestion || self.congestion)
             && (!requested.nack || self.nack)
             && (!requested.pli || self.pli)
+            && (!requested.fir || self.fir)
     }
 }
 
@@ -294,8 +312,8 @@ pub struct AuthenticatedRtp<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct RtpProtection {
     pub bytes: usize,
-    pub index: Option<u64>,
-    pub direct_full_tag: bool,
+    pub index: u64,
+    pub current_full_tag: bool,
 }
 
 impl<'a> AuthenticatedRtp<'a> {
@@ -331,7 +349,12 @@ impl<'a> AuthenticatedRtp<'a> {
         if self.is_repair {
             return None;
         }
-        self.protection.and_then(|protection| protection.index)
+        self.authenticated_index()
+    }
+
+    pub(crate) fn authenticated_index(&self) -> Option<u64> {
+        let index = self.protection?.index;
+        (index & 0xffff == u64::from(self.wire.sequence())).then_some(index)
     }
 
     /// Protected size of this exact RTP datagram, before SRTP unprotection.
@@ -339,11 +362,11 @@ impl<'a> AuthenticatedRtp<'a> {
         self.protection.map(|protection| protection.bytes)
     }
 
-    /// Whether this packet arrived on the current direct UDP path with a
+    /// Whether this packet arrived on the current authenticated RTP path with a
     /// 16-byte SRTP authentication tag, independent of RTP header extensions.
-    pub fn has_direct_full_tag_protection(&self) -> bool {
+    pub fn has_current_full_tag_protection(&self) -> bool {
         self.protection
-            .is_some_and(|protection| protection.direct_full_tag)
+            .is_some_and(|protection| protection.current_full_tag)
     }
 
     pub fn wire_payload(&self) -> &'a [u8] {

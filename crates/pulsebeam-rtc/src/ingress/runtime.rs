@@ -372,6 +372,7 @@ mod tests {
                     congestion: true,
                     nack: true,
                     pli: true,
+                    fir: false,
                 },
                 payload_type: 96,
                 clock_rate: 90_000,

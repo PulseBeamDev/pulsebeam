@@ -387,7 +387,7 @@ impl RtpIngress {
     ) -> Result<Option<MediaIngress<'a>>, DropReason> {
         // The receiver may omit all extensions and use a full SRTP tag even
         // when the unseen source primary is reconstructed from RTX.
-        if self.profile == Profile::Av1 && !packet.has_direct_full_tag_protection() {
+        if self.profile == Profile::Av1 && !packet.has_current_full_tag_protection() {
             return Err(DropReason::Binding);
         }
         let arrival = packet.arrival;

@@ -52,7 +52,20 @@ filegroup(
         "fixtures/vp9-v1/S3T1/wire.bin",
         "fixtures/vp9-v1/S3T1/wire.tsv",
     ],
-    visibility = ["//crates/pulsebeam-simulator:__pkg__"],
+    visibility = [
+        "//crates/pulsebeam:__pkg__",
+        "//crates/pulsebeam-simulator:__pkg__",
+    ],
+)
+
+filegroup(
+    name = "independent_video_observations",
+    testonly = True,
+    srcs = [
+        "fixtures/{}-v1/L1T1/observations.json".format(codec)
+        for codec in ["av1", "h264", "vp8", "vp9"]
+    ],
+    visibility = ["//crates/pulsebeam:__pkg__"],
 )
 
 filegroup(

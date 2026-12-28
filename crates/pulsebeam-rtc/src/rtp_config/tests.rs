@@ -203,6 +203,11 @@ fn typed_udp_bootstrap_repairs_and_revokes_opaque_data_without_disturbing_contro
     video.codec.repair_payload_type = Some(99);
     video.codec.parameters = ccfb_capabilities().codecs.remove(0).parameters;
     video
+        .codec
+        .parameters
+        .feedback
+        .extend(["ccm fir".into(), "nack pli".into()]);
+    video
         .extensions
         .retain(|extension| extension.uri == MID_EXTENSION);
     video
@@ -337,6 +342,37 @@ fn typed_udp_bootstrap_repairs_and_revokes_opaque_data_without_disturbing_contro
                             assert!(!revoked);
                             sealed = Some(id);
                             break;
+                        }
+                        if matches!(transmit.kind, TransmitKind::Original { ssrc: 100 })
+                            && originals == 2
+                        {
+                            assert!(from.submit_handoff(id));
+                            let mut sibling = video.clone();
+                            sibling.encodings[0].primary = 300;
+                            sibling.encodings[0].repair = Some(301);
+                            from.update_rtp(RtpConfigurationPatch {
+                                outbound: vec![sibling],
+                                ..Default::default()
+                            })
+                            .unwrap();
+                            from.write_rtp_bounded(
+                                now,
+                                "video",
+                                Some(300),
+                                sample(100),
+                                BoundedRtp {
+                                    replace_queued: true,
+                                    ..bounded(CAP)
+                                },
+                            )
+                            .unwrap();
+                            from.discard_pending_rtp("video").unwrap();
+                            from.update_rtp(RtpConfigurationPatch {
+                                remove_encodings: [300].into(),
+                                ..Default::default()
+                            })
+                            .unwrap();
+                            assert!(from.handoff_pending(id));
                         }
                         assert!(from.resolve_handoff(id, true));
                         Output::Transmit(transmit)
@@ -570,11 +606,12 @@ fn verify_protected_metadata(
         ..Default::default()
     })
     .unwrap();
+    let scope = crate::MediaScope::new(std::num::NonZeroU128::MIN);
     let mut policy = BoundedRtp {
         max_wire_bytes: CAP - 1,
         max_primary_wire_bytes: None,
         clock: None,
-        scope: None,
+        scope: Some(scope),
         replace_queued: false,
     };
     for uri in [pulsebeam_core::dd::URI, ABS_CAPTURE_TIME_URI] {
@@ -607,6 +644,7 @@ fn verify_protected_metadata(
     let mut sent = 0_u8;
     let mut received = Vec::new();
     let mut protected_repair = false;
+    let mut refresh = Vec::new();
     for _ in 0..20 {
         now = now.checked_add(Duration::from_millis(10)).unwrap();
         for from_client in [true, false] {
@@ -616,7 +654,20 @@ fn verify_protected_metadata(
                 (&mut *edge, &mut *client)
             };
             for _ in 0..32 {
-                match from.poll(now) {
+                let output = match from.poll(now) {
+                    Output::Handoff {
+                        id,
+                        scope: offered,
+                        transmit,
+                    } => {
+                        assert_eq!(offered, Some(scope));
+                        // Loss below is after the protected send was accepted.
+                        assert!(from.resolve_handoff(id, true));
+                        Output::Transmit(transmit)
+                    }
+                    output => output,
+                };
+                match output {
                     Output::Transmit(tx) => {
                         match tx.kind {
                             TransmitKind::Original { ssrc } if ssrc == primary => {
@@ -655,6 +706,23 @@ fn verify_protected_metadata(
                             assert!(packet.extensions.contains(&extension));
                         }
                         received.push(packet.header.sequence);
+                        if received.len() == 3 {
+                            from.request_full_intra(now, primary).unwrap();
+                            assert_eq!(
+                                from.request_full_intra(now, primary),
+                                Err(WriteError::WouldBlock)
+                            );
+                            from.request_keyframe(primary).unwrap();
+                        }
+                    }
+                    Output::Event(Event::ScopedKeyframeRequested {
+                        scope: target,
+                        kind,
+                        last_primary,
+                    }) => {
+                        assert!(from_client);
+                        assert_eq!((target, last_primary), (scope, 102));
+                        refresh.push(kind);
                     }
                     Output::Event(_) => (),
                     Output::Idle { .. } => break,
@@ -663,17 +731,107 @@ fn verify_protected_metadata(
             }
         }
         if received.len() == 3
+            && refresh.len() >= 2
             && client
                 .test_feedback_received_packets()
                 .saturating_sub(acknowledged)
                 >= 3
         {
-            assert_eq!(received, [100, 102, 101]);
-            assert!(protected_repair);
-            return now;
+            break;
         }
     }
-    panic!("protected video or its CCFB did not arrive: {received:?}");
+    assert_eq!(received, [100, 102, 101]);
+    assert!(protected_repair);
+    assert_eq!(refresh.len(), 2);
+    assert!(refresh.contains(&crate::PictureRequest::Fir));
+    assert!(refresh.contains(&crate::PictureRequest::Pli));
+    assert!(
+        client
+            .test_feedback_received_packets()
+            .saturating_sub(acknowledged)
+            >= 3
+    );
+    // A pause discards the unissued tail, not the primary in the writer.
+    // Even final removal cannot decide the disposition of the last send.
+    for (sequence, written, remove) in [
+        (103u64, false, false),
+        (104, true, false),
+        (105, true, true),
+    ] {
+        for index in [sequence, sequence.checked_add(1).unwrap()] {
+            client
+                .write_rtp_bounded(now, &mid, Some(primary), sample(index), policy)
+                .unwrap();
+        }
+        let (id, transmit) = (0..20)
+            .find_map(|_| {
+                now = now.checked_add(Duration::from_millis(10)).unwrap();
+                match client.poll(now) {
+                    Output::Handoff { id, transmit, .. } => Some((id, transmit)),
+                    _ => None,
+                }
+            })
+            .expect("primary offered for retirement");
+        assert_eq!(transmit.kind, TransmitKind::Original { ssrc: primary });
+        assert!(client.submit_handoff(id));
+        let committed = client.stats().connection.transmitted_rtp_bytes;
+        if !written {
+            let mut paused = client
+                .rtp_configuration()
+                .unwrap()
+                .outbound
+                .into_iter()
+                .find(|binding| binding.mid == mid)
+                .unwrap();
+            paused.encodings[0].active = false;
+            client
+                .update_rtp(RtpConfigurationPatch {
+                    outbound: vec![paused],
+                    ..Default::default()
+                })
+                .unwrap();
+        } else {
+            client.discard_pending_rtp(&mid).unwrap();
+            client.set_rtp_encoding_active(primary, false).unwrap();
+        }
+        let progress = client.rtp_egress_progress(&mid, Some(primary)).unwrap();
+        assert_eq!(progress.issued, Some(sequence));
+        if remove {
+            client
+                .update_rtp(RtpConfigurationPatch {
+                    remove_encodings: [primary].into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        assert!(client.resolve_handoff(id, written));
+        assert!(!client.resolve_handoff(id, !written));
+        let bytes = if written {
+            transmit.payload.len() as u64
+        } else {
+            0
+        };
+        assert_eq!(
+            client.stats().connection.transmitted_rtp_bytes,
+            committed.checked_add(bytes).unwrap()
+        );
+        if remove {
+            assert!(client.rtp_sender_mid(primary).is_none());
+        } else {
+            let settled = client.rtp_egress_progress(&mid, Some(primary)).unwrap();
+            assert_eq!(
+                settled.primary,
+                if written {
+                    Some(sequence)
+                } else {
+                    progress.primary
+                }
+            );
+            assert_eq!(client.stats().connection.queued_media_bytes, 0);
+            client.set_rtp_encoding_active(primary, true).unwrap();
+        }
+    }
+    now
 }
 
 fn beyond_encoding_count() -> RtpConfiguration {
@@ -838,6 +996,96 @@ fn typed_receive_binding_is_available_before_ingress_and_fenced_on_retirement() 
     );
     assert_eq!(connection.test_receive_runtime_bytes(), retained);
     assert_eq!(connection.test_inbound_guard_bytes(), fenced);
+}
+
+#[test]
+fn ranked_receive_lookup_requires_the_installed_group_not_just_one_primary() {
+    let mut connection = connection();
+    let mut formats = capabilities();
+    let mut vp9 = codec();
+    vp9.name = Some("vp9".into());
+    vp9.fmtp.insert("profile-id".into(), "0".into());
+    formats.codecs.push(RtpCodecCapability {
+        parameters: vp9.clone(),
+        repair: true,
+    });
+    connection.set_rtp_capabilities(formats).unwrap();
+    let compiler = connection.rtp_binding_compiler().unwrap();
+    let mut group = binding("video", 400);
+    group.encodings = [(400, "z"), (100, "a"), (200, "m")]
+        .into_iter()
+        .map(|(primary, rid)| RtpEncoding {
+            primary,
+            repair: Some(primary + 1),
+            rid: Some(rid.into()),
+            active: primary != 100,
+        })
+        .collect();
+    let expected = compiler.compile(group.clone()).unwrap();
+    connection
+        .configure_compiled_rtp(CompiledRtpConfiguration {
+            inbound: vec![expected.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+    let check = |connection: &RtcConnection| {
+        for (rank, encoding) in group.encodings.iter().enumerate() {
+            let binding = connection.rtp_receive_binding_at(&expected, rank).unwrap();
+            assert_eq!(binding.primary_ssrc, encoding.primary);
+            assert_eq!(binding.rid, encoding.rid.as_deref());
+            assert_eq!(binding.declared_repair_ssrc, encoding.repair);
+            assert_eq!(binding.repair_payload_type, Some(97));
+        }
+        assert!(connection.rtp_receive_binding_at(&expected, 3).is_none());
+    };
+    check(&connection);
+    connection.set_rtp_encoding_active(400, false).unwrap();
+    connection.set_rtp_encoding_active(100, true).unwrap();
+    check(&connection);
+
+    let stale = |changed| {
+        let other = compiler.compile(changed).unwrap();
+        assert!(connection.rtp_receive_binding_at(&other, 2).is_none());
+    };
+    let mut changed = group.clone();
+    changed.codec.parameters = vp9;
+    stale(changed);
+    let mut changed = group.clone();
+    changed.encodings[0].repair = Some(501);
+    stale(changed);
+    let mut changed = group.clone();
+    changed.extensions.swap(0, 1);
+    let equivalent = compiler.compile(changed.clone()).unwrap();
+    assert!(connection.rtp_receive_binding_at(&equivalent, 2).is_some());
+    changed.extensions[0].id = 15;
+    stale(changed);
+    let mut reordered = group.clone();
+    reordered.encodings.swap(0, 1);
+    reordered.extensions.reverse();
+    let replacement = compiler.compile(reordered).unwrap();
+    connection
+        .update_compiled_rtp(CompiledRtpConfigurationPatch {
+            inbound: vec![replacement.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+    // Even the unchanged third primary cannot carry the old slot meanings.
+    assert!(connection.rtp_receive_binding(200).is_some());
+    assert!(connection.rtp_receive_binding_at(&expected, 2).is_none());
+    assert_eq!(
+        connection
+            .rtp_receive_binding_at(&replacement, 0)
+            .unwrap()
+            .primary_ssrc,
+        100
+    );
+    connection
+        .update_rtp(RtpConfigurationPatch {
+            remove_encodings: [400].into_iter().collect(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(connection.rtp_receive_binding_at(&replacement, 0).is_none());
 }
 
 #[test]
@@ -1121,6 +1369,50 @@ fn data_only_start_declares_feedback_and_atomic_duplex_encoding_configuration() 
                 .any(|sender| sender.ssrc == primary)
         );
     }
+}
+
+#[test]
+fn inactive_template_reserves_identity_without_installing_media() {
+    let mut registry = RtpConfigurationState::with_capabilities(capabilities()).unwrap();
+    let compiler = registry.compiler().unwrap();
+    registry
+        .reserve_audio_template("template".into(), Some(42))
+        .unwrap();
+    for outbound in [true, false] {
+        for (mid, primary) in [("template", 60), ("fresh", 42), ("fresh", 41)] {
+            let mut candidate = binding(mid, primary);
+            candidate.encodings[0].active = false;
+            let mut patch = RtpConfigurationPatch::default();
+            if outbound {
+                patch.outbound.push(candidate);
+            } else {
+                patch.inbound.push(candidate);
+            }
+            let compiled = compiler.compile_patch(patch).unwrap();
+            assert!(matches!(
+                registry.stage_compiled_patch(compiled),
+                Err(RtpConfigurationError::Collision)
+            ));
+            assert!(registry.snapshot().is_none());
+            assert_eq!(registry.issued.len(), 1);
+        }
+    }
+    let config = RtpConfiguration {
+        inbound: vec![binding("fresh", 60)],
+        outbound: vec![binding("out", 80)],
+    };
+    let update = registry.stage(config.clone()).unwrap();
+    registry.commit(update);
+    assert_eq!(registry.snapshot(), Some(config));
+    let update = registry.stage(RtpConfiguration::default()).unwrap();
+    registry.commit(update);
+    assert!(matches!(
+        registry.stage(RtpConfiguration {
+            inbound: vec![binding("later", 42)],
+            ..Default::default()
+        }),
+        Err(RtpConfigurationError::Collision)
+    ));
 }
 
 #[test]
@@ -1454,6 +1746,7 @@ fn metadata_storage_and_guard_budgets_replace_binding_and_lifetime_quotas() {
     assert_eq!(
         physical
             .egress_facts(crate::id::SenderId::new(1).unwrap())
+            .unwrap()
             .rtcp
             .as_ref(),
         Some(&light.rtcp)
@@ -2332,6 +2625,7 @@ fn maximum_typed_namespaces_are_included_before_original_write_admission() {
     let mid = declared.mid.clone();
     let mut egress = crate::egress::MediaEgress::new(
         Box::new([]),
+        false,
         &[7; 32],
         65536,
         65536,
@@ -2353,7 +2647,7 @@ fn maximum_typed_namespaces_are_included_before_original_write_admission() {
             true,
         )
         .unwrap();
-    egress.commit_configuration(update);
+    egress.commit_configuration(update, now);
     let write = |bytes| crate::RtpWrite {
         sequence: 0,
         timestamp: 0,
@@ -2389,6 +2683,7 @@ fn pause_preserves_egress_but_terminal_omission_requires_a_fresh_identity() {
     let now = Instant::now();
     let mut egress = crate::egress::MediaEgress::new(
         Box::new([]),
+        false,
         &[7; 32],
         65536,
         65536,
@@ -2428,11 +2723,12 @@ fn pause_preserves_egress_but_terminal_omission_requires_a_fresh_identity() {
             .into_iter()
             .map(|(id, uri)| (id, uri.into()))
             .collect(),
-        ..bootstrap_binding.egress_facts(id)
+        ..bootstrap_binding.egress_facts(id).unwrap()
     };
-    assert_eq!(bootstrap_binding.egress_facts(id), expected);
+    assert_eq!(bootstrap_binding.egress_facts(id).unwrap(), expected);
     let mut bootstrap = crate::egress::MediaEgress::new(
         Box::new([expected]),
+        false,
         &[7; 32],
         65536,
         65536,
@@ -2444,6 +2740,24 @@ fn pause_preserves_egress_but_terminal_omission_requires_a_fresh_identity() {
         bootstrap.declared_answer_fid("v", Some(primary)),
         Some([primary, repair])
     );
+    // The same MID, PT, rate, SSRC pair and feedback cannot turn the
+    // negotiated VP8 sender into a VP9 sender during typed adoption.
+    let mut changed = bootstrap_binding.clone();
+    changed.binding.codec.parameters.name = Some("vp9".into());
+    assert!(matches!(
+        bootstrap.stage_configuration(
+            &[(changed, true)],
+            &[7; 32],
+            &[],
+            ConfigurationScope::Scoped,
+        ),
+        Err(RtpConfigurationError::Collision)
+    ));
+    assert_eq!(
+        bootstrap.profile("v", Some(primary)),
+        Some(crate::CodecProfile::Vp8)
+    );
+    assert_eq!(bootstrap.profile("v", Some(repair)), None);
     let adopted = bootstrap
         .stage_configuration(
             &[(bootstrap_binding, true)],
@@ -2453,7 +2767,7 @@ fn pause_preserves_egress_but_terminal_omission_requires_a_fresh_identity() {
         )
         .unwrap();
     assert_eq!(bootstrap.retiring_ssrcs(&adopted).count(), 0);
-    bootstrap.commit_configuration(adopted);
+    bootstrap.commit_configuration(adopted, now);
     assert_eq!(bootstrap.stats().1.len(), 1);
     assert_eq!(bootstrap.stats().1[0].ssrc, primary);
     assert_eq!(
@@ -2479,7 +2793,7 @@ fn pause_preserves_egress_but_terminal_omission_requires_a_fresh_identity() {
             true,
         )
         .unwrap();
-    egress.commit_configuration(update);
+    egress.commit_configuration(update, now);
     assert_eq!(egress.declared_answer_fid("other", Some(200)), None);
     let reserved = egress.test_runtime_bytes();
     let replacement_budget = reserved
@@ -2487,6 +2801,7 @@ fn pause_preserves_egress_but_terminal_omission_requires_a_fresh_identity() {
         .unwrap();
     let mut constrained = crate::egress::MediaEgress::new(
         Box::new([]),
+        false,
         &[7; 32],
         65536,
         65536,
@@ -2502,7 +2817,7 @@ fn pause_preserves_egress_but_terminal_omission_requires_a_fresh_identity() {
             true,
         )
         .unwrap();
-    constrained.commit_configuration(update);
+    constrained.commit_configuration(update, now);
     let mut fresh = physical.clone();
     fresh.binding.encodings[0].primary = 100;
     fresh.binding.encodings[0].repair = Some(101);
@@ -2519,12 +2834,12 @@ fn pause_preserves_egress_but_terminal_omission_requires_a_fresh_identity() {
     let update = constrained
         .stage_configuration(&[(physical.clone(), false)], &[7; 32], &[], false)
         .unwrap();
-    constrained.commit_configuration(update);
+    constrained.commit_configuration(update, now);
     assert_eq!(constrained.test_runtime_bytes(), reserved);
     let update = constrained
         .stage_configuration(&[], &[7; 32], &[0], false)
         .unwrap();
-    constrained.commit_configuration(update);
+    constrained.commit_configuration(update, now);
     assert!(matches!(
         constrained.stage_configuration(&[(physical.clone(), true)], &[7; 32], &[], false),
         Err(RtpConfigurationError::Collision)
@@ -2538,7 +2853,7 @@ fn pause_preserves_egress_but_terminal_omission_requires_a_fresh_identity() {
     let update = constrained
         .stage_configuration(&[(fresh, true)], &[7; 32], &[], false)
         .unwrap();
-    constrained.commit_configuration(update);
+    constrained.commit_configuration(update, now);
     assert_eq!(constrained.test_runtime_bytes(), replacement_budget);
     let replacement = PhysicalBinding {
         outbound: true,
@@ -2547,19 +2862,19 @@ fn pause_preserves_egress_but_terminal_omission_requires_a_fresh_identity() {
     let update = constrained
         .stage_configuration(&[(replacement.clone(), true)], &[7; 32], &[], true)
         .unwrap();
-    constrained.commit_configuration(update);
+    constrained.commit_configuration(update, now);
     constrained.admit(now, "v", packet()).unwrap();
     let update = constrained
         .stage_configuration(&[(replacement, false)], &[7; 32], &[], false)
         .unwrap();
-    constrained.commit_configuration(update);
+    constrained.commit_configuration(update, now);
     assert!(constrained.test_runtime_bytes() <= replacement_budget);
 
     egress.admit(now, "v", packet()).unwrap();
     egress.admit(now, "other", packet()).unwrap();
     let charge = egress.stats().0.queued_transport_bytes;
     assert_eq!(egress.stats().1[0].queued_packets, 1);
-    egress.set_encoding_active(0, false).unwrap();
+    egress.set_encoding_active(0, false, now).unwrap();
     assert_eq!(egress.stats().1[0].queued_packets, 0);
     assert_eq!(egress.stats().1[1].ssrc, 200);
     assert_eq!(egress.stats().1[1].queued_packets, 1);
@@ -2587,7 +2902,7 @@ fn pause_preserves_egress_but_terminal_omission_requires_a_fresh_identity() {
         .unwrap();
     drop(staged);
     assert_eq!(egress.stats().1.len(), 2);
-    egress.set_encoding_active(0, true).unwrap();
+    egress.set_encoding_active(0, true, now).unwrap();
     assert_eq!(egress.stats().1.len(), 2);
     assert_eq!(egress.stats().1[0].ssrc, 0);
     let next = |sequence| crate::RtpWrite {
@@ -2608,7 +2923,7 @@ fn pause_preserves_egress_but_terminal_omission_requires_a_fresh_identity() {
         egress.retiring_ssrcs(&update).collect::<Vec<_>>(),
         vec![0, 1]
     );
-    egress.commit_configuration(update);
+    egress.commit_configuration(update, now);
     assert_eq!(egress.stats().1.len(), 1);
     assert_eq!(egress.stats().1[0].ssrc, 200);
     assert_eq!(egress.stats().1[0].queued_packets, 1);
@@ -2623,7 +2938,7 @@ fn pause_preserves_egress_but_terminal_omission_requires_a_fresh_identity() {
     let update = egress
         .stage_configuration(&[(replacement, true)], &[7; 32], &[], false)
         .unwrap();
-    egress.commit_configuration(update);
+    egress.commit_configuration(update, now);
     assert_eq!(egress.stats().1.len(), 2);
     assert_eq!(egress.stats().1[1].ssrc, 100);
     assert_eq!(egress.stats().1[1].transmitted_packets, 0);
@@ -2639,7 +2954,7 @@ fn pause_preserves_egress_but_terminal_omission_requires_a_fresh_identity() {
             .collect::<std::collections::BTreeSet<_>>(),
         std::collections::BTreeSet::from([100, 200, 201])
     );
-    egress.commit_configuration(update);
+    egress.commit_configuration(update, now);
     assert!(egress.stats().1.is_empty());
     let desired: Vec<_> = beyond_encoding_count()
         .outbound
@@ -2658,7 +2973,7 @@ fn pause_preserves_egress_but_terminal_omission_requires_a_fresh_identity() {
     let staged = egress
         .stage_configuration(&desired, &[7; 32], &[], true)
         .unwrap();
-    egress.commit_configuration(staged);
+    egress.commit_configuration(staged, now);
     assert!(egress.test_runtime_bytes() > before);
     for index in [0usize, 256] {
         egress
@@ -2672,6 +2987,58 @@ fn pause_preserves_egress_but_terminal_omission_requires_a_fresh_identity() {
     assert_eq!(egress.stats().1[0].queued_packets, 2);
     assert_eq!(egress.stats().1[256].ssrc, 20_512);
     assert_eq!(egress.stats().1[256].queued_packets, 1);
+}
+
+#[test]
+fn sender_adoption_cannot_raise_h264_level_on_an_existing_ssrc() {
+    let id = crate::id::SenderId::new(1).unwrap();
+    let (primary, repair, _) = crate::egress::sender_rtp_identity(&[7; 32], id);
+    let mut outbound = PhysicalBinding {
+        outbound: true,
+        binding: binding("screen", primary),
+    };
+    outbound.binding.encodings[0].repair = Some(repair);
+    let params = &mut outbound.binding.codec.parameters;
+    params.name = Some("h264".into());
+    params.fmtp = [
+        ("packetization-mode".into(), "1".into()),
+        ("profile-level-id".into(), "42e01f".into()),
+    ]
+    .into();
+    let current = params.profile().unwrap();
+    let mut egress = crate::egress::MediaEgress::new(
+        Box::new([outbound.egress_facts(id).unwrap()]),
+        false,
+        &[7; 32],
+        65536,
+        65536,
+        crate::ConnectionLimits::DEFAULT_MAX_SEND_RUNTIME_BYTES,
+        Instant::now(),
+    )
+    .unwrap();
+    let mut raised = outbound.clone();
+    raised
+        .binding
+        .codec
+        .parameters
+        .fmtp
+        .insert("profile-level-id".into(), "42e028".into());
+    assert!(matches!(
+        egress.stage_configuration(&[(raised, true)], &[7; 32], &[], ConfigurationScope::Scoped),
+        Err(RtpConfigurationError::Collision)
+    ));
+    assert_eq!(egress.profile("screen", None), Some(current));
+    let paused = egress
+        .stage_configuration(
+            &[(outbound, false)],
+            &[7; 32],
+            &[],
+            ConfigurationScope::Scoped,
+        )
+        .unwrap();
+    egress.commit_configuration(paused, Instant::now());
+    assert_eq!(egress.profile("screen", None), None);
+    assert_eq!(egress.profile("screen", Some(primary)), Some(current));
 }
 
 #[test]
@@ -2925,6 +3292,47 @@ fn codec_parameter_model_accepts_opus_vp8_h264_and_representative_vp9_without_en
             }
         );
     }
+}
+
+#[test]
+fn independent_limits_are_narrower_than_direct_codec_negotiation() {
+    use crate::CodecProfile;
+    use pulsebeam_core::media::independent::Codec;
+    let adapt = |profile: CodecProfile| profile.independent_video(1280, 720);
+    let h264 = |id, mode| CodecProfile::H264 {
+        profile_level_id: Some(id),
+        packetization_mode: mode,
+        level_asymmetry_allowed: true,
+    };
+    let av1 = |profile, level_idx, tier| CodecProfile::Av1 {
+        profile,
+        level_idx,
+        tier,
+    };
+    for unsupported in [
+        CodecProfile::Opus,
+        CodecProfile::Opaque,
+        CodecProfile::Vp9 { profile_id: 2 },
+        h264(0x42e01f, 0),
+        h264(0x64001f, 1),
+        h264(0x42e0ff, 1),
+        h264(0x42f00b, 1),
+        av1(1, 5, 0),
+        av1(0, 31, 0),
+        av1(0, 5, 2),
+    ] {
+        assert!(adapt(unsupported).is_none(), "{unsupported:?}");
+    }
+    assert!(CodecProfile::Vp8.independent_video(1280, 0).is_none());
+    let Some(Codec::H264(h264)) = adapt(h264(0x4d8028, 1)) else {
+        panic!("equivalent constrained baseline")
+    };
+    assert_eq!((h264.width, h264.height, h264.level_idc), (1280, 720, 40));
+    let Some(Codec::Av1(main)) = adapt(av1(0, 12, 1)) else {
+        panic!("main profile")
+    };
+    assert_eq!((main.width, main.height, main.level), (1280, 720, 12));
+    assert!(main.high_tier && !main.ten_bit && !main.monochrome);
 }
 
 #[test]

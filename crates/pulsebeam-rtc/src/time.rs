@@ -39,6 +39,10 @@ impl MonotonicObserver {
         self.last
     }
 
+    pub(crate) const fn last(&self) -> Instant {
+        self.last
+    }
+
     pub(crate) const fn regressions(&self) -> u64 {
         self.regressions
     }

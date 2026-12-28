@@ -5,7 +5,7 @@
 
 use crate::SimulationWorld;
 use pulsebeam_webrtc_sys::{
-    EncodedPicture, SessionRuntime, StockVideoEncoding, VideoCodecFormat,
+    EncodedPicture, EncodedVideoCodec, SessionRuntime, StockVideoEncoding, VideoCodecFormat,
     VideoEncoderFactoryHandle, VideoFrame,
 };
 use std::sync::{Arc, Mutex};
@@ -62,7 +62,7 @@ pub fn stock_h264_fixture(
         world,
         temporal_layers,
         frames,
-        false,
+        Pattern::Sequence,
         H264_180P_500_KBPS,
         1_000,
     )
@@ -80,7 +80,7 @@ pub fn stock_h264_fixture_for_encoding(
         world,
         temporal_layers,
         frames,
-        false,
+        Pattern::Sequence,
         encoding,
         encoding.bitrate_kbps,
     )
@@ -90,23 +90,41 @@ pub fn stock_h264_fixture_for_encoding(
 pub fn stock_h264_solid_fixture(
     world: &SimulationWorld,
 ) -> FixtureResult<Vec<NativeH264AccessUnit>> {
-    encode_fixture(world, 1, 2, true, H264_180P_500_KBPS, 1_000)
+    encode_fixture(
+        world,
+        1,
+        2,
+        Pattern::SolidEntries,
+        H264_180P_500_KBPS,
+        1_000,
+    )
+}
+
+fn h264_format() -> VideoCodecFormat {
+    VideoCodecFormat::new("H264")
+        .with_parameter("packetization-mode", "1")
+        .with_parameter("profile-level-id", "42e01f")
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Pattern {
+    SolidEntries,
+    Splice(u8),
+    Periodic(u32),
+    Sequence,
 }
 
 fn encode_fixture(
     world: &SimulationWorld,
     temporal_layers: u8,
     frames: u32,
-    solid: bool,
+    pattern: Pattern,
     encoding: NativeH264FixtureEncoding,
     max_bitrate_kbps: u32,
 ) -> FixtureResult<Vec<NativeH264AccessUnit>> {
-    let format = VideoCodecFormat::new("H264")
-        .with_parameter("packetization-mode", "1")
-        .with_parameter("profile-level-id", "42e01f");
     encode_video(
         world,
-        &format,
+        &h264_format(),
         StockVideoEncoding {
             width: encoding.width,
             height: encoding.height,
@@ -115,32 +133,115 @@ fn encode_fixture(
             temporal_layers,
         },
         frames,
-        solid,
+        pattern,
         capture_h264,
     )
 }
 
 /// One fragmented 720p keyframe from pinned libaom, without a peer or worker thread.
 pub fn stock_av1_keyframe(world: &SimulationWorld) -> FixtureResult<Vec<u8>> {
-    let encoding = StockVideoEncoding {
-        width: 1280,
-        height: 720,
-        bitrate_kbps: 1_000,
-        max_bitrate_kbps: 1_000,
-        temporal_layers: 1,
+    let mut pictures = stock_720p(world, &VideoCodecFormat::new("AV1"), 1, Pattern::Sequence)?;
+    match pictures.pop() {
+        Some((true, data)) => Ok(data),
+        _ => Err(std::io::Error::other("stock AV1 produced no keyframe").into()),
+    }
+}
+
+/// One marked entry and its actual predicted successor from the same encoder.
+pub fn stock_splice(
+    world: &SimulationWorld,
+    codec: EncodedVideoCodec,
+    index: u8,
+) -> FixtureResult<[Vec<u8>; 2]> {
+    // Pre-roll the H.264 encoder so adjacent sources alternate idr_pic_id.
+    let (format, prefix) = match codec {
+        EncodedVideoCodec::H264 { .. } => (h264_format(), u32::from(index)),
+        EncodedVideoCodec::Vp8 { .. } => (VideoCodecFormat::new("VP8"), 0),
+        EncodedVideoCodec::Av1 => (VideoCodecFormat::new("AV1"), 0),
     };
+    let mut pictures = stock_720p(world, &format, prefix + 2, Pattern::Splice(index))?;
+    let delta = pictures.pop();
+    match (pictures.pop(), delta) {
+        (Some((true, entry)), Some((false, delta))) => Ok([entry, delta]),
+        _ => Err(std::io::Error::other(format!("stock {codec:?} needs an entry and delta")).into()),
+    }
+}
+
+pub struct StockPicture {
+    pub timestamp: u32,
+    pub keyframe: bool,
+    pub data: Vec<u8>,
+}
+
+/// One independent encoder for the 120 common-clock samples of Fabric Appendix E.
+pub fn stock_periodic(
+    world: &SimulationWorld,
+    format: &VideoCodecFormat,
+    width: u16,
+    height: u16,
+    period: u32,
+) -> FixtureResult<Vec<StockPicture>> {
+    assert!(period > 0 && width >= 40 && width.is_multiple_of(40));
     encode_video(
         world,
-        &VideoCodecFormat::new("AV1"),
-        encoding,
-        1,
-        false,
-        |image| image.keyframe.then(|| image.data.to_vec()),
-    )?
-    .into_iter()
-    .flatten()
-    .next()
-    .ok_or_else(|| std::io::Error::other("stock AV1 produced no keyframe").into())
+        format,
+        StockVideoEncoding {
+            width,
+            height,
+            bitrate_kbps: 1_000,
+            max_bitrate_kbps: 1_000,
+            temporal_layers: 1,
+        },
+        120,
+        Pattern::Periodic(period),
+        |image| StockPicture {
+            timestamp: image.rtp_timestamp,
+            keyframe: image.keyframe,
+            data: image.data.to_vec(),
+        },
+    )
+}
+
+// Scale the same textured chart and seven-bit sample counter at each rank.
+// Fill a tile row once, not once per pixel of every 720p input.
+fn chart(luma: &mut [u8], width: usize, index: u32) {
+    let tile = width / 40;
+    for (y, band) in luma.chunks_mut(width * tile).enumerate() {
+        let (first, rows) = band.split_at_mut(width);
+        for (x, block) in first.chunks_exact_mut(tile).enumerate() {
+            let value = if y < 2 && x < 14 {
+                if index & (1 << (x / 2)) == 0 { 32 } else { 224 }
+            } else {
+                32 + (((x * 173) ^ (y * 91) ^ (x * y * 17)) % 192) as u8
+            };
+            block.fill(value);
+        }
+        for row in rows.chunks_exact_mut(width) {
+            row.copy_from_slice(first);
+        }
+    }
+}
+
+fn stock_720p(
+    world: &SimulationWorld,
+    format: &VideoCodecFormat,
+    frames: u32,
+    pattern: Pattern,
+) -> FixtureResult<Vec<(bool, Vec<u8>)>> {
+    encode_video(
+        world,
+        format,
+        StockVideoEncoding {
+            width: 1280,
+            height: 720,
+            bitrate_kbps: 1_000,
+            max_bitrate_kbps: 1_000,
+            temporal_layers: 1,
+        },
+        frames,
+        pattern,
+        |image| (image.keyframe, image.data.to_vec()),
+    )
 }
 
 fn encode_video<T: Send + 'static>(
@@ -148,7 +249,7 @@ fn encode_video<T: Send + 'static>(
     format: &VideoCodecFormat,
     fields: StockVideoEncoding,
     frames: u32,
-    solid: bool,
+    pattern: Pattern,
     map: fn(EncodedPicture<'_>) -> T,
 ) -> FixtureResult<Vec<T>> {
     if !(1..=120).contains(&frames) {
@@ -164,20 +265,38 @@ fn encode_video<T: Send + 'static>(
     })?;
     let width = usize::from(fields.width);
     let height = usize::from(fields.height);
+    let solid = pattern == Pattern::SolidEntries;
     for index in 0..frames {
         let mut pixels = vec![96; width * height * 3 / 2];
-        for y in 0..height {
-            for x in 0..width {
-                pixels[y * width + x] = if format.name == "AV1" {
-                    let tile = ((x / 8) * 173) ^ ((y / 8) * 91) ^ ((x / 64) * (y / 64) * 17);
-                    32 + (tile % 192) as u8
-                } else if (solid && index == 0)
-                    || (!solid && (x / 32 + y / 30 + usize::try_from(index / 8)?) % 2 == 0)
-                {
-                    48
-                } else {
-                    176
-                };
+        if matches!(pattern, Pattern::Periodic(_)) {
+            chart(&mut pixels[..width * height], width, index);
+        } else {
+            for y in 0..height {
+                for x in 0..width {
+                    pixels[y * width + x] = if format.name == "AV1" {
+                        let tile = ((x / 8) * 173) ^ ((y / 8) * 91) ^ ((x / 64) * (y / 64) * 17);
+                        32 + (tile % 192) as u8
+                    } else if (solid && index == 0)
+                        || (!solid && (x / 32 + y / 30 + usize::try_from(index / 8)?) % 2 == 0)
+                    {
+                        48
+                    } else {
+                        176
+                    };
+                }
+            }
+        }
+        let keyframe = match pattern {
+            Pattern::Periodic(period) => index.is_multiple_of(period),
+            Pattern::Sequence => index == 0,
+            Pattern::SolidEntries => true,
+            Pattern::Splice(_) => index + 1 < frames,
+        };
+        if let Pattern::Splice(source) = pattern {
+            // Repeating an entry instead of decoding its successor must fail the pixel check.
+            let stamp = 48 + 64 * (source % 3) + 32 * u8::from(!keyframe);
+            for row in pixels.chunks_exact_mut(width).take(64) {
+                row.iter_mut().take(64).for_each(|y| *y = stamp);
             }
         }
         let frame = VideoFrame::i420(
@@ -187,10 +306,7 @@ fn encode_video<T: Send + 'static>(
             i64::from(index) * 33_333,
             index * 3_000,
         )?;
-        check(
-            encoder.encode(&frame, index == 0 || solid)?,
-            "encode stock picture",
-        )?;
+        check(encoder.encode(&frame, keyframe)?, "encode stock picture")?;
         world.pump();
     }
     check(encoder.release(), "release encoder")?;

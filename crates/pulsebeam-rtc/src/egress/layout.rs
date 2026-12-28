@@ -84,21 +84,25 @@ impl<'a> Header<'a> {
 }
 
 pub(super) fn original(sender: &Sender, media: &RtpWrite, emit_mid: bool) -> Option<PacketLayout> {
-    Header::sender(sender, false, emit_mid).media(
+    packet(
+        sender,
         media.payload.len(),
-        false,
         &media.extensions,
-        |uri| media_extension_id(sender, uri),
+        emit_mid,
+        false,
     )
 }
 
-pub(super) fn repair(sender: &Sender, media: &RtpWrite, emit_mid: bool) -> Option<PacketLayout> {
-    Header::sender(sender, true, emit_mid).media(
-        media.payload.len(),
-        true,
-        &media.extensions,
-        |uri| media_extension_id(sender, uri),
-    )
+pub(super) fn packet(
+    sender: &Sender,
+    payload: usize,
+    extensions: &[RtpExtension],
+    emit_mid: bool,
+    repair: bool,
+) -> Option<PacketLayout> {
+    Header::sender(sender, repair, emit_mid).media(payload, repair, extensions, |uri| {
+        media_extension_id(sender, uri)
+    })
 }
 
 impl RtpBinding {

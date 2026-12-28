@@ -98,6 +98,12 @@ pub struct RtpEncoding {
     pub active: bool,
 }
 
+impl RtpEncoding {
+    fn same_source(&self, other: &Self) -> bool {
+        self.primary == other.primary && self.repair == other.repair && self.rid == other.rid
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RtcpParameters {
     pub cname: String,
@@ -350,6 +356,7 @@ impl PhysicalBinding {
                     congestion: true,
                     nack: codec.parameters.feedback.contains("nack"),
                     pli: codec.parameters.feedback.contains("nack pli"),
+                    fir: codec.parameters.feedback.contains("ccm fir"),
                 },
                 payload_type: codec.payload_type,
                 clock_rate: codec.parameters.clock_rate,
@@ -384,11 +391,15 @@ impl PhysicalBinding {
     pub(crate) fn egress_facts(
         &self,
         id: crate::id::SenderId,
-    ) -> crate::negotiation::EgressSenderFacts {
+    ) -> Result<crate::negotiation::EgressSenderFacts, RtpConfigurationError> {
         let codec = &self.binding.codec;
-        crate::negotiation::EgressSenderFacts {
+        let profile = codec
+            .parameters
+            .validated_profile()
+            .ok_or(RtpConfigurationError::Unsupported)?;
+        Ok(crate::negotiation::EgressSenderFacts {
             id,
-            kind: self.binding.kind,
+            profile,
             rtcp: Some(self.binding.rtcp.clone()),
             mid: self.binding.mid.clone().into_boxed_str(),
             payload_type: codec.payload_type,
@@ -410,7 +421,7 @@ impl PhysicalBinding {
                 .filter(|e| crate::negotiation::forward_extension(&e.uri))
                 .map(|e| (e.id, e.uri.clone().into_boxed_str()))
                 .collect(),
-        }
+        })
     }
 }
 
@@ -422,6 +433,7 @@ pub(crate) struct RtpConfigurationState {
     by_mid: BTreeMap<(bool, String), u64>,
     live: BTreeMap<u32, CurrentEncodingLocation>,
     issued: BTreeMap<u32, bool>,
+    audio_template_mid: Option<Box<str>>,
     live_metadata_bytes: usize,
     inbound_reserved: usize,
     next_record: Option<u64>,
@@ -443,6 +455,22 @@ struct CurrentBinding {
     order: u64,
     binding: RtpBinding,
     extension_order: Box<[usize]>,
+}
+
+impl CurrentBinding {
+    fn matches_media(&self, other: &RtpBinding, order: &[usize]) -> bool {
+        let installed = &self.binding;
+        installed.mid == other.mid
+            && installed.kind == other.kind
+            && installed.codec == other.codec
+            && installed.rtcp == other.rtcp
+            && installed.extmap_allow_mixed == other.extmap_allow_mixed
+            && self
+                .extension_order
+                .iter()
+                .map(|&i| installed.extensions.get(i))
+                .eq(order.iter().map(|&i| other.extensions.get(i)))
+    }
 }
 
 // Record identities are monotonic; encoding locations never identify media runtime.
@@ -540,6 +568,34 @@ impl RtpConfigurationState {
             live_metadata_bytes,
             ..Self::default()
         })
+    }
+
+    pub(crate) fn reserve_audio_template(
+        &mut self,
+        mid: Box<str>,
+        ssrc: Option<u32>,
+    ) -> Result<(), RtpConfigurationError> {
+        let limits = &self
+            .capabilities
+            .as_ref()
+            .ok_or(RtpConfigurationError::CapabilityState)?
+            .limits;
+        let bytes = storage::reserve_replacement(
+            self.live_metadata_bytes,
+            0,
+            mid.len(),
+            limits.max_live_metadata_bytes,
+        )
+        .ok_or(RtpConfigurationError::Capacity)?;
+        if let Some(ssrc) = ssrc {
+            if self.issued.len() >= storage::guard_capacity(limits.max_identity_guard_bytes) {
+                return Err(RtpConfigurationError::Capacity);
+            }
+            self.issued.insert(ssrc, false);
+        }
+        self.live_metadata_bytes = bytes;
+        self.audio_template_mid = Some(mid);
+        Ok(())
     }
 
     pub(crate) fn stage(
@@ -848,6 +904,9 @@ impl RtpConfigurationState {
         }
         let mut identities = BTreeSet::new();
         for record in update.changes.values().flatten() {
+            if self.audio_template_mid.as_deref() == Some(record.binding.mid.as_str()) {
+                return Err(Error::Collision);
+            }
             let opposite = (!record.outbound, record.binding.mid.clone());
             let other = mids.get(&opposite).or_else(|| {
                 self.by_mid
@@ -892,7 +951,7 @@ impl RtpConfigurationState {
                     outbound: record.outbound,
                     binding: physical,
                 };
-                if !self.matches_current(&physical) {
+                if !self.matches_current(record, encoding) {
                     if std::iter::once(encoding.primary)
                         .chain(encoding.repair)
                         .any(|ssrc| self.issued.contains_key(&ssrc))
@@ -934,37 +993,42 @@ impl RtpConfigurationState {
         Ok(update)
     }
 
-    fn matches_current(&self, physical: &PhysicalBinding) -> bool {
-        let Some(location) = self.live.get(&physical.encoding().primary) else {
+    fn matches_current(&self, incoming: &CurrentBinding, encoding: &RtpEncoding) -> bool {
+        let Some(location) = self.live.get(&encoding.primary) else {
             return false;
         };
         let Some(record) = self.records.get(&location.record) else {
             return false;
         };
-        let binding = &record.binding;
-        let Some(encoding) = binding.encodings.get(location.encoding_index) else {
-            return false;
-        };
-        let incoming = physical.encoding();
-        record.outbound == physical.outbound
-            && binding.mid == physical.binding.mid
-            && binding.kind == physical.binding.kind
-            && binding.codec == physical.binding.codec
-            && binding.rtcp == physical.binding.rtcp
-            && binding.extmap_allow_mixed == physical.binding.extmap_allow_mixed
-            && encoding.primary == incoming.primary
-            && encoding.repair == incoming.repair
-            && encoding.rid == incoming.rid
-            && binding.extensions.len() == physical.binding.extensions.len()
-            && binding.extensions.iter().all(|old| {
-                physical
-                    .binding
-                    .extensions
-                    .binary_search_by_key(&old.id, |extension| extension.id)
-                    .ok()
-                    .and_then(|index| physical.binding.extensions.get(index))
-                    .is_some_and(|new| old.uri == new.uri)
-            })
+        record.outbound == incoming.outbound
+            && record.matches_media(&incoming.binding, &incoming.extension_order)
+            && record
+                .binding
+                .encodings
+                .get(location.encoding_index)
+                .is_some_and(|old| old.same_source(encoding))
+    }
+
+    pub(crate) fn inbound_primary_at(
+        &self,
+        expected: &CompiledRtpBinding,
+        rank: usize,
+    ) -> Option<u32> {
+        let group = expected.description();
+        let primary = group.encodings.get(rank)?.primary;
+        let record = self.record_by_primary(primary)?;
+        let installed = &record.binding.encodings;
+        // RTC can retain a physical stream while changing its group. That
+        // does not preserve the meaning of a publication's configured slots.
+        (!record.outbound
+            && self.capabilities.as_ref()?.matches(&expected.capabilities)
+            && record.matches_media(group, &expected.extension_order)
+            && installed.len() == group.encodings.len()
+            && installed
+                .iter()
+                .zip(&group.encodings)
+                .all(|(a, b)| a.same_source(b)))
+        .then_some(primary)
     }
 
     pub(crate) fn stage_activity(

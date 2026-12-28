@@ -180,6 +180,87 @@ fn admitted_cut_replaces_only_uncommitted_writes() {
 }
 
 #[test]
+fn failed_batch_handoff_burns_only_protected_positions_and_stops_the_tail() {
+    let mut fixture = PeerFixture::connected();
+    let source = fixture.send_source(b"picture");
+    let mid = fixture.sender_mid.clone();
+    let policy = BoundedRtp {
+        max_wire_bytes: 1200,
+        max_primary_wire_bytes: None,
+        clock: None,
+        scope: Some(pulsebeam_rtc::MediaScope::new(std::num::NonZeroU128::MIN)),
+        replace_queued: false,
+    };
+    fixture.refuse_original_handoffs([65535]);
+    let batch = (65534..=65537)
+        .map(|n| (rtp_write(source.clone(), n), policy))
+        .collect();
+    fixture
+        .connection
+        .write_fabric_rtp_batch(fixture.at(), &mid, None, batch, None)
+        .unwrap();
+    assert_eq!(fixture.receive_egress().0.sequence_number, 65534);
+    fixture.drive_for(Duration::from_millis(100));
+    assert!(fixture.handoff_losses_consumed());
+    let progress = fixture.connection.rtp_egress_progress(&mid, None).unwrap();
+    assert_eq!(
+        (progress.primary, progress.issued),
+        (Some(65534), Some(65535))
+    );
+    let stats = fixture.connection.stats();
+    assert_eq!(stats.senders[0].transmitted_packets, 1);
+    assert_eq!(stats.senders[0].queued_packets, 0);
+    assert_eq!(stats.connection.queued_media_bytes, 0);
+    fixture
+        .connection
+        .write_rtp_bounded(fixture.at(), &mid, None, rtp_write(source, 65536), policy)
+        .unwrap();
+    assert_eq!(fixture.receive_egress().0.sequence_number, 0);
+}
+
+#[test]
+fn withdrawing_one_parent_cancels_its_whole_batch_but_not_the_next_unit() {
+    use std::num::{NonZeroU64, NonZeroU128};
+    let mut fixture = PeerFixture::connected();
+    let source = fixture.send_source(b"overlap");
+    let mid = fixture.sender_mid.clone();
+    let now = fixture.at();
+    let owner = pulsebeam_rtc::MediaScope::new(NonZeroU128::MIN);
+    let scope = |n, parent| owner.with_source(n, Some((parent, now + Duration::from_secs(1))));
+    let write = |n, parent| {
+        (
+            rtp_write(source.clone(), n),
+            BoundedRtp {
+                max_wire_bytes: 1200,
+                max_primary_wire_bytes: None,
+                clock: None,
+                scope: Some(scope(n, parent)),
+                replace_queued: false,
+            },
+        )
+    };
+    let old = NonZeroU64::MIN;
+    let new = NonZeroU64::MAX;
+    for batch in [
+        vec![write(100, new), write(101, old), write(102, new)],
+        vec![write(103, new), write(104, new)],
+    ] {
+        fixture
+            .connection
+            .write_fabric_rtp_batch(now, &mid, None, batch, None)
+            .unwrap();
+    }
+    fixture
+        .connection
+        .discard_pending_rtp_scope(scope(101, old))
+        .unwrap();
+    assert_eq!(fixture.connection.stats().senders[0].queued_packets, 2);
+    assert_eq!(fixture.receive_egress().0.sequence_number, 103);
+    assert_eq!(fixture.receive_egress().0.sequence_number, 104);
+    assert_eq!(fixture.connection.stats().connection.queued_media_bytes, 0);
+}
+
+#[test]
 fn deferred_rejection_leaves_a_media_hole_without_breaking_transport_feedback() {
     let mut fixture = PeerFixture::connected();
     let source = fixture.send_source(b"handoff");
@@ -234,9 +315,15 @@ fn deferred_rejection_leaves_a_media_hole_without_breaking_transport_feedback() 
         })
         .expect("protected original offered to adapter");
     assert!(fixture.connection.handoff_pending(id));
+    let progress = fixture.connection.rtp_egress_progress(&mid, None).unwrap();
+    assert_eq!((progress.primary, progress.issued), (Some(99), Some(100)));
     assert_eq!(fixture.connection.stats().senders[0].transmitted_packets, 1);
     fixture.connection.discard_pending_rtp_scope(owner).unwrap();
     assert!(!fixture.connection.resolve_handoff(id, true));
+    assert_eq!(
+        fixture.connection.rtp_egress_progress(&mid, None),
+        Some(progress)
+    );
     assert_eq!(
         fixture
             .connection

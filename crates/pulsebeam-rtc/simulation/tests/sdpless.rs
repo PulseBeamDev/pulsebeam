@@ -7,13 +7,13 @@ use pulsebeam_rtc::{
     RtpConfigurationLimits, RtpConfigurationPatch, RtpEncoding, RtpExtensionMapping, RtpWrite,
     SdpOffer, TransmitTarget,
 };
-use pulsebeam_rtc_simulation::{apply_answer, gathered_offer, publish_opus};
+use pulsebeam_rtc_simulation::{apply_answer, local_offer, publish_opus};
 use pulsebeam_webrtc_sys::{
     ControlledSimulatedNetwork, ControlledWorld, DataChannelEvent, DataChannelSendResult,
     DataChannelState, MediaType, NetworkAddress, NetworkError, OpusInputFrame, PeerStatsRecord,
-    RtpTransceiverDirection, RtpTransceiverDirectionValue, SessionDescription, SessionEvent,
-    SessionPeerId, SessionReceiverId, SessionSenderId, SessionSourceId, SessionTransceiverId,
-    SimulatedUdpSocket, VideoFrame,
+    RtpTransceiverDirection, RtpTransceiverDirectionValue, SessionEvent, SessionPeerId,
+    SessionReceiverId, SessionSenderId, SessionSourceId, SessionTransceiverId, SimulatedUdpSocket,
+    VideoFrame,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::{
@@ -209,16 +209,6 @@ fn configuration_patch(
         );
     }
     patch
-}
-
-fn local_offer(
-    world: &ControlledWorld,
-    session: &mut Native,
-    peer: SessionPeerId,
-) -> SessionDescription {
-    // Re-parsing serialized RID SDP loses native StreamParams CNAME. Apply the owned description first.
-    let setting = session.set_local_description_auto(peer).unwrap();
-    gathered_offer(world, session, peer, setting)
 }
 
 struct Pump<'a> {

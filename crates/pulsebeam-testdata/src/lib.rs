@@ -220,6 +220,35 @@ pub enum QualityAudioSource {
     One,
 }
 
+impl QualityAudioSource {
+    /// Peak tone energy for this fixture and the other one, respectively,
+    /// in a 10 ms block of 48 kHz mono PCM.
+    pub fn tone_energies(self, samples: &[i16]) -> (f64, f64) {
+        // The generator alternates two disjoint frequencies per source.
+        let energy = |tones: [f64; 2]| {
+            tones
+                .into_iter()
+                .map(|hz| {
+                    let coefficient = 2.0 * (std::f64::consts::TAU * hz / 48_000.0).cos();
+                    let (last, previous) =
+                        samples
+                            .iter()
+                            .fold((0.0, 0.0), |(last, previous), &sample| {
+                                (f64::from(sample) + coefficient * last - previous, last)
+                            });
+                    last * last + previous * previous - coefficient * last * previous
+                })
+                .fold(0.0, f64::max)
+        };
+        let zero = energy([697.0, 770.0]);
+        let one = energy([941.0, 1209.0]);
+        match self {
+            Self::Zero => (zero, one),
+            Self::One => (one, zero),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QualityAudioRegion {
     Active,

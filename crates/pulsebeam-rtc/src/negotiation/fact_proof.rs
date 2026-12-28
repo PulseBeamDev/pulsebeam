@@ -191,6 +191,7 @@ impl Section {
             extensions.push(extension(5, OPAQUE_URI, inherited));
         }
         SectionBuild {
+            ranks: Vec::new(),
             facts: NegotiatedMediaSection {
                 media_index: u32::try_from(slot).unwrap(),
                 mid: (*MID_NAMES.get(slot).unwrap()).to_owned(),
@@ -216,7 +217,6 @@ impl Section {
                     std::iter::once(codec.payload_type).chain(codec.retransmission_payload_type)
                 })
                 .collect(),
-            explicit_capabilities: false,
             single_codec: false,
         }
     }
