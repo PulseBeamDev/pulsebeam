@@ -549,7 +549,7 @@ fn owned_source_end_fences_pending_data_records() {
 fn terminal_connection_failure_rejects_a_send_waiting_for_its_first_binding() {
     for (status, code) in [
         (401, crate::ffi::ErrorCode::PermissionDenied),
-        (409, crate::ffi::ErrorCode::Replaced),
+        (409, crate::ffi::ErrorCode::Conflict),
     ] {
         let mut agent = Agent::new(config()).unwrap();
         let (_, operation) = begin_connect(&mut agent, desired(1), channel(12));
@@ -581,15 +581,8 @@ fn terminal_connection_failure_rejects_a_send_waiting_for_its_first_binding() {
             .send_data(spec(DataDelivery::Unreliable), vec![2])
             .unwrap_err();
         assert_eq!(crate::ffi::ErrorInfo::from(&rejected), observed);
-        if code == crate::ffi::ErrorCode::Replaced {
-            assert_eq!(
-                agent.command(AgentCommand::Connect),
-                Err(AgentError::Replaced)
-            );
-        } else {
-            agent.command(AgentCommand::Connect).unwrap();
-            assert!(agent.snapshot().terminal_failure.is_none());
-        }
+        agent.command(AgentCommand::Connect).unwrap();
+        assert!(agent.snapshot().terminal_failure.is_none());
         assert_eq!(crate::ffi::ErrorInfo::from(failure), observed);
         assert!(
             finished(&mut agent).is_empty(),

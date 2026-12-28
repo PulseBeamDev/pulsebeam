@@ -577,13 +577,12 @@ message Failure {
   string diagnostic = 2;
 }
 
-// Final causes. All retry attempts create fresh admitted connections and use
-// bounded jittered backoff; no cause confers cross-node replacement authority.
+// Final causes for one connection.
 enum CloseReason {
   CLOSE_REASON_UNSPECIFIED = 0; // Invalid in SessionState.closed.
   RECONSTRUCTION_REQUIRED = 1; // Exhausted lifetime/bindings; fresh transport helps.
   AUTHORIZATION_EXPIRED = 2;   // Wait for new credentials/deliberate action.
-  PARTICIPANT_REPLACED = 3;    // Stop automatic reconnect; do not fight new owner.
+  reserved 3;
   PROTOCOL_ERROR = 4;          // Stop blind retry until input/profile is corrected.
   INTERNAL_ERROR = 5;          // Bounded retry allowed while intent/authority permit.
   AUTHORIZATION_REVOKED = 6;   // Wait for new credentials/deliberate action.

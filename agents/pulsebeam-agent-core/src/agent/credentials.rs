@@ -100,9 +100,6 @@ impl Agent {
     }
 
     pub(super) fn renew_authorization(&mut self, token: String) -> Result<(), AgentError> {
-        if self.participant_superseded() {
-            return Err(AgentError::Replaced);
-        }
         crate::model::validate_authorization_token(&token)
             .map_err(|_| AgentError::InvalidAuthorizationToken)?;
         let pending = self

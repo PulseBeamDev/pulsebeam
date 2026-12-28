@@ -26,7 +26,6 @@ pub(crate) enum ConnectionEnd {
     Closed,
     AuthorizationExpired,
     AuthorizationRevoked,
-    Replaced(Option<ConnectionId>),
 }
 
 impl ConnectionEnd {
@@ -34,20 +33,17 @@ impl ConnectionEnd {
         match self {
             Self::Closed | Self::AuthorizationExpired => None,
             Self::AuthorizationRevoked => Some(CloseReason::AuthorizationRevoked),
-            Self::Replaced(_) => Some(CloseReason::ParticipantReplaced),
         }
     }
 }
 
 pub(crate) fn connection_ended(project: ProjectId, connection: ConnectionId, end: ConnectionEnd) {
-    let (reason, winner) = match end {
-        ConnectionEnd::Closed => ("closed", None),
-        ConnectionEnd::AuthorizationExpired => ("authorization_expired", None),
-        ConnectionEnd::AuthorizationRevoked => ("authorization_revoked", None),
-        ConnectionEnd::Replaced(winner) => ("participant_replaced", winner),
+    let reason = match end {
+        ConnectionEnd::Closed => "closed",
+        ConnectionEnd::AuthorizationExpired => "authorization_expired",
+        ConnectionEnd::AuthorizationRevoked => "authorization_revoked",
     };
-    tracing::info!(target: INCIDENT, event = "connection_ended", %project, conn = %connection,
-        reason, winner = winner.as_ref().map(tracing::field::display));
+    tracing::info!(target: INCIDENT, event = "connection_ended", %project, conn = %connection,reason);
 }
 
 pub(crate) fn publication_event(

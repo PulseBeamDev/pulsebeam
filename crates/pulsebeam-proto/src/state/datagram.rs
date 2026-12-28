@@ -1118,7 +1118,7 @@ mod tests {
                 revision: 8,
                 expires_at_unix_seconds: 100,
             }),
-            closed: Some(CloseReason::ParticipantReplaced.into()),
+            closed: Some(CloseReason::AuthorizationRevoked.into()),
         };
         let bytes = encode_session_result(&result, MAX_CONTROL_BYTES).unwrap();
         assert_eq!(decode_session_result(&bytes, MAX_CONTROL_BYTES), Ok(result));

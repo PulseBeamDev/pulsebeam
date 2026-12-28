@@ -205,7 +205,7 @@ fn session_retries_and_fences_old_queries_after_renewal_and_close() {
             .expires_at_unix_seconds,
         350
     );
-    let reason = wire::CloseReason::ParticipantReplaced.into();
+    let reason = wire::CloseReason::AuthorizationRevoked.into();
     assert_eq!(
         reply(&mut client, 0, refresh, Some(reason)),
         vec![Change::Session]

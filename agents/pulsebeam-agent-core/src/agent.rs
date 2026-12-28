@@ -115,8 +115,6 @@ pub enum AgentError {
     ConflictingDesiredRevision(u64),
     #[error("authorization token is invalid")]
     InvalidAuthorizationToken,
-    #[error("participant ownership was replaced")]
-    Replaced,
     #[error("credential revision space is exhausted")]
     CredentialRevisionExhausted,
     #[error("authorization renewal is already in flight")]
@@ -1682,9 +1680,6 @@ impl Agent {
     }
 
     fn set_presence(&mut self, room: Option<String>) -> Result<(), AgentError> {
-        if self.participant_superseded() {
-            return Err(AgentError::Replaced);
-        }
         if let Some(room) = room.as_deref() {
             crate::validate_room_name(room)?;
         }
@@ -1726,9 +1721,6 @@ impl Agent {
     }
 
     fn connect(&mut self) -> Result<(), AgentError> {
-        if self.participant_superseded() {
-            return Err(AgentError::Replaced);
-        }
         if !self.desired.connected {
             let mut desired = self.declared.clone();
             desired.revision = desired.revision.saturating_add(1);
@@ -1747,13 +1739,6 @@ impl Agent {
         Ok(())
     }
 
-    fn participant_superseded(&self) -> bool {
-        self.snapshot
-            .terminal_failure
-            .as_ref()
-            .is_some_and(|failure| failure.class == FailureClass::ParticipantSuperseded)
-    }
-
     fn disconnect(&mut self) -> Result<(), AgentError> {
         if self.desired.connected {
             let mut desired = self.declared.clone();
@@ -1765,9 +1750,6 @@ impl Agent {
     }
 
     fn reconnect(&mut self) {
-        if self.participant_superseded() {
-            return;
-        }
         if !self.desired.connected || self.closing.is_some() || self.attempt.is_some() {
             return;
         }
@@ -2434,7 +2416,7 @@ impl Agent {
             if !current
                 && !matches!(
                     failure.class,
-                    FailureClass::ParticipantSuperseded | FailureClass::ResourceExpired
+                    FailureClass::AttemptConflict | FailureClass::ResourceExpired
                 )
             {
                 return Ok(());
@@ -3079,7 +3061,7 @@ impl Agent {
             }
             FailureClass::InvalidConfiguration
             | FailureClass::Authorization
-            | FailureClass::ParticipantSuperseded
+            | FailureClass::AttemptConflict
             | FailureClass::Protocol
             | FailureClass::ResourceExpired
             | FailureClass::RetryExhausted
@@ -3109,7 +3091,7 @@ impl Agent {
         if self.transport == Transport::Native
             || matches!(
                 failure.class,
-                FailureClass::ParticipantSuperseded | FailureClass::ResourceExpired
+                FailureClass::AttemptConflict | FailureClass::ResourceExpired
             )
         {
             if let Some(active) = self.active.as_ref() {
@@ -3536,9 +3518,7 @@ impl Agent {
             self.finish_disconnected();
         } else {
             self.closing = Some(closing);
-            if !self.participant_superseded() {
-                self.set_connection_state(ConnectionState::Closing);
-            }
+            self.set_connection_state(ConnectionState::Closing);
         }
     }
 
@@ -3618,10 +3598,6 @@ impl Agent {
         self.snapshot.authorization_expires_at = None;
         self.snapshot.accepted_credential_revision = None;
         self.clear_observed_state();
-        if self.participant_superseded() {
-            self.set_connection_state(ConnectionState::TerminalFailure);
-            return;
-        }
         self.snapshot.terminal_failure = None;
         self.set_connection_state(ConnectionState::Disconnected);
         if self.desired.connected {
@@ -3826,8 +3802,8 @@ fn classify_http_failure(status: u16) -> Option<Failure> {
     let (class, message) = match status {
         401 | 403 => (FailureClass::Authorization, "server rejected authorization"),
         409 => (
-            FailureClass::ParticipantSuperseded,
-            "participant session was superseded",
+            FailureClass::AttemptConflict,
+            "admission attempt conflicts with recorded state",
         ),
         408 | 425 | 429 | 500..=599 => (FailureClass::Transient, "transient HTTP failure"),
         410 => (

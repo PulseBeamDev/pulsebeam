@@ -1925,7 +1925,7 @@ fn transient_failure_schedules_a_bounded_retry_that_disconnect_cancels() {
         .unwrap();
     assert_eq!(
         agent.snapshot().terminal_failure.as_ref().unwrap().class,
-        FailureClass::ParticipantSuperseded
+        FailureClass::AttemptConflict
     );
     assert_eq!(
         next_effect(&mut agent),
@@ -1988,7 +1988,7 @@ fn transient_failure_schedules_a_bounded_retry_that_disconnect_cancels() {
     assert_eq!(
         agent.snapshot(),
         &before,
-        "an older attempt can be superseded by this Agent's newer claim"
+        "an older attempt must not fence a different connection"
     );
     assert!(agent.next_effect_after_turn().is_none());
     activate_connection(&mut agent, generation, replacement, channel(3));
@@ -2014,7 +2014,7 @@ fn transient_failure_schedules_a_bounded_retry_that_disconnect_cancels() {
         .unwrap();
     assert_eq!(
         agent.snapshot().terminal_failure.as_ref().unwrap().class,
-        FailureClass::ParticipantSuperseded
+        FailureClass::AttemptConflict
     );
     assert!(core::iter::from_fn(|| agent.next_effect_after_turn()).any(|effect| matches!(effect, Effect::Rtc(RtcEffect::Close { generation: actual }) if actual == generation)));
 }
@@ -2074,7 +2074,7 @@ fn transport_loss_fences_incumbent_signaling_during_replacement() {
             &mut agent,
             0,
             2,
-            Some(pulsebeam_proto::state::CloseReason::ParticipantReplaced),
+            Some(pulsebeam_proto::state::CloseReason::AuthorizationRevoked),
         );
         agent
             .handle(HostEvent::Http(HttpEvent::Response {
@@ -2716,152 +2716,6 @@ fn rejected_reconnect_is_terminal_without_a_legacy_fallback() {
 }
 
 #[test]
-fn participant_superseded_notice_is_typed_and_requires_a_new_agent() {
-    use pulsebeam_proto::state;
-
-    let (mut agent, control) = control::connected();
-    let generation = control.generation;
-    assert_only_data_timers(&mut agent);
-    agent
-        .command(AgentCommand::RenewAuthorization("pending-token".into()))
-        .unwrap();
-    let Effect::Http(HttpEffect::Request { operation, .. }) = next_effect(&mut agent) else {
-        panic!("authorization request")
-    };
-    control.ownership(
-        &mut agent,
-        0,
-        1,
-        Some(state::CloseReason::ParticipantReplaced),
-    );
-    let failure = agent.snapshot().terminal_failure.clone().unwrap();
-    assert_eq!(failure.class, FailureClass::ParticipantSuperseded);
-    assert_eq!(
-        crate::ffi::ErrorInfo::from(&failure).code,
-        crate::ffi::ErrorCode::Replaced
-    );
-    let mut closed = false;
-    let mut cancelled = false;
-    while let Some(effect) = agent.next_effect_after_turn() {
-        match effect {
-            Effect::Rtc(RtcEffect::Close {
-                generation: closed_generation,
-            }) => {
-                assert_eq!(closed_generation, generation);
-                closed = true;
-            }
-            Effect::Http(HttpEffect::Cancel {
-                operation: cancelled_operation,
-            }) => {
-                assert_eq!(cancelled_operation, operation);
-                cancelled = true;
-            }
-            Effect::Timer(TimerEffect::Cancel { timer }) => {
-                agent
-                    .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
-                    .unwrap();
-            }
-            effect => panic!("unexpected terminal effect: {effect:?}"),
-        }
-    }
-    assert!(closed && cancelled);
-    agent
-        .handle(HostEvent::Http(HttpEvent::Response {
-            operation,
-            response: HttpResponse {
-                effective_uri: None,
-                status: 204,
-                headers: vec![],
-                body: vec![],
-            },
-        }))
-        .unwrap();
-    for event in [
-        RtcEvent::Disconnected { generation },
-        RtcEvent::Failed {
-            generation,
-            message: "late failure".into(),
-        },
-        RtcEvent::Closed { generation },
-    ] {
-        agent.handle(HostEvent::Rtc(event)).unwrap();
-    }
-    agent
-        .command(AgentCommand::replace_desired(DesiredState {
-            revision: 2,
-            connected: true,
-            topics: TopicRegistrations {
-                publishers: vec![publisher("chat", DataDelivery::Reliable)],
-                ..Default::default()
-            },
-            ..Default::default()
-        }))
-        .unwrap();
-    agent.command(AgentCommand::Reconnect).unwrap();
-    assert_eq!(
-        agent.command(AgentCommand::Connect),
-        Err(AgentError::Replaced)
-    );
-    assert!(agent.next_effect_after_turn().is_none());
-    assert_eq!(agent.snapshot().terminal_failure.as_ref(), Some(&failure));
-    assert_eq!(
-        agent.snapshot().connection,
-        ConnectionState::TerminalFailure
-    );
-
-    // Explicit disconnect cleans up resources, but cannot reset ownership loss.
-    agent
-        .command(AgentCommand::replace_desired(DesiredState {
-            revision: 3,
-            ..Default::default()
-        }))
-        .unwrap();
-    while let Some(effect) = agent.next_effect_after_turn() {
-        match effect {
-            Effect::Rtc(RtcEffect::Close { generation }) => {
-                agent
-                    .handle(HostEvent::Rtc(RtcEvent::Closed { generation }))
-                    .unwrap();
-            }
-            Effect::Http(HttpEffect::Request {
-                operation, request, ..
-            }) => {
-                assert_eq!(request.method, HttpMethod::Delete);
-                agent
-                    .handle(HostEvent::Http(HttpEvent::Response {
-                        operation,
-                        response: HttpResponse {
-                            effective_uri: None,
-                            status: 204,
-                            headers: vec![],
-                            body: vec![],
-                        },
-                    }))
-                    .unwrap();
-            }
-            effect => panic!("unexpected cleanup effect: {effect:?}"),
-        }
-    }
-    assert_eq!(
-        agent.command(AgentCommand::Connect),
-        Err(AgentError::Replaced)
-    );
-    agent.command(AgentCommand::Reconnect).unwrap();
-    assert!(agent.next_effect_after_turn().is_none());
-    assert_eq!(agent.snapshot().terminal_failure.as_ref(), Some(&failure));
-    assert_eq!(
-        agent.snapshot().connection,
-        ConnectionState::TerminalFailure
-    );
-    let mut fresh = Agent::new(config()).unwrap();
-    fresh.command(AgentCommand::Join("room".into())).unwrap();
-    assert!(matches!(
-        next_effect(&mut fresh),
-        Effect::Rtc(RtcEffect::CreateOffer { .. })
-    ));
-}
-
-#[test]
 fn pending_webrtc_http_create_retries_the_exact_request_after_one_second() {
     let mut agent = Agent::new(config()).unwrap();
     let (generation, operation, original) = begin_admission(&mut agent, desired(1), channel(12));
@@ -2892,7 +2746,7 @@ fn pending_webrtc_http_create_retries_the_exact_request_after_one_second() {
 }
 
 #[test]
-fn superseded_admission_cancels_recovery_and_ignores_late_completions() {
+fn conflicting_attempt_cancels_recovery_but_allows_deliberate_retry() {
     let mut agent = Agent::new(config()).unwrap();
     let (generation, operation) = begin_connect(&mut agent, desired(1), channel(12));
     agent
@@ -2958,11 +2812,6 @@ fn superseded_admission_cancels_recovery_and_ignores_late_completions() {
             }))
             .unwrap();
     }
-    agent.command(AgentCommand::Reconnect).unwrap();
-    assert_eq!(
-        agent.command(AgentCommand::Connect),
-        Err(AgentError::Replaced)
-    );
     assert!(agent.next_effect_after_turn().is_none());
     assert_eq!(
         agent.snapshot().connection,
@@ -2970,7 +2819,12 @@ fn superseded_admission_cancels_recovery_and_ignores_late_completions() {
     );
     assert_eq!(
         agent.snapshot().terminal_failure.as_ref().unwrap().class,
-        FailureClass::ParticipantSuperseded
+        FailureClass::AttemptConflict
+    );
+    agent.command(AgentCommand::Reconnect).unwrap();
+    assert!(agent.snapshot().terminal_failure.is_none());
+    assert!(
+        matches!(next_effect(&mut agent),Effect::Rtc(RtcEffect::CreateOffer{generation:next,..}) if next!=generation)
     );
 }
 
@@ -4049,7 +3903,7 @@ fn malformed_close_is_ignored_and_terminal_failure_fences_a_pending_renewal() {
                 revision: 2,
                 expires_at_unix_seconds: 10002,
             }),
-            closed: Some(state::CloseReason::ParticipantReplaced.into()),
+            closed: Some(state::CloseReason::AuthorizationRevoked.into()),
         },
         state::datagram::MAX_CONTROL_BYTES,
     )
@@ -4193,7 +4047,7 @@ fn cancelled_native_replacement_cleans_orphaned_http_resources_without_activatin
         &mut agent,
         0,
         1,
-        Some(pulsebeam_proto::state::CloseReason::ParticipantReplaced),
+        Some(pulsebeam_proto::state::CloseReason::AuthorizationRevoked),
     );
     assert_eq!(
         agent.snapshot(),

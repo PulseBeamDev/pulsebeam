@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Agent, ErrorCode, LogLevel, type AgentConfig } from "@pulsebeam/web";
+import { Agent, LogLevel, type AgentConfig } from "@pulsebeam/web";
 import { useObservation } from "./observation.js";
 import { releaseResource } from "./resource.js";
 
@@ -114,10 +114,7 @@ export function useAgent(config: AgentConfig): Agent {
   }, [agent]);
 
   useEffect(() => {
-    if (
-      applied.current.token !== config.token &&
-      agent.state().error?.code !== ErrorCode.Replaced
-    ) {
+    if (applied.current.token !== config.token) {
       agent.renew(config.token);
       applied.current.token = config.token;
     }

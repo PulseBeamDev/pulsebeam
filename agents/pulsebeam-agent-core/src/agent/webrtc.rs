@@ -2203,10 +2203,6 @@ impl Agent {
                                 class: FailureClass::Authorization,
                                 message: session.diagnostic,
                             },
-                            Some(state::CloseReason::ParticipantReplaced) => Failure {
-                                class: FailureClass::ParticipantSuperseded,
-                                message: session.diagnostic,
-                            },
                             _ => Failure::protocol(session.diagnostic),
                         };
                         if failure.class == FailureClass::Transient {

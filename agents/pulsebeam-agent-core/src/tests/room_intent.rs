@@ -428,7 +428,7 @@ fn initialization_failure_is_fenced_and_same_room_retry_keeps_the_cause_until_jo
 }
 
 #[test]
-fn matching_join_activates_and_cannot_reclaim_after_supersession() {
+fn matching_join_activates_the_captured_credential_revision() {
     let mut agent = Agent::new(config()).unwrap();
     assert_eq!(agent.snapshot().credential_revision, 0);
     assert_eq!(agent.snapshot().accepted_credential_revision, None);
@@ -467,40 +467,6 @@ fn matching_join_activates_and_cannot_reclaim_after_supersession() {
         agent.snapshot().accepted_join_revision,
         Some(agent.snapshot().join_revision)
     );
-    agent
-        .host_failed(Failure {
-            class: FailureClass::ParticipantSuperseded,
-            message: "replaced".into(),
-        })
-        .unwrap();
-    while agent.next_effect().is_some() {}
-    let before = agent.snapshot().clone();
-    let replaced = AgentState::from(&before);
-    assert_eq!(replaced.status, AgentStatus::Failed);
-    assert_eq!(
-        replaced.error,
-        Some(ErrorInfo::new(ErrorCode::Replaced, "Agent was replaced"))
-    );
-    agent
-        .handle(HostEvent::Rtc(RtcEvent::InitializationFailed {
-            generation,
-            class: FailureClass::Unsupported,
-        }))
-        .unwrap();
-    for room in ["other", ""] {
-        assert_eq!(
-            agent.command(AgentCommand::Join(room.into())),
-            Err(AgentError::Replaced),
-        );
-    }
-    for token in ["cannot-revive", ""] {
-        assert_eq!(
-            agent.command(AgentCommand::RenewAuthorization(token.into())),
-            Err(AgentError::Replaced),
-        );
-    }
-    assert_eq!(agent.snapshot(), &before);
-    assert!(agent.next_effect().is_none());
 }
 
 #[test]
@@ -631,7 +597,7 @@ fn unsuccessful_admission_evaluates_only_its_captured_credential_and_cannot_enab
         (503, FailureClass::Transient),
         (201, FailureClass::Protocol),
         (400, FailureClass::InvalidConfiguration),
-        (409, FailureClass::ParticipantSuperseded),
+        (409, FailureClass::AttemptConflict),
     ] {
         let mut agent = Agent::new(config()).unwrap();
         agent
@@ -713,24 +679,10 @@ fn unsuccessful_admission_evaluates_only_its_captured_credential_and_cannot_enab
         let renewal = agent.command(AgentCommand::RenewAuthorization(
             "bootstrap-next-secret".into(),
         ));
-        assert_eq!(
-            renewal,
-            if class == FailureClass::ParticipantSuperseded {
-                Err(AgentError::Replaced)
-            } else {
-                Ok(())
-            }
-        );
+        assert_eq!(renewal, Ok(()));
         assert_eq!(agent.snapshot().credential_outcome, outcome);
         assert_eq!(agent.snapshot().connection, state);
-        assert_eq!(
-            agent.snapshot().credential_revision,
-            if class == FailureClass::ParticipantSuperseded {
-                2
-            } else {
-                3
-            }
-        );
+        assert_eq!(agent.snapshot().credential_revision, 3);
         assert!(
             agent.next_effect_after_turn().is_none(),
             "uncertainty cannot establish the definitive-denial retry point"

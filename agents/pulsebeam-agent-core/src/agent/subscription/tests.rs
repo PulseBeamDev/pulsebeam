@@ -568,7 +568,7 @@ fn terminal_session_cause_survives_subscription_observer_close() {
                     expires_at_unix_seconds: 10_001,
                     revision: 1,
                 }),
-                closed: Some(state::CloseReason::ParticipantReplaced as i32),
+                closed: Some(state::CloseReason::AuthorizationRevoked as i32),
             },
             MAX_CONTROL_BYTES,
         )
@@ -577,8 +577,8 @@ fn terminal_session_cause_survives_subscription_observer_close() {
     let failed = agent.data_subscription_state(owner).unwrap();
     assert_eq!(failed.execution, Execution::Failed);
     let cause = failed.execution_error.expect("terminal execution cause");
-    assert_eq!(cause.code, ErrorCode::Replaced);
-    assert_eq!(cause.message, "Agent was replaced");
+    assert_eq!(cause.code, ErrorCode::PermissionDenied);
+    assert_eq!(cause.message, "Authorization failed");
     let Err(crate::AgentError::OperationFailed(send_cause)) =
         agent.send_data(data_spec(), vec![0, 255])
     else {

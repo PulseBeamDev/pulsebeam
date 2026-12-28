@@ -137,7 +137,7 @@ fn clips_attachment_and_waiting_intervals_for_exact_publication() {
             28,
             project,
             "connection_ended",
-            json!({"conn": conn, "reason": "participant_replaced", "winner": ConnectionId::new().to_string()}),
+            json!({"conn": conn, "reason": "authorization_revoked"}),
         ),
     ];
     let report = report(
@@ -161,7 +161,7 @@ fn clips_attachment_and_waiting_intervals_for_exact_publication() {
     assert_eq!(bound["end_evidence"]["reason"], "source_unavailable");
     let waiting = find("subscription_waiting");
     assert_eq!(waiting["to"], "2026-04-15T10:28:00Z");
-    assert_eq!(waiting["end_evidence"]["reason"], "participant_replaced");
+    assert_eq!(waiting["end_evidence"]["reason"], "authorization_revoked");
 }
 
 #[test]

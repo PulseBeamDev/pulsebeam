@@ -325,7 +325,6 @@ impl From<&model::AgentError> for ErrorInfo {
     fn from(error: &model::AgentError) -> Self {
         let (code, message) = match error {
             model::AgentError::OperationFailed(info) => return info.clone(),
-            model::AgentError::Replaced => (ErrorCode::Replaced, "Agent was replaced"),
             model::AgentError::CredentialRevisionExhausted => {
                 (ErrorCode::CapacityExceeded, "Revision space exhausted")
             }
@@ -391,7 +390,7 @@ impl FailureClass {
         let (code, message) = match self {
             Self::InvalidConfiguration => (ErrorCode::InvalidArgument, "Invalid configuration"),
             Self::Authorization => (ErrorCode::PermissionDenied, "Authorization failed"),
-            Self::ParticipantSuperseded => (ErrorCode::Replaced, "Agent was replaced"),
+            Self::AttemptConflict => (ErrorCode::Conflict, "Admission attempt conflict"),
             Self::Protocol => (ErrorCode::Internal, "Protocol operation failed"),
             Self::Transient => (ErrorCode::ConnectionFailed, "Connection interrupted"),
             Self::ResourceExpired => (
@@ -618,7 +617,7 @@ mod tests {
         for value in [
             FailureClass::InvalidConfiguration,
             FailureClass::Authorization,
-            FailureClass::ParticipantSuperseded,
+            FailureClass::AttemptConflict,
             FailureClass::Protocol,
             FailureClass::Transient,
             FailureClass::ResourceExpired,
@@ -708,9 +707,9 @@ mod tests {
             ),
             (
                 crate::DataSendFailure::TerminalFailure {
-                    error: ErrorInfo::new(ErrorCode::Replaced, "Agent was replaced"),
+                    error: ErrorInfo::new(ErrorCode::Conflict, "Admission attempt conflict"),
                 },
-                ErrorCode::Replaced,
+                ErrorCode::Conflict,
             ),
             (
                 crate::DataSendFailure::ChannelFailed,

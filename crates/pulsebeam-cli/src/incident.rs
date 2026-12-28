@@ -118,7 +118,6 @@ struct Event {
     publication: Option<PublicationId>,
     kind: Option<Kind>,
     reason: Option<&'static str>,
-    winner: Option<ConnectionId>,
     relay: Option<RelayObservation>,
 }
 
@@ -141,8 +140,7 @@ impl Event {
         let at = timestamp(record["timestamp"].as_str()?).ok()?;
         let f = &record["fields"];
         let project = id(&f["project"])?;
-        let (mut jti, mut publication, mut kind, mut winner, mut relay) =
-            (None, None, None, None, None);
+        let (mut jti, mut publication, mut kind, mut relay) = (None, None, None, None);
         let name = f["event"].as_str()?;
         let (name, effect) = match name {
             "connection_admitted" => ("connection_admitted", Effect::Begin),
@@ -191,9 +189,6 @@ impl Event {
                 if matches!(name, "connection_admitted" | "credential_renewed") {
                     jti = Some(id(&f["jti"])?);
                 }
-                if name == "connection_ended" {
-                    winner = id(&f["winner"]);
-                }
                 Key::Connection(conn)
             }
         };
@@ -201,7 +196,6 @@ impl Event {
             Some("closed") => Some("closed"),
             Some("authorization_expired") => Some("authorization_expired"),
             Some("authorization_revoked") => Some("authorization_revoked"),
-            Some("participant_replaced") => Some("participant_replaced"),
             Some("unpublished") => Some("unpublished"),
             Some("connection_ended") => Some("connection_ended"),
             Some("source_unavailable") => Some("source_unavailable"),
@@ -222,7 +216,6 @@ impl Event {
             publication,
             kind,
             reason,
-            winner,
             relay,
         })
     }
@@ -263,9 +256,6 @@ impl Event {
         }
         if let Some(reason) = self.reason {
             field("reason", json!(reason));
-        }
-        if let Some(winner) = self.winner {
-            field("winner", json!(winner.to_string()));
         }
         Ok(Value::Object(result))
     }

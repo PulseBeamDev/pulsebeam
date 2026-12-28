@@ -369,8 +369,8 @@ impl Default for Snapshot {
 pub enum FailureClass {
     InvalidConfiguration,
     Authorization,
-    /// This Agent lost participant ownership. Start a new Agent to reclaim it.
-    ParticipantSuperseded,
+    /// An exact admission attempt no longer matches the server record.
+    AttemptConflict,
     Protocol,
     Transient,
     ResourceExpired,
