@@ -246,7 +246,7 @@ struct Origin {
     revision: Option<NonZeroU64>,
     resync_at_least: Option<NonZeroU64>,
     fresh_until: Option<Instant>,
-    endpoints: BTreeMap<EndpointKey, EndpointFact>,
+    endpoints: BTreeMap<EndpointKey, BTreeMap<ConnectionId, EndpointFact>>,
 }
 
 /// Current remote claims, never a historical winner floor. This is downstream
@@ -344,10 +344,13 @@ impl Observations {
             origin.require_snapshot(revision);
             return Err(error);
         }
-        let snapshot: BTreeMap<_, _> = endpoints.into_vec().into_iter().collect();
-        if snapshot.len() != len {
-            origin.require_snapshot(revision);
-            return Err(Error::Invalid);
+        let mut snapshot = BTreeMap::new();
+        for (endpoint, fact) in endpoints {
+            let owners = snapshot.entry(endpoint).or_insert_with(BTreeMap::new);
+            if owners.insert(fact.claim.connection(), fact).is_some() {
+                origin.require_snapshot(revision);
+                return Err(Error::Invalid);
+            }
         }
         origin.resync_at_least = None;
         origin.endpoints = snapshot;
@@ -377,7 +380,13 @@ impl Observations {
             return Err(Error::NeedsSnapshot);
         }
         if let Some(fact) = fact {
-            if origin.endpoints.len() >= limit && !origin.endpoints.contains_key(&endpoint) {
+            let count = origin
+                .endpoints
+                .iter()
+                .filter(|(key, _)| **key != endpoint)
+                .map(|(_, owners)| owners.len())
+                .sum::<usize>();
+            if count >= limit {
                 origin.require_snapshot(revision);
                 return Err(Error::Capacity);
             }
@@ -386,14 +395,16 @@ impl Observations {
                     .endpoints
                     .iter()
                     .filter(|(key, _)| **key != endpoint)
-                    .map(|(key, value)| (*key, value))
+                    .flat_map(|(key, owners)| owners.values().map(|fact| (*key, fact)))
                     .chain(std::iter::once((endpoint, &fact))),
                 publication_limit,
             ) {
                 origin.require_snapshot(revision);
                 return Err(error);
             }
-            origin.endpoints.insert(endpoint, fact);
+            origin
+                .endpoints
+                .insert(endpoint, BTreeMap::from([(fact.claim.connection(), fact)]));
         } else {
             origin.endpoints.remove(&endpoint);
         }
@@ -430,18 +441,10 @@ impl Observations {
         })
     }
 
-    pub(crate) fn highest(
-        &self,
-        endpoint: EndpointKey,
-        now: Instant,
-        eligible: impl Fn(ClaimRank) -> bool,
-    ) -> Option<ClaimRank> {
+    pub(crate) fn occupied(&self, endpoint: EndpointKey, now: Instant) -> bool {
         self.origins
             .values()
-            .filter(|origin| origin.is_fresh(now))
-            .filter_map(|origin| origin.endpoints.get(&endpoint).map(|fact| fact.claim))
-            .filter(|rank| eligible(*rank))
-            .max()
+            .any(|origin| origin.is_fresh(now) && origin.endpoints.contains_key(&endpoint))
     }
 
     pub(crate) fn endpoints_for_node(
@@ -496,48 +499,47 @@ impl Observations {
         endpoints
     }
 
-    pub(in crate::control::controller) fn member_owner(
+    fn owners(
         &self,
         endpoint: EndpointKey,
         now: Instant,
-        eligible: impl Fn(ClaimRank) -> bool,
-    ) -> Option<(NodeId, &EndpointFact)> {
-        let mut winner: Option<(NodeId, &EndpointFact)> = None;
-        let mut tied = false;
-        for (&node, origin) in self
-            .origins
+    ) -> impl Iterator<Item = (NodeId, &BTreeMap<ConnectionId, EndpointFact>)> {
+        self.origins
             .iter()
-            .filter(|(_, origin)| origin.is_fresh(now))
-        {
-            let Some(fact) = origin.endpoints.get(&endpoint) else {
-                continue;
-            };
-            if !eligible(fact.claim) {
-                continue;
-            }
-            match winner {
-                Some((_, current)) if current.claim > fact.claim => continue,
-                Some((_, current)) if current.claim == fact.claim => tied = true,
-                _ => {
-                    winner = Some((node, fact));
-                    tied = false;
-                }
-            }
-        }
-        if tied { None } else { winner }
+            .filter(move |(_, origin)| origin.is_fresh(now))
+            .filter_map(move |(&node, origin)| Some((node, origin.endpoints.get(&endpoint)?)))
+    }
+
+    // A duplicate physical identity on different origins has no safe route.
+    // Other connections at the same logical address remain independent.
+    pub(crate) fn members(
+        &self,
+        endpoint: EndpointKey,
+        now: Instant,
+    ) -> impl Iterator<Item = (NodeId, &EndpointFact)> {
+        self.owners(endpoint, now).flat_map(move |(node, owners)| {
+            owners.iter().filter_map(move |(connection, fact)| {
+                (!self
+                    .owners(endpoint, now)
+                    .any(|(peer, others)| node != peer && others.contains_key(connection)))
+                .then_some((node, fact))
+            })
+        })
     }
 
     pub(crate) fn endpoint(
         &self,
         session: Session,
         endpoint: EndpointKey,
+        connection: ConnectionId,
         now: Instant,
     ) -> Option<&EndpointFact> {
-        self.origins
-            .get(&session.node)
-            .filter(|origin| origin.session == Some(session.serial) && origin.is_fresh(now))?
-            .endpoints
-            .get(&endpoint)
+        self.session_origin(session).ok()?;
+        let mut facts = self
+            .owners(endpoint, now)
+            .filter_map(|(node, owners)| Some((node, owners.get(&connection)?)));
+        let (node, fact) = facts.next()?;
+        (node == session.node && facts.next().is_none()).then_some(fact)
     }
 
     pub(crate) fn active_session(&self, node: NodeId, generation: NonZeroU64) -> Option<Session> {
@@ -666,10 +668,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            view.endpoint(session, alice, now).unwrap().publications[0].descriptor,
+            view.endpoint(session, alice, rank(1).connection(), now)
+                .unwrap()
+                .publications[0]
+                .descriptor,
             publication
         );
-        assert!(view.endpoint(session, alice, deadline).is_none());
+        assert!(
+            view.endpoint(session, alice, rank(1).connection(), deadline)
+                .is_none()
+        );
         view.delta(
             session,
             revision(1),
@@ -680,14 +688,14 @@ mod tests {
         )
         .unwrap();
         assert!(
-            view.endpoint(session, alice, now)
+            view.endpoint(session, alice, rank(1).connection(), now)
                 .unwrap()
                 .publications
                 .is_empty()
         );
         assert_eq!(
-            view.highest(alice, now, |_| true),
-            Some(rank(1)),
+            view.members(alice, now).count(),
+            1,
             "unpublish does not withdraw ownership"
         );
 
@@ -704,8 +712,14 @@ mod tests {
         )
         .unwrap();
         let renewed = view.open(node, revision(2)).unwrap();
-        assert!(view.endpoint(session, alice, now).is_none());
-        assert!(view.endpoint(renewed, alice, now).is_none());
+        assert!(
+            view.endpoint(session, alice, rank(1).connection(), now)
+                .is_none()
+        );
+        assert!(
+            view.endpoint(renewed, alice, rank(1).connection(), now)
+                .is_none()
+        );
         assert_eq!(
             view.snapshot(
                 renewed,
@@ -716,7 +730,7 @@ mod tests {
             ),
             Err(Error::Invalid),
         );
-        assert_eq!(view.highest(alice, now, |_| true), None);
+        assert!(!view.occupied(alice, now));
         assert_eq!(
             view.snapshot(
                 renewed,
@@ -748,7 +762,10 @@ mod tests {
             view.reject_oversized(renewed, revision(3), now, deadline),
             Err(Error::Capacity)
         );
-        assert!(view.endpoint(renewed, alice, now).is_none());
+        assert!(
+            view.endpoint(renewed, alice, rank(1).connection(), now)
+                .is_none()
+        );
         assert_eq!(
             view.snapshot(
                 renewed,
@@ -768,11 +785,14 @@ mod tests {
         )
         .unwrap();
         view.close(renewed).unwrap();
-        assert!(view.endpoint(renewed, alice, now).is_none());
+        assert!(
+            view.endpoint(renewed, alice, rank(1).connection(), now)
+                .is_none()
+        );
     }
 
     #[test]
-    fn current_claims_survive_a_departed_winner_without_a_historical_rank_floor() {
+    fn distinct_connections_survive_each_others_departure() {
         let now = Instant::now();
         let deadline = now + Duration::from_secs(1);
         let mut view = Observations::new(2, 1, 2);
@@ -796,13 +816,12 @@ mod tests {
             deadline,
         )
         .unwrap();
-        assert_eq!(view.highest(endpoint, now, |_| true), Some(rank(2)));
+        assert_eq!(view.members(endpoint, now).count(), 2);
         view.close(stale).unwrap();
-        assert_eq!(
-            view.highest(endpoint, now, |claim| claim.lineage() != rank(1).lineage()),
-            None
+        assert!(
+            view.endpoint(survivor, endpoint, rank(1).connection(), now)
+                .is_some()
         );
-        assert_eq!(view.highest(endpoint, now, |_| true), Some(rank(1)));
         let returning = view.open(other, revision(2)).unwrap();
         assert_eq!(view.open(other, revision(1)), Err(Error::Stale));
         assert_eq!(
@@ -817,8 +836,11 @@ mod tests {
         );
         view.snapshot(returning, revision(1), claims(&[]), now, deadline)
             .unwrap();
-        assert_eq!(view.highest(endpoint, now, |_| true), Some(rank(1)));
-        assert_eq!(view.highest(endpoint, deadline, |_| true), None);
+        assert!(
+            view.endpoint(survivor, endpoint, rank(1).connection(), now)
+                .is_some()
+        );
+        assert!(!view.occupied(endpoint, deadline));
     }
 
     #[test]
@@ -849,20 +871,29 @@ mod tests {
             deadline,
         )
         .unwrap();
-        assert_eq!(view.highest(alice, now, |_| true), Some(rank(1)));
-        assert_eq!(view.member_owner(alice, now, |_| true).unwrap().0, remote);
+        assert_eq!(view.members(alice, now).count(), 2);
+        assert!(
+            view.endpoint(session, alice, rank(1).connection(), now)
+                .is_some()
+        );
         assert_eq!(view.session_origin(session), Ok((remote, revision(1))));
         view.close(session).unwrap();
-        assert_eq!(view.highest(alice, now, |_| true), Some(weaker));
+        assert!(
+            view.endpoint(other_session, alice, weaker.connection(), now)
+                .is_some()
+        );
         assert_eq!(install(&mut view, session, 3), Err(Error::Stale));
         let next_session = view.open(remote, revision(1)).unwrap();
         assert_eq!(install(&mut view, next_session, 2), Err(Error::Stale));
         install(&mut view, next_session, 3).unwrap();
-        assert_eq!(view.member_owner(alice, now, |_| true).unwrap().0, remote);
+        assert!(
+            view.endpoint(next_session, alice, rank(1).connection(), now)
+                .is_some()
+        );
     }
 
     #[test]
-    fn tied_claims_fail_closed_even_for_identical_snapshots_in_either_order() {
+    fn duplicate_physical_identities_fail_closed_in_either_order() {
         let now = Instant::now();
         let deadline = now + Duration::from_secs(1);
         let alice = endpoint("alice");
@@ -872,10 +903,8 @@ mod tests {
             let sessions = std::array::from_fn::<_, 2, _>(|index| {
                 view.open(peers[index], revision(1)).unwrap()
             });
-            let selected = |view: &Observations| {
-                view.member_owner(alice, now, |_| true)
-                    .map(|(peer, _)| peer)
-            };
+            let selected =
+                |view: &Observations| view.members(alice, now).next().map(|(peer, _)| peer);
             for (step, index) in order.into_iter().enumerate() {
                 view.snapshot(
                     sessions[index],
@@ -942,7 +971,7 @@ mod tests {
             ),
             Err(Error::NeedsSnapshot)
         );
-        assert_eq!(view.highest(alice, now, |_| true), None);
+        assert!(!view.occupied(alice, now));
         assert_eq!(
             view.snapshot(
                 session,
@@ -1002,7 +1031,7 @@ mod tests {
             deadline,
         )
         .unwrap();
-        assert_eq!(view.highest(bob, now, |_| true), None);
+        assert!(!view.occupied(bob, now));
         assert_eq!(
             view.snapshot(
                 resumed,

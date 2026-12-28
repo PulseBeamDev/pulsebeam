@@ -2797,10 +2797,7 @@ impl ControllerActor {
                 return false;
             }
             if self.local_handoff_target(endpoint).is_some() {
-                return self
-                    .peer_ownership
-                    .highest(endpoint, now, |_| true)
-                    .is_none();
+                return !self.peer_ownership.occupied(endpoint, now);
             }
         }
         true
@@ -8345,8 +8342,7 @@ mod replacement_tests {
             Err(Error::Invalid)
         );
 
-        // A newer authenticated encoder claim fences the selected incarnation
-        // even when that claim has no route of its own.
+        // A sibling publisher has no authority over the selected encoder.
         let rival = actor
             .peer_ownership
             .open(pulsebeam_core::identity::NodeId::new(), NonZeroU64::MIN)
@@ -8359,9 +8355,7 @@ mod replacement_tests {
                 Box::new([(
                     encoder_endpoint,
                     EndpointFact {
-                        claim: ClaimRank::root(encoder)
-                            .successor(connection_id(3))
-                            .unwrap(),
+                        claim: ClaimRank::root(connection_id(3)),
                         publications: Box::new([]),
                     },
                 )]),
@@ -8373,8 +8367,10 @@ mod replacement_tests {
             std::collections::BTreeSet::from([encoder_endpoint]),
             runtime_now,
         );
-        assert!(installed(&actor).is_empty());
-
+        assert_eq!(
+            installed(&actor),
+            [(source.publication, encoder, replacement_route)]
+        );
         actor.peer_ownership.close(rival).unwrap();
         actor.reconcile_peer_source_changes(
             std::collections::BTreeSet::from([encoder_endpoint]),
@@ -8407,6 +8403,7 @@ mod replacement_tests {
                 .endpoint(
                     authority_session,
                     endpoint,
+                    owner.rank.connection(),
                     runtime_now + Duration::from_secs(10)
                 )
                 .is_some()

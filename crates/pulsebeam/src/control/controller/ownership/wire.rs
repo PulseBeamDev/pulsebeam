@@ -261,8 +261,8 @@ fn validate(snapshot: &Snapshot) -> Result<(), Error> {
         return Err(Error::Capacity);
     }
     let mut endpoints = BTreeSet::new();
-    for (key, _) in snapshot {
-        if !endpoints.insert(*key) {
+    for (key, fact) in snapshot {
+        if !endpoints.insert((*key, fact.claim.connection())) {
             return Err(Error::Invalid);
         }
     }

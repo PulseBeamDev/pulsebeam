@@ -198,6 +198,101 @@ fn publish_catalog_audio_at(
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn same_address_publications_survive_sibling_close_in_catalog_and_peer_snapshot() {
+    use ownership::{
+        observations::Observations,
+        wire::{decode_claims, encode_claims, fixture_checkpoint},
+    };
+    use std::{collections::BTreeSet, num::NonZeroU64};
+    use wire::{control_catalog_page::Progress, control_catalog_record::Value};
+    for (first, second) in [(80, 81), (81, 80)] {
+        let (mut actor, _receivers) = actor_with_receivers(1);
+        let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
+        let room = ProjectRoomKey {
+            project,
+            room: RoomId::new("catalog-source").unwrap(),
+        };
+        let (_, _, _, mut reader) = register_viewer(&mut actor, project);
+        let a = publish_catalog_audio_at(&mut actor, room, "same", connection_id(first));
+        let b = publish_catalog_audio_at(&mut actor, room, "same", connection_id(second));
+        assert_ne!(a.id(), b.id());
+        let address = EndpointKey {
+            room,
+            participant: a.meta().origin,
+        };
+        let mut peer = Observations::new(1, 3, 2);
+        let session = peer
+            .open(pulsebeam_core::identity::NodeId::new(), NonZeroU64::MIN)
+            .unwrap();
+        let mut check = |actor: &mut ControllerActor, query, expected: BTreeSet<String>| {
+            let now = Instant::now();
+            let snapshot = actor.local_endpoint_snapshot().unwrap();
+            let image = encode_claims(
+                NonZeroU64::new(query).unwrap(),
+                fixture_checkpoint(),
+                &snapshot,
+            )
+            .unwrap();
+            let (revision, _, snapshot) = decode_claims(&image).unwrap();
+            peer.snapshot(
+                session,
+                revision,
+                snapshot,
+                now,
+                now + Duration::from_secs(1),
+            )
+            .unwrap();
+            let ids = peer
+                .members(address, now)
+                .flat_map(|(_, fact)| {
+                    fact.publications
+                        .iter()
+                        .map(|p| p.descriptor.publication_id.clone())
+                })
+                .collect::<BTreeSet<_>>();
+            assert_eq!(ids, expected);
+            let mut request = wire::ControlCatalogRequest {
+                query,
+                request: query,
+                ..native::first_request()
+            };
+            let mut catalog = BTreeSet::new();
+            for _ in 0..4 {
+                let page = native::page(native::exchange(actor, &mut reader, &request).1);
+                for row in page.records {
+                    if let Some(Value::Track(track)) = row.value {
+                        assert!(catalog.insert(track.publication_id));
+                    }
+                }
+                match page.progress.unwrap() {
+                    Progress::Complete(_) => {
+                        assert_eq!(catalog, expected);
+                        return;
+                    }
+                    Progress::NextCursor(cursor) => {
+                        request.cursor = cursor;
+                        request.request += 1;
+                    }
+                    Progress::CoverageUnavailable(_) => panic!("missing catalog boot"),
+                }
+            }
+            panic!("catalog did not complete");
+        };
+        check(
+            &mut actor,
+            1,
+            BTreeSet::from([a.id().as_str(), b.id().as_str()]),
+        );
+        actor.remove_incarnation(address.participant, connection_id(first));
+        actor.handle_endpoint_event((
+            connection_id(first),
+            EndpointEvent::TrackUnpublished(a.meta().clone()),
+        ));
+        check(&mut actor, 10, BTreeSet::from([b.id().as_str()]));
+    }
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn empty_catalog_recovers_a_lost_first_publisher_wake() {
     use std::{fs, path::PathBuf};
     use wire::{control_catalog_page::Progress, control_catalog_record::Value, datagram};

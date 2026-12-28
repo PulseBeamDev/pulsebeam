@@ -216,8 +216,8 @@ impl ControllerActor {
         let meta = self
             .core
             .registry
-            .get_endpoint(requester)
-            .filter(|meta| meta.connection_id == connection)
+            .get_incarnation(requester.participant, connection)
+            .filter(|meta| meta.endpoint() == Some(requester))
             .ok_or(ControllerError::GrantGone)?;
         let rank = meta.claim.ok_or(ControllerError::GrantGone)?;
         if self.peer_lineage_retired(requester, rank)
@@ -373,9 +373,9 @@ impl ControllerActor {
                 && self
                     .core
                     .registry
-                    .get_endpoint(entry.requester)
+                    .get_incarnation(entry.requester.participant, entry.connection)
                     .is_some_and(|meta| {
-                        meta.connection_id == entry.connection
+                        meta.endpoint() == Some(entry.requester)
                             && meta.claim == Some(entry.rank)
                             && meta.authorization.revision() == entry.authorization
                             && now < meta.authorization.deadline()
