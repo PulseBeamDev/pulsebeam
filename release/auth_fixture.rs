@@ -78,11 +78,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .enumerate()
         .map(|(wave, count)| {
             let publisher = format!("publisher-{wave}");
-            let mut tokens = vec![token(&publisher, vec![Action::Join, Action::Publish])?];
+            let mut tokens = vec![token(&publisher, vec![Action::Publish])?];
             for viewer in 0..count {
                 tokens.push(token(
                     &format!("viewer-{wave}-{viewer}"),
-                    vec![Action::Join, Action::Subscribe],
+                    vec![Action::Subscribe],
                 )?);
             }
             Ok::<_, Box<dyn std::error::Error>>(json!({"publisher": publisher, "tokens": tokens}))
@@ -92,7 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{}",
         json!({
             "registry": registry,
-            "token": token("fixture", vec![Action::Join])?,
+            "token": token("fixture", vec![Action::Discover])?,
             "waves": waves,
             "receipts": receipts,
         })

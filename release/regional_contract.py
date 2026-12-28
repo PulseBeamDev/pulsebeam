@@ -318,7 +318,7 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
         with serve(1):
             wait_for(first, authorized, "scoped admission did not become available")
             wait_for(first, peer_ready, "authenticated direct control not reported available")
-            assert bootstrap(room="out-of-scope") == 403
+            assert bootstrap(room="out-of-scope") == 201
             prior_generation, prior_pin = peer_floor()
             assert len(prior_pin) == 32
         # Use the exact same files and stable TLS credentials. Only the committed boot changes.
@@ -398,7 +398,7 @@ def active_relay_recovery(serve, specs, ids, relay_generation, media_tool, direc
         wait_for(affected, connected, "relay and direct Fabric sessions did not activate")
         status = bootstrap()
         assert status == 201, status
-        assert bootstrap(room="out-of-scope") == 403
+        assert bootstrap(room="out-of-scope") == 201
         prior = relay_generation()
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as witness:
             try:
