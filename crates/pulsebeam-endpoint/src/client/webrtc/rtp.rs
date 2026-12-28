@@ -9,7 +9,35 @@ use pulsebeam_proto::{
 };
 use pulsebeam_rtc::{MediaDirection, RtpTemplate};
 
-pub fn resolve_media(
+pub(in crate::client) fn attach(
+    profile: &pulsebeam_proto::native::RtpProfile,
+    budget: std::num::NonZeroUsize,
+    intent: &wire::ControlIntent,
+    attachment: Option<&wire::resource_request::Attachment>,
+    installed: Option<&wire::track_binding::Transport>,
+) -> Result<wire::ResourceSpec, wire::FailureCode> {
+    use wire::{
+        FailureCode::InvalidConfiguration as Invalid, resource_request::Attachment,
+        track_binding::Transport,
+    };
+    match (attachment, installed) {
+        (Some(Attachment::Sctp(attached)), None) => {
+            resolve_sctp(profile, budget, intent, Some(attached), None)
+        }
+        (Some(Attachment::Web(attached)), None) => {
+            resolve_media(profile, intent, Some(attached), None)
+        }
+        (None, Some(Transport::Sctp(installed))) => {
+            resolve_sctp(profile, budget, intent, None, Some(installed))
+        }
+        (None, Some(Transport::Rtp(installed))) => {
+            resolve_media(profile, intent, None, Some(installed))
+        }
+        _ => Err(Invalid),
+    }
+}
+
+fn resolve_media(
     profile: &RtpProfile,
     intent: &wire::ControlIntent,
     attached: Option<&wire::WebRtpInstance>,
@@ -82,7 +110,7 @@ pub fn resolve_media(
     })
 }
 
-pub fn resolve_sctp(
+fn resolve_sctp(
     profile: &RtpProfile,
     budget: std::num::NonZeroUsize,
     intent: &wire::ControlIntent,

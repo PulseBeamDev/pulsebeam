@@ -1,12 +1,9 @@
 use crate::track::Track;
 use pulsebeam_app::{SubscriptionSelector, policy::ResourcePermissions};
-use std::{
-    collections::VecDeque,
-    num::{NonZeroU64, NonZeroUsize},
-};
+use std::{collections::VecDeque, num::NonZeroUsize};
 
 use pulsebeam_proto::{
-    native::{AppliedProfiles, ProfileTable, ResourceCarrier},
+    native::{AppliedProfiles, ResourceCarrier},
     state::{self as wire, datagram},
 };
 
@@ -17,7 +14,7 @@ use crate::{
     entity::{ParticipantId, PublicationKey, RoomId},
     participant::policy::ResourceObservation,
 };
-use pulsebeam_endpoint::client::native::replay::Refusal;
+use pulsebeam_endpoint::client::request::{self, DatagramResources};
 
 const FACT_BUDGET: usize = 32;
 const PREPARATION_BUDGET: usize = 32;
@@ -36,73 +33,6 @@ pub(in crate::control) struct StateProtocolHandler {
     catalog_request: Option<wire::ControlCatalogRequest>,
     commands: VecDeque<ExecutionCommand>,
     cutoffs: std::collections::BTreeMap<u64, usize>,
-}
-
-pub(in crate::control) struct DatagramResources {
-    generation: NonZeroU64,
-    profiles: AppliedProfiles,
-}
-
-impl DatagramResources {
-    pub(in crate::control) fn native(
-        generation: NonZeroU64,
-        profiles: &ProfileTable,
-    ) -> Result<Self, OutputError> {
-        let budget = NonZeroUsize::new(pulsebeam_core::fabric::MAX_GCM_RTP_BYTES)
-            .ok_or(OutputError::InvalidObservation)?;
-        let profiles = AppliedProfiles::new(
-            ResourceCarrier::Native,
-            profiles
-                .iter()
-                .cloned()
-                .map(|profile| (profile, budget))
-                .collect(),
-        )
-        .map_err(|_| OutputError::InvalidObservation)?;
-        Ok(Self {
-            generation,
-            profiles,
-        })
-    }
-
-    pub(in crate::control) fn web(
-        bootstrap: &pulsebeam_proto::native::WebResourceBootstrap,
-    ) -> Result<Self, OutputError> {
-        let profiles = bootstrap
-            .applied_profiles()
-            .map_err(|_| OutputError::InvalidObservation)?;
-        Ok(Self {
-            generation: bootstrap.generation,
-            profiles,
-        })
-    }
-}
-
-fn transport(spec: &wire::ResourceSpec) -> Option<&wire::track_binding::Transport> {
-    use wire::{publication_spec::Kind, resource_spec::Declaration};
-    let binding = match spec.declaration.as_ref()? {
-        Declaration::Publication(publication) => match publication.kind.as_ref()? {
-            Kind::Audio(audio) => audio.binding.as_ref()?,
-            Kind::Video(video) => video.binding.as_ref()?,
-            Kind::Data(data) => data.binding.as_ref()?,
-        },
-        Declaration::Subscription(subscription) => subscription.binding.as_ref()?,
-        _ => return None,
-    };
-    binding.transport.as_ref()
-}
-
-fn native_instance(parameters: &wire::RtpParameters) -> Option<wire::NativeRtpInstance> {
-    let [encoding] = parameters.encodings.as_slice() else {
-        return None;
-    };
-    Some(wire::NativeRtpInstance {
-        require_descriptor: encoding.require_descriptor,
-        mid: parameters.mid.clone(),
-        primary: encoding.ssrc?,
-        repair: encoding.rtx_ssrc,
-        cname: parameters.rtcp.as_ref()?.cname.clone(),
-    })
 }
 
 impl StateProtocolHandler {
@@ -199,114 +129,15 @@ impl StateProtocolHandler {
             match self
                 .model
                 .apply_control_intent(request, unix_now, |request, binding| {
-                    use wire::{
-                        FailureCode::InvalidConfiguration as Invalid, control_intent::Action,
-                        resource_request::Attachment,
-                    };
-                    let intent = request.intent.as_ref().ok_or(Invalid)?;
-                    if let Some(Action::Selector(selector)) = &intent.action {
-                        if carrier != ResourceCarrier::Web {
-                            return Err(Invalid);
-                        }
-                        return Ok(wire::ResourceSpec {
-                            declaration: Some(
-                                wire::resource_spec::Declaration::SubscriptionSelector(
-                                    selector.spec.clone().ok_or(Invalid)?,
-                                ),
-                            ),
-                            settings: Some(wire::ResourceSettings {
-                                enabled: selector.enabled,
-                                receive: None,
-                            }),
-                        });
-                    }
-                    let named = match intent.action.as_ref() {
-                        Some(Action::Publication(value)) => value.binding_id,
-                        Some(Action::Subscription(value)) => value.binding_id,
-                        _ => None,
-                    };
-                    let (profile, budget) = self.profiles.resolve(request).map_err(|_| Invalid)?;
-                    match (carrier, binding, named, &request.attachment) {
-                        (ResourceCarrier::Native, None, None, Some(Attachment::Native(cold))) => {
-                            pulsebeam_endpoint::client::native::rtp::resolve_media(
-                                profile, intent, cold,
-                            )
-                        }
-                        (ResourceCarrier::Native, Some(spec), Some(named), None)
-                            if resource == named =>
-                        {
-                            let Some(wire::track_binding::Transport::Rtp(parameters)) =
-                                transport(spec)
-                            else {
-                                return Err(Invalid);
-                            };
-                            pulsebeam_endpoint::client::native::rtp::resolve_media(
-                                profile,
-                                intent,
-                                &native_instance(parameters).ok_or(Invalid)?,
-                            )
-                        }
-                        (ResourceCarrier::Web, None, None, Some(Attachment::Sctp(attached))) => {
-                            pulsebeam_endpoint::client::webrtc::rtp::resolve_sctp(
-                                profile,
-                                budget,
-                                intent,
-                                Some(attached),
-                                None,
-                            )
-                        }
-                        (ResourceCarrier::Web, None, None, Some(Attachment::Web(attached))) => {
-                            pulsebeam_endpoint::client::webrtc::rtp::resolve_media(
-                                profile,
-                                intent,
-                                Some(attached),
-                                None,
-                            )
-                        }
-                        (ResourceCarrier::Web, Some(spec), Some(named), None)
-                            if resource == named =>
-                        {
-                            match transport(spec).ok_or(Invalid)? {
-                                wire::track_binding::Transport::Sctp(installed) => {
-                                    pulsebeam_endpoint::client::webrtc::rtp::resolve_sctp(
-                                        profile,
-                                        budget,
-                                        intent,
-                                        None,
-                                        Some(installed),
-                                    )
-                                }
-                                wire::track_binding::Transport::Rtp(installed) => {
-                                    pulsebeam_endpoint::client::webrtc::rtp::resolve_media(
-                                        profile,
-                                        intent,
-                                        None,
-                                        Some(installed),
-                                    )
-                                }
-                            }
-                        }
-                        _ => Err(Invalid),
-                    }
+                    request::resolve(&self.profiles, request, binding)
                 }) {
                 Ok(applied) => applied,
                 Err(InputError::Resource(refusal)) => {
-                    use wire::resource_refusal::Reason;
-                    let reason = match refusal {
-                        Refusal::Stale => Reason::Stale,
-                        Refusal::Changed => Reason::Changed,
-                        Refusal::Capacity => Reason::Capacity,
-                        Refusal::Generation | Refusal::Structure | Refusal::Settling => {
-                            return Ok(());
-                        }
-                    };
-                    let refusal = wire::ResourceRefusal {
-                        generation: self.model.generation().get(),
-                        resource,
-                        revision,
-                        reason: reason.into(),
-                    };
-                    self.send_response(datagram::encode_resource_refusal(&refusal, budget));
+                    if let Some(bytes) =
+                        request::refusal(self.model.generation(), resource, revision, refusal)
+                    {
+                        self.handoff.output_datagram(bytes);
+                    }
                     return Ok(());
                 }
                 Err(error) => return Err(error),
@@ -432,7 +263,7 @@ impl StateProtocolHandler {
             return Err(OutputError::InvalidObservation.into());
         }
         self.commands.clear();
-        // A displaced endpoint may still report old execution and client input.
+        // A closing endpoint may still report old execution and client input.
         // Drain those bounded lanes without applying any more resource mutations.
         for _ in 0..FACT_BUDGET {
             if self.handoff.fact().is_none() {

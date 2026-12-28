@@ -120,8 +120,9 @@ pub(crate) fn web_bootstrap(
     }
 }
 
-pub(in crate::control) fn web_resources() -> super::handler::DatagramResources {
-    super::handler::DatagramResources::web(&web_bootstrap(Vec::new())).unwrap()
+pub(in crate::control) fn web_resources() -> pulsebeam_endpoint::client::request::DatagramResources
+{
+    pulsebeam_endpoint::client::request::DatagramResources::web(&web_bootstrap(Vec::new())).unwrap()
 }
 
 pub(in crate::control) fn owner() -> pulsebeam_app::owner::Owner {

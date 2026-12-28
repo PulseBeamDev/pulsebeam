@@ -188,6 +188,7 @@ impl Slots {
 }
 
 pub mod native;
+pub mod request;
 pub mod rtp;
 pub mod timeline;
 pub mod webrtc;

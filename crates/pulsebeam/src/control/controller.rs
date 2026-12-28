@@ -19,7 +19,7 @@ mod standby_egress;
 pub use standby_egress::sim::SimStandbyControl;
 
 use super::api::creation;
-use super::native::handler::{DatagramResources, StateProtocolHandler};
+use super::native::handler::StateProtocolHandler;
 use super::{MAX_NATIVE_SDP_BYTES, egress::CommandBacklog, placement};
 use crate::{
     SocketId,
@@ -42,6 +42,7 @@ use pulsebeam_core::auth::{
 };
 #[cfg(test)]
 use pulsebeam_core::auth::{KeyRegistry, authenticate_participant_token};
+use pulsebeam_endpoint::client::request::DatagramResources;
 #[cfg(test)]
 use pulsebeam_proto::state::CloseReason;
 use pulsebeam_queue as mailbox;
@@ -2378,7 +2379,7 @@ impl ControllerActor {
                     bootstrap
                         .control
                         .resource_generation()
-                        .ok_or(super::native::OutputError::InvalidObservation)
+                        .ok_or(pulsebeam_endpoint::client::request::InvalidProfiles)
                         .and_then(|generation| {
                             DatagramResources::native(generation, &bootstrap.profiles)
                         })

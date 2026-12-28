@@ -252,6 +252,40 @@ pub fn media_capabilities(table: &ProfileTable) -> wire::RtpCapabilities {
     }
 }
 
+fn native_instance(parameters: &wire::RtpParameters) -> Option<wire::NativeRtpInstance> {
+    let [encoding] = parameters.encodings.as_slice() else {
+        return None;
+    };
+    Some(wire::NativeRtpInstance {
+        require_descriptor: encoding.require_descriptor,
+        mid: parameters.mid.clone(),
+        primary: encoding.ssrc?,
+        repair: encoding.rtx_ssrc,
+        cname: parameters.rtcp.as_ref()?.cname.clone(),
+    })
+}
+
+pub(in crate::client) fn attach(
+    profile: &RtpProfile,
+    intent: &wire::ControlIntent,
+    attachment: Option<&wire::resource_request::Attachment>,
+    installed: Option<&wire::track_binding::Transport>,
+) -> Result<wire::ResourceSpec, wire::FailureCode> {
+    use wire::{
+        FailureCode::InvalidConfiguration as Invalid, resource_request::Attachment,
+        track_binding::Transport,
+    };
+    match (attachment, installed) {
+        (Some(Attachment::Native(cold)), None) => resolve_media(profile, intent, cold),
+        (None, Some(Transport::Rtp(parameters))) => resolve_media(
+            profile,
+            intent,
+            &native_instance(parameters).ok_or(Invalid)?,
+        ),
+        _ => Err(Invalid),
+    }
+}
+
 pub fn resolve_media(
     profile: &RtpProfile,
     intent: &wire::ControlIntent,
