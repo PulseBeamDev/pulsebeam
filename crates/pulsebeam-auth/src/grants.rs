@@ -530,11 +530,6 @@ fn compatible<T: PartialEq>(requested: Option<T>, granted: Option<T>) -> bool {
 pub struct DiscoverScope(GrantSet);
 
 impl DiscoverScope {
-    pub fn allows_presence(&self, room: &str, participant: &str) -> bool {
-        self.0
-            .allows(Action::Discover, room, Some(participant), None, None)
-    }
-
     pub fn allows_track(
         &self,
         room: &str,

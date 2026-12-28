@@ -780,7 +780,6 @@ impl Peer {
     }
 
     async fn catalog_contains(&mut self, voice: &str, records: &str) -> Result<()> {
-        use wire::control_catalog_record::Value;
         self.client
             .control
             .open_catalog(ROOM, self.client.control_time(Instant::now()))?;
@@ -797,10 +796,7 @@ impl Peer {
                 {
                     let mut seen_voice = false;
                     let mut seen_bytes = false;
-                    for track in view.records.iter().filter_map(|record| match &record.value {
-                        Some(Value::Track(track)) => Some(track),
-                        _ => None,
-                    }) {
+                    for track in &view.records {
                         seen_voice |= track.publication_id == voice
                             && matches!(&track.kind, Some(wire::track::Kind::Audio(_)));
                         seen_bytes |= track.publication_id == records

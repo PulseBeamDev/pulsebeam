@@ -2,7 +2,6 @@ use super::*;
 use pulsebeam_endpoint::client::native::page::push_row;
 use wire::{
     control_catalog_page::{Complete, Progress},
-    control_catalog_record::Value,
     control_catalog_result::Outcome,
     datagram::{MAX_CATALOG_ROWS, MAX_CONTROL_BYTES},
 };
@@ -63,7 +62,7 @@ impl Query {
         while self.work_left >= cost && *candidates >= cost {
             self.work_left = self.work_left.saturating_sub(cost);
             *candidates = candidates.saturating_sub(cost);
-            let owner::Candidate { canonical, entry } =
+            let owner::Candidate { canonical, tracks } =
                 match query.next(build.position.after.as_deref())? {
                     None if build.position.rows == 0 => {
                         return Ok(Scan::Page { more: false });
@@ -72,32 +71,23 @@ impl Query {
                     Some(row) => row,
                 };
             let offset = build.position.rows;
-            if let Some(entry) = entry {
-                let Some(participant) = entry.participant else {
-                    return Err(wire::FailureCode::InternalFailure);
-                };
-                if offset > entry.tracks.len() {
-                    return Err(wire::FailureCode::ResourceGone);
-                }
-                let rows = std::iter::once(Value::Participant(participant))
-                    .chain(entry.tracks.into_iter().map(Value::Track));
-                for (index, value) in rows.enumerate().skip(offset) {
-                    if !push_row(
-                        &mut build.result,
-                        |reply| match &mut reply.outcome {
-                            Some(Outcome::Page(page)) => Some(&mut page.records),
-                            _ => None,
-                        },
-                        wire::ControlCatalogRecord { value: Some(value) },
-                        MAX_CATALOG_ROWS,
-                        MAX_CONTROL_BYTES,
-                    )? {
-                        build.position.rows = index;
-                        return Ok(Scan::Page { more: true });
-                    }
-                }
-            } else if offset != 0 {
+            if offset != 0 && offset >= tracks.len() {
                 return Err(wire::FailureCode::ResourceGone);
+            }
+            for (index, value) in tracks.into_iter().enumerate().skip(offset) {
+                if !push_row(
+                    &mut build.result,
+                    |reply| match &mut reply.outcome {
+                        Some(Outcome::Page(page)) => Some(&mut page.records),
+                        _ => None,
+                    },
+                    value,
+                    MAX_CATALOG_ROWS,
+                    MAX_CONTROL_BYTES,
+                )? {
+                    build.position.rows = index;
+                    return Ok(Scan::Page { more: true });
+                }
             }
             build.position.rows = 0;
             build.position.after = Some(canonical);

@@ -134,9 +134,7 @@ impl Catalogs {
                         };
                         scope.allows_track(room, &participant.id, kind, &publication.track_id)
                     });
-                    (!participant.publications.is_empty()
-                        || scope.allows_presence(room, &participant.id))
-                    .then_some(participant)
+                    (!participant.publications.is_empty()).then_some(participant)
                 })
                 .collect();
             if participants.is_empty() {
@@ -330,25 +328,14 @@ fn parse_cursor(cursor: &[u8], room: &str, epoch: u64, revision: u64) -> Option<
 // Retain only references while merging the current prefix with the previous
 // cut. Materialize SDK records only for rows visible in a requested page.
 fn participants<'a>(
-    records: impl Iterator<Item = &'a wire::ControlCatalogRecord>,
+    records: impl Iterator<Item = &'a wire::Track>,
 ) -> BTreeMap<&'a str, BTreeMap<&'a str, &'a wire::Track>> {
-    use wire::control_catalog_record::Value;
     let mut participants = BTreeMap::new();
-    for record in records {
-        match &record.value {
-            Some(Value::Participant(row)) => {
-                participants
-                    .entry(row.participant_id.as_str())
-                    .or_insert_with(BTreeMap::new);
-            }
-            Some(Value::Track(track)) => {
-                participants
-                    .entry(track.participant_id.as_str())
-                    .or_insert_with(BTreeMap::new)
-                    .insert(track.publication_id.as_str(), track);
-            }
-            None => {}
-        }
+    for track in records {
+        participants
+            .entry(track.participant_id.as_str())
+            .or_insert_with(BTreeMap::new)
+            .insert(track.publication_id.as_str(), track);
     }
     participants
 }

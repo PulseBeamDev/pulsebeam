@@ -1,10 +1,8 @@
 use super::*;
 use pulsebeam_proto::state::{
-    ControlCatalogPage, ControlCatalogRecord, ControlCatalogRequest, ControlCatalogResult,
-    ControlLive, ControlPublication, Failure, FailureCode, Participant, ResourceObservation,
-    ResourceSettings, Track,
+    ControlCatalogPage, ControlCatalogRequest, ControlCatalogResult, ControlLive,
+    ControlPublication, Failure, FailureCode, ResourceObservation, ResourceSettings, Track,
     control_catalog_page::{Complete, Progress},
-    control_catalog_record::Value,
     control_catalog_result::Outcome as CatalogOutcome,
     control_result::Retired,
     track,
@@ -137,7 +135,7 @@ fn catalog_result(request: &ControlCatalogRequest, outcome: CatalogOutcome) -> V
 fn page(
     request: &ControlCatalogRequest,
     cut: u64,
-    records: Vec<ControlCatalogRecord>,
+    records: Vec<Track>,
     progress: Progress,
 ) -> Vec<u8> {
     catalog_result(
@@ -151,12 +149,15 @@ fn page(
     )
 }
 
-fn presence(id: &str) -> ControlCatalogRecord {
-    ControlCatalogRecord {
-        value: Some(Value::Participant(Participant {
-            room_id: ROOM.into(),
-            participant_id: id.into(),
-        })),
+fn catalog_track(id: &str) -> pulsebeam_proto::state::Track {
+    pulsebeam_proto::state::Track {
+        participant_id: id.into(),
+        room_id: ROOM.into(),
+        publication_id: format!("pub_{id}"),
+        track_id: "updates".into(),
+        kind: Some(pulsebeam_proto::state::track::Kind::Data(
+            pulsebeam_proto::state::DataTrack::topic(pulsebeam_proto::state::DataDelivery::Ordered),
+        )),
     }
 }
 
@@ -402,7 +403,7 @@ fn catalog_continuation_retries_one_page_and_commits_only_the_exact_cut() {
     let part = page(
         &first,
         7,
-        vec![presence("writer")],
+        vec![catalog_track("writer")],
         Progress::NextCursor(vec![4]),
     );
     assert!(matches!(
@@ -412,24 +413,22 @@ fn catalog_continuation_retries_one_page_and_commits_only_the_exact_cut() {
     assert!(control.receive(1, &part, at(151)).is_none());
     let view = control.catalog(ROOM).unwrap();
     assert!(view.completed.is_none());
-    assert_eq!(view.collecting.unwrap().records, [presence("writer")]);
+    assert_eq!(view.collecting.unwrap().records, [catalog_track("writer")]);
 
     let next = catalog_request(&offer(&mut control, 151));
     assert_eq!(next.query, first.query);
     assert_ne!(next.request, first.request);
     assert_eq!(next.cursor, [4]);
-    let opaque = |name: &str, id: &str| ControlCatalogRecord {
-        value: Some(Value::Track(Track {
-            room_id: ROOM.into(),
-            participant_id: "writer".into(),
-            publication_id: id.into(),
-            track_id: name.into(),
-            kind: Some(track::Kind::Data(pulsebeam_proto::state::DataTrack {
-                clock_rate: 48_000,
-                low_delay: true,
-                capture_time: true,
-                ..Default::default()
-            })),
+    let opaque = |name: &str, id: &str| Track {
+        room_id: ROOM.into(),
+        participant_id: "writer".into(),
+        publication_id: id.into(),
+        track_id: name.into(),
+        kind: Some(track::Kind::Data(pulsebeam_proto::state::DataTrack {
+            clock_rate: 48_000,
+            low_delay: true,
+            capture_time: true,
+            ..Default::default()
         })),
     };
     let keys = opaque("Keys", "opaque-source");
@@ -448,7 +447,7 @@ fn catalog_continuation_retries_one_page_and_commits_only_the_exact_cut() {
     assert!(view.collecting.is_none());
     assert_eq!(
         view.completed.unwrap().records,
-        [presence("writer"), keys, other]
+        [catalog_track("writer"), keys, other]
     );
     assert_eq!(control.next_deadline(), Some(at(2_152)));
     let refresh = catalog_request(&offer(&mut control, 2_152));
@@ -467,7 +466,7 @@ fn resource_hint_only_schedules_a_paced_catalog_recheck() {
             &page(
                 &first,
                 7,
-                vec![presence("writer")],
+                vec![catalog_track("writer")],
                 Progress::Complete(Complete {}),
             ),
             at(1),
@@ -500,7 +499,7 @@ fn resource_hint_only_schedules_a_paced_catalog_recheck() {
     control.receive(1, &changed, at(3)).unwrap();
     assert!(control.receive(1, &changed, at(4)).is_none());
     let view = control.catalog(ROOM).unwrap().completed.unwrap();
-    assert_eq!(view.records, [presence("writer")]);
+    assert_eq!(view.records, [catalog_track("writer")]);
     assert!(control.poll(at(1002)).unwrap().is_none());
     let refreshed = catalog_request(&offer(&mut control, 1003));
     assert_ne!(first.query, refreshed.query);
@@ -516,7 +515,7 @@ fn identical_periodic_scans_keep_the_completed_cut_until_the_rows_change() {
         let result = page(
             &query,
             revision,
-            vec![presence(name)],
+            vec![catalog_track(name)],
             Progress::Complete(Complete {}),
         );
         control.receive(1, &result, at(ms)).unwrap();
@@ -534,7 +533,7 @@ fn predecessor_partial_and_stale_placements_never_enter_a_new_cut() {
     let complete = page(
         &initial,
         900,
-        vec![presence("old")],
+        vec![catalog_track("old")],
         Progress::Complete(Complete {}),
     );
     control.receive(1, &complete, at(1)).unwrap();
@@ -545,7 +544,7 @@ fn predecessor_partial_and_stale_placements_never_enter_a_new_cut() {
     let partial = page(
         &refresh,
         901,
-        vec![presence("partial")],
+        vec![catalog_track("partial")],
         Progress::NextCursor(vec![8]),
     );
     control.receive(1, &partial, at(15_002)).unwrap();
@@ -553,7 +552,7 @@ fn predecessor_partial_and_stale_placements_never_enter_a_new_cut() {
     let obsolete = page(
         &continuation,
         901,
-        vec![presence("late")],
+        vec![catalog_track("late")],
         Progress::Complete(Complete {}),
     );
 
@@ -562,7 +561,7 @@ fn predecessor_partial_and_stale_placements_never_enter_a_new_cut() {
         .unwrap();
     let view = control.catalog(ROOM).unwrap();
     assert!(view.stale);
-    assert_eq!(view.completed.unwrap().records, [presence("old")]);
+    assert_eq!(view.completed.unwrap().records, [catalog_track("old")]);
     assert!(view.collecting.is_none());
     let new_offer = offer(&mut control, 15_003);
     assert_eq!(new_offer.generation, 2);
@@ -574,18 +573,18 @@ fn predecessor_partial_and_stale_placements_never_enter_a_new_cut() {
     let fresh_page = page(
         &restart,
         1,
-        vec![presence("fresh")],
+        vec![catalog_track("fresh")],
         Progress::NextCursor(vec![1]),
     );
     control.receive(2, &fresh_page, at(15_004)).unwrap();
     let next = catalog_request(&offer(&mut control, 15_004));
     let view = control.catalog(ROOM).unwrap();
-    assert_eq!(view.completed.unwrap().records, [presence("old")]);
-    assert_eq!(view.collecting.unwrap().records, [presence("fresh")]);
+    assert_eq!(view.completed.unwrap().records, [catalog_track("old")]);
+    assert_eq!(view.collecting.unwrap().records, [catalog_track("fresh")]);
     let bad_cut = page(
         &next,
         2,
-        vec![presence("invalid")],
+        vec![catalog_track("invalid")],
         Progress::Complete(Complete {}),
     );
     assert!(matches!(
@@ -604,20 +603,20 @@ fn predecessor_partial_and_stale_placements_never_enter_a_new_cut() {
     let fresh = page(
         &restart,
         2,
-        vec![presence("fresh")],
+        vec![catalog_track("fresh")],
         Progress::Complete(Complete {}),
     );
     control.receive(2, &fresh, at(16_006)).unwrap();
     assert_eq!(
         control.catalog(ROOM).unwrap().completed.unwrap().records,
-        [presence("fresh")]
+        [catalog_track("fresh")]
     );
 
     let request = catalog_request(&offer(&mut control, 18_006));
     let prefix = page(
         &request,
         3,
-        vec![presence("prefix")],
+        vec![catalog_track("prefix")],
         Progress::NextCursor(vec![1]),
     );
     control.receive(2, &prefix, at(18_007)).unwrap();
@@ -648,7 +647,7 @@ fn catalog_scope_change_revocation_and_server_denial_clear_visibility() {
         page(
             req,
             1,
-            vec![presence("private")],
+            vec![catalog_track("private")],
             Progress::Complete(Complete {}),
         )
     };
@@ -731,7 +730,7 @@ fn successor_reveals_only_attested_rows_after_repeated_fences() {
     let old = page(
         &first,
         7,
-        vec![presence("visible"), presence("hidden")],
+        vec![catalog_track("visible"), catalog_track("hidden")],
         Progress::Complete(Complete {}),
     );
     control.receive(1, &old, at(1)).unwrap();
@@ -739,7 +738,7 @@ fn successor_reveals_only_attested_rows_after_repeated_fences() {
     let prefix = page(
         &refresh,
         8,
-        vec![presence("prefix")],
+        vec![catalog_track("prefix")],
         Progress::NextCursor(vec![2]),
     );
     control.receive(1, &prefix, at(2_002)).unwrap();
@@ -754,7 +753,10 @@ fn successor_reveals_only_attested_rows_after_repeated_fences() {
         .unwrap();
     let restored = control.catalog(ROOM).unwrap().completed.unwrap();
     assert_eq!(restored.view_revision, 7);
-    assert_eq!(restored.records, [presence("visible"), presence("hidden")]);
+    assert_eq!(
+        restored.records,
+        [catalog_track("visible"), catalog_track("hidden")]
+    );
     control.disconnect(2);
     control
         .connect_shared(3, epoch(3), BUDGET, None, at(2_004))
@@ -774,7 +776,10 @@ fn successor_reveals_only_attested_rows_after_repeated_fences() {
         .unwrap();
     let snapshot = control.catalog(ROOM).unwrap();
     assert!(snapshot.stale && snapshot.collecting.is_none());
-    assert_eq!(snapshot.completed.unwrap().records, [presence("visible")]);
+    assert_eq!(
+        snapshot.completed.unwrap().records,
+        [catalog_track("visible")]
+    );
     assert!(
         catalog_request(&offer(&mut control, 2_004))
             .cursor
@@ -791,7 +796,7 @@ fn catalog_cursor_rejection_and_timeout_restart_without_proving_absence() {
     let partial = page(
         &first,
         3,
-        vec![presence("incomplete")],
+        vec![catalog_track("incomplete")],
         Progress::NextCursor(vec![5]),
     );
     control.receive(1, &partial, at(1)).unwrap();

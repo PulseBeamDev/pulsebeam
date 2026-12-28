@@ -770,10 +770,10 @@ fn churn_test() {
 }
 
 #[test]
-fn duplicate_webrtc_creation_without_a_receipt_leaves_the_incumbent_live() {
+fn same_participant_attempts_connect_and_close_independently() {
     LocalNodeSim::new()
         .with_room(
-            Room::new("terminal-takeover")
+            Room::new("parallel-connections")
                 .with_participant(
                     Participant::data_participant("incumbent").with_external_id("same-user"),
                 )
@@ -793,13 +793,12 @@ fn duplicate_webrtc_creation_without_a_receipt_leaves_the_incumbent_live() {
                 participant: "contender",
             },
             Step::Run {
-                description: "Allow the creation request to be rejected",
-                duration: Duration::from_secs(2),
+                description: "Allow the parallel creation to complete",
+                duration: Duration::from_secs(5),
             },
-            Step::CheckAdmissionFailed {
-                description: "Credentials alone cannot replace a live session",
+            Step::CheckConnected {
+                description: "The second owner needs no proof from the first",
                 participant: "contender",
-                expected: 1,
             },
             Step::CheckConnected {
                 description: "Incumbent remains connected",
@@ -813,16 +812,8 @@ fn duplicate_webrtc_creation_without_a_receipt_leaves_the_incumbent_live() {
                 description: "Allow graceful retirement to finish",
                 duration: Duration::from_secs(2),
             },
-            Step::Join {
-                description: "A fresh creation can now claim the released identity",
-                participant: "contender",
-            },
-            Step::Run {
-                description: "Wait for the new owner to connect",
-                duration: Duration::from_secs(5),
-            },
             Step::CheckConnected {
-                description: "Contender connects after retirement",
+                description: "The second owner survives independent retirement",
                 participant: "contender",
             },
         ]);

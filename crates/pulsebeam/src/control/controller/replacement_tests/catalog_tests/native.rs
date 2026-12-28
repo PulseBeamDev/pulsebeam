@@ -1,10 +1,7 @@
 use super::*;
 use pulsebeam_runtime::time::sleep;
 use std::{collections::BTreeSet, num::NonZeroU64};
-use wire::{
-    control_catalog_page::Progress, control_catalog_record::Value, control_catalog_result::Outcome,
-    datagram,
-};
+use wire::{control_catalog_page::Progress, control_catalog_result::Outcome, datagram};
 
 pub(super) fn resources() -> DatagramResources {
     DatagramResources::native(
@@ -115,10 +112,8 @@ async fn native_catalog_retries_and_paginates_one_coherent_cut() {
     for _ in 0..18 {
         assert_eq!(page_one.view_revision, view);
         for record in page_one.records {
-            match record.value.unwrap() {
-                Value::Participant(value) => assert!(participants.insert(value.participant_id)),
-                Value::Track(value) => assert!(publications.insert(value.publication_id)),
-            }
+            participants.insert(record.participant_id);
+            assert!(publications.insert(record.publication_id));
         }
         match page_one.progress.unwrap() {
             Progress::CoverageUnavailable(_) => panic!("missing catalog boot"),

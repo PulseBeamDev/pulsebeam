@@ -9,17 +9,11 @@ use wire::control_catalog_result::Outcome;
 
 #[test]
 fn shared_pagination_stays_within_the_completed_room_and_cut() {
-    use wire::control_catalog_record::Value;
     let view = CatalogView {
         view_revision: 7,
         records: ["alice", "bob", "carol"]
             .into_iter()
-            .map(|participant| wire::ControlCatalogRecord {
-                value: Some(Value::Participant(wire::Participant {
-                    participant_id: participant.into(),
-                    room_id: "room".into(),
-                })),
-            })
+            .map(catalog_track)
             .collect(),
     };
     let mut catalogs = Catalogs::default();
@@ -91,7 +85,7 @@ fn shared_pagination_stays_within_the_completed_room_and_cut() {
     // A refresh prefix cannot shift offsets in the previous completed cut.
     let prefix = CatalogView {
         view_revision: 8,
-        records: vec![participant("aaron")],
+        records: vec![catalog_track("aaron")],
     };
     for collecting in [None, Some(&prefix)] {
         catalogs.apply_shared(
@@ -184,7 +178,7 @@ fn agent_observes_partial_catalog_without_receive_demand() {
         outcome: Some(Outcome::Page(wire::ControlCatalogPage {
             room: request.room,
             view_revision: 1,
-            records: vec![participant("publisher")],
+            records: vec![catalog_track("publisher")],
             progress: Some(wire::control_catalog_page::Progress::NextCursor(vec![1])),
         })),
     };
@@ -291,14 +285,15 @@ fn pre_admission_watch_scope_capacity_and_close_have_no_closed_owner_history() {
     assert_eq!(catalogs.state(ninth).unwrap().room, "remote");
 }
 
-fn participant(id: &str) -> wire::ControlCatalogRecord {
-    wire::ControlCatalogRecord {
-        value: Some(wire::control_catalog_record::Value::Participant(
-            wire::Participant {
-                participant_id: id.into(),
-                room_id: "room".into(),
-            },
-        )),
+fn catalog_track(id: &str) -> wire::Track {
+    wire::Track {
+        participant_id: id.into(),
+        room_id: "room".into(),
+        publication_id: format!("pub_{id}"),
+        track_id: "updates".into(),
+        kind: Some(wire::track::Kind::Data(wire::DataTrack::topic(
+            wire::DataDelivery::Ordered,
+        ))),
     }
 }
 
@@ -310,7 +305,7 @@ fn shared_page_is_immutable_and_observers_are_bounded() {
     let mut publish = |revision, id| {
         let view = CatalogView {
             view_revision: revision,
-            records: vec![participant(id)],
+            records: vec![catalog_track(id)],
         };
         catalogs.apply_shared(
             "room",

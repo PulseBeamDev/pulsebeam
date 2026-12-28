@@ -206,7 +206,7 @@ async fn same_address_publications_survive_sibling_close_in_catalog_and_peer_sna
         wire::{decode_claims, encode_claims, fixture_checkpoint},
     };
     use std::{collections::BTreeSet, num::NonZeroU64};
-    use wire::{control_catalog_page::Progress, control_catalog_record::Value};
+    use wire::control_catalog_page::Progress;
     for (first, second) in [(80, 81), (81, 80)] {
         let (mut actor, _receivers) = actor_with_receivers(1);
         let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
@@ -261,10 +261,8 @@ async fn same_address_publications_survive_sibling_close_in_catalog_and_peer_sna
             let mut catalog = BTreeSet::new();
             for _ in 0..4 {
                 let page = native::page(native::exchange(actor, &mut reader, &request).1);
-                for row in page.records {
-                    if let Some(Value::Track(track)) = row.value {
-                        assert!(catalog.insert(track.publication_id));
-                    }
+                for track in page.records {
+                    assert!(catalog.insert(track.publication_id));
                 }
                 match page.progress.unwrap() {
                     Progress::Complete(_) => {
@@ -297,7 +295,7 @@ async fn same_address_publications_survive_sibling_close_in_catalog_and_peer_sna
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn empty_catalog_recovers_a_lost_first_publisher_wake() {
     use std::{fs, path::PathBuf};
-    use wire::{control_catalog_page::Progress, control_catalog_record::Value, datagram};
+    use wire::{control_catalog_page::Progress, datagram};
 
     let replay = std::env::var_os("PULSEBEAM_CATALOG_REPLAY_DIR").map(PathBuf::from);
     let schedule = replay.as_ref().map_or_else(
@@ -350,14 +348,13 @@ async fn empty_catalog_recovers_a_lost_first_publisher_wake() {
                     initial = Some(page.view_revision);
                 } else {
                     assert!(page.view_revision > initial.unwrap());
-                    let [presence, publication] = page.records.as_slice() else {
-                        panic!("expected exactly one publisher and one publication")
+                    let [publication] = page.records.as_slice() else {
+                        panic!("expected exactly one publication")
                     };
-                    assert!(
-                        matches!(&presence.value, Some(Value::Participant(row)) if row.participant_id == "publisher")
-                    );
-                    assert!(
-                        matches!(&publication.value, Some(Value::Track(row)) if row.publication_id == track.as_ref().unwrap().id().as_str())
+                    assert_eq!(publication.participant_id, "publisher");
+                    assert_eq!(
+                        publication.publication_id,
+                        track.as_ref().unwrap().id().as_str()
                     );
                     current = Some(page.view_revision);
                 }
@@ -499,10 +496,7 @@ async fn catalog_paginates_publications_without_exposing_idle_connections() {
     request_receiver(&mut actor, &endpoint, &receiver_request(&track));
     confirm_receiver(&mut actor, &mut endpoint, &track);
 
-    use wire::{
-        control_catalog_page::Progress, control_catalog_record::Value,
-        control_catalog_result::Outcome, datagram,
-    };
+    use wire::{control_catalog_page::Progress, control_catalog_result::Outcome, datagram};
     fn read(
         actor: &mut ControllerActor,
         endpoint: &mut handoff::EndpointHandoff,
@@ -540,10 +534,8 @@ async fn catalog_paginates_publications_without_exposing_idle_connections() {
             assert_eq!(*cut.get_or_insert(page.view_revision), page.view_revision);
             assert!(page.records.len() <= datagram::MAX_CATALOG_ROWS);
             for record in page.records {
-                match record.value.unwrap() {
-                    Value::Participant(row) => participants.push(row.participant_id),
-                    Value::Track(row) => publications.push(row.publication_id),
-                }
+                participants.push(record.participant_id);
+                publications.push(record.publication_id);
             }
             match page.progress.unwrap() {
                 Progress::CoverageUnavailable(_) => panic!("missing catalog boot"),

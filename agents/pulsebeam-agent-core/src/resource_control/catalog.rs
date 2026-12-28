@@ -3,11 +3,11 @@ use super::{
     read::{RESTART, Walk},
 };
 use pulsebeam_core::grants::{DiscoverScope, TrackKind};
+use pulsebeam_proto::state::track;
 use pulsebeam_proto::state::{
-    ControlCatalogPage, ControlCatalogRecord, ControlCatalogRequest, ControlCatalogResult, Failure,
-    FailureCode, control_catalog_page::Progress, control_catalog_result::Outcome, datagram,
+    ControlCatalogPage, ControlCatalogRequest, ControlCatalogResult, Failure, FailureCode, Track,
+    control_catalog_page::Progress, control_catalog_result::Outcome, datagram,
 };
-use pulsebeam_proto::state::{control_catalog_record::Value, track};
 use std::time::Duration;
 
 const RECHECK: Duration = Duration::from_secs(15);
@@ -18,7 +18,7 @@ pub(super) const MAX_PAGES: usize = 64;
 #[derive(Debug, PartialEq)]
 pub struct CatalogView {
     pub view_revision: u64,
-    pub records: Vec<ControlCatalogRecord>,
+    pub records: Vec<Track>,
 }
 
 #[derive(Debug)]
@@ -87,20 +87,14 @@ impl Query {
     pub(super) fn disclose(&mut self, start: Option<Duration>, scope: Option<&DiscoverScope>) {
         self.reset(start, true);
         if let Some((mut view, scope)) = self.hidden.take().zip(scope) {
-            view.records.retain(|row| match &row.value {
-                Some(Value::Participant(row)) => {
-                    scope.allows_presence(&row.room_id, &row.participant_id)
-                }
-                Some(Value::Track(row)) => {
-                    let kind = match row.kind {
-                        Some(track::Kind::Audio(_)) => TrackKind::Audio,
-                        Some(track::Kind::Video(_)) => TrackKind::Video,
-                        Some(track::Kind::Data(_)) => TrackKind::Data,
-                        None => return false,
-                    };
-                    scope.allows_track(&row.room_id, &row.participant_id, kind, &row.track_id)
-                }
-                None => false,
+            view.records.retain(|row| {
+                let kind = match row.kind {
+                    Some(track::Kind::Audio(_)) => TrackKind::Audio,
+                    Some(track::Kind::Video(_)) => TrackKind::Video,
+                    Some(track::Kind::Data(_)) => TrackKind::Data,
+                    None => return false,
+                };
+                scope.allows_track(&row.room_id, &row.participant_id, kind, &row.track_id)
             });
             if !view.records.is_empty() {
                 self.completed = Some(view);

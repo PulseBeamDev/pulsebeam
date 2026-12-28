@@ -155,11 +155,14 @@ impl ApplicationStateOracle {
             .collect::<Vec<_>>();
         let allowed = peers
             .iter()
+            .filter(|peer| !peer.media.is_empty() || !peer.topics.publishers.is_empty())
             .map(|peer| peer.id.as_str().to_owned())
             .collect::<BTreeSet<_>>();
         let required = peers
             .iter()
-            .filter(|peer| peer.required)
+            .filter(|peer| {
+                peer.required && (!peer.media.is_empty() || !peer.topics.publishers.is_empty())
+            })
             .map(|peer| peer.id.as_str().to_owned())
             .collect::<BTreeSet<_>>();
         let actual = &observation.participants;

@@ -1545,16 +1545,16 @@ fn webrtc_roomless_reception_survives_join_and_leave() {
     })
     .expect("register simulation host");
     sim.start(client_ip, async move {
-        roomless_presence_scenario(client_ip, server_ip)
+        roomless_reception_scenario(client_ip, server_ip)
             .await
             .map_err(Into::into)
     })
     .expect("register simulation host");
     run_sim_or_timeout(&mut sim, Duration::from_secs(30))
-        .expect("roomless presence simulation failed");
+        .expect("roomless reception simulation failed");
 }
 
-async fn roomless_presence_scenario(client_ip: IpAddr, server_ip: IpAddr) -> anyhow::Result<()> {
+async fn roomless_reception_scenario(client_ip: IpAddr, server_ip: IpAddr) -> anyhow::Result<()> {
     use core_ffi::PublicationAdmissionStatus as Admission;
     let host = WebRtcHost::bind(client_ip)?;
     let make_agent = |participant: &str, grants: serde_json::Value| -> anyhow::Result<_> {
@@ -1589,7 +1589,7 @@ async fn roomless_presence_scenario(client_ip: IpAddr, server_ip: IpAddr) -> any
         serde_json::json!([{"rooms":["stage"],"allow":["join","publish"]}]),
     )?;
     let (viewer, viewer_transport) = make_agent(
-        "presence-viewer",
+        "roomless-viewer",
         serde_json::json!([
             {"rooms":["stage"],"allow":["discover","subscribe"]},
             {"rooms":["lobby"],"allow":["join","publish"]},
@@ -1714,6 +1714,7 @@ async fn roomless_presence_scenario(client_ip: IpAddr, server_ip: IpAddr) -> any
         (Some("lobby"), b"joined"),
         (None, b"left"),
         (Some("listen"), b"restricted"),
+        (Some("stage"), b"subscribe-only"),
         (Some("lobby"), b"rejoined"),
     ] {
         if previous.is_some() {
@@ -1724,7 +1725,7 @@ async fn roomless_presence_scenario(client_ip: IpAddr, server_ip: IpAddr) -> any
             }
             anyhow::ensure!(
                 viewer.snapshot()?.room_id.is_none(),
-                "old presence remained visible"
+                "previous publishing scope remained visible"
             );
         }
         let active = wait_connected_when(&viewer, previous, |_| true).await?;
@@ -1743,7 +1744,7 @@ async fn roomless_presence_scenario(client_ip: IpAddr, server_ip: IpAddr) -> any
                 );
                 local_id = Some(id);
             }
-            Some("listen") => {
+            Some("listen" | "stage") => {
                 tokio::time::timeout(Duration::from_secs(3), async {
                     loop {
                         let state = local_updates
@@ -1785,7 +1786,7 @@ async fn roomless_presence_scenario(client_ip: IpAddr, server_ip: IpAddr) -> any
                 }) {
                     anyhow::ensure!(
                         participants.len() == 1,
-                        "viewer leaked presence into the source room"
+                        "catalog included a non-publishing viewer"
                     );
                     break anyhow::Ok(());
                 }
@@ -1805,7 +1806,7 @@ async fn roomless_presence_scenario(client_ip: IpAddr, server_ip: IpAddr) -> any
                             anyhow::ensure!(participant_id == "present-publisher");
                             return anyhow::Ok(publication_id);
                         }
-                        None => anyhow::bail!("receiver closed across presence change"),
+                        None => anyhow::bail!("receiver closed across publishing scope change"),
                         _ => {}
                     }
                 }
@@ -1818,23 +1819,6 @@ async fn roomless_presence_scenario(client_ip: IpAddr, server_ip: IpAddr) -> any
         }
         source = Some(publication);
     }
-    viewer.join("stage".into())?;
-    let updates = viewer.updates()?;
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while let Some(state) = updates.next().await? {
-            if state.status == core_ffi::AgentStatus::Failed {
-                anyhow::ensure!(state.room.is_none(), "denied Join exposed presence");
-                anyhow::ensure!(
-                    state.error.is_some_and(
-                        |failure| failure.code == core_ffi::ErrorCode::PermissionDenied
-                    )
-                );
-                return anyhow::Ok(());
-            }
-        }
-        anyhow::bail!("viewer observation closed")
-    })
-    .await??;
     viewer.close().await?;
     publisher.close().await?;
     Ok(())

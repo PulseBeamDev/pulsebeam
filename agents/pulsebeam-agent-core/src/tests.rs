@@ -3643,7 +3643,7 @@ fn native_accepts_binding_intent_but_not_managed_observation_or_delivery() {
 
 #[test]
 fn catalog_and_installed_media_have_independent_lifetimes() {
-    use pulsebeam_proto::state::{self, control_catalog_record::Value, datagram};
+    use pulsebeam_proto::state::{self, datagram};
     let (mut agent, media) = webrtc_media::connected();
     let control = &media.control;
     let watch = agent
@@ -3652,17 +3652,10 @@ fn catalog_and_installed_media_have_independent_lifetimes() {
     let datagram::Request::Catalog(request) = control.next(&mut agent) else {
         panic!("catalog request")
     };
-    let mut records = vec![state::ControlCatalogRecord {
-        value: Some(Value::Participant(state::Participant {
-            participant_id: "publisher".into(),
-            room_id: "room".into(),
-        })),
-    }];
-    for mid in ["ra0", "rv0"] {
-        records.push(state::ControlCatalogRecord {
-            value: Some(Value::Track(media.receiver(mid).1.clone())),
-        });
-    }
+    let records = ["ra0", "rv0"]
+        .into_iter()
+        .map(|mid| media.receiver(mid).1.clone())
+        .collect();
     control.reply(
         &mut agent,
         datagram::encode_catalog_result(

@@ -115,29 +115,15 @@ impl<'a> RoomQuery<'a> {
                     .ok_or(wire::FailureCode::InternalFailure)?,
             );
         }
-        let canonical = participant.to_string();
-        let entry =
-            (!tracks.is_empty()).then(|| participant_entry(room.room.as_str(), &canonical, tracks));
-        Ok(Some(Candidate { canonical, entry }))
+        tracks.sort_by(|left, right| left.publication_id.cmp(&right.publication_id));
+        Ok(Some(Candidate {
+            canonical: participant.to_string(),
+            tracks,
+        }))
     }
 }
 
 pub(super) struct Candidate {
     pub(super) canonical: String,
-    pub(super) entry: Option<wire::CatalogParticipantEntry>,
-}
-
-fn participant_entry(
-    literal: &str,
-    participant: &str,
-    mut tracks: Vec<wire::Track>,
-) -> wire::CatalogParticipantEntry {
-    tracks.sort_by(|left, right| left.publication_id.cmp(&right.publication_id));
-    wire::CatalogParticipantEntry {
-        participant: Some(wire::Participant {
-            participant_id: participant.to_owned(),
-            room_id: literal.to_owned(),
-        }),
-        tracks,
-    }
+    pub(super) tracks: Vec<wire::Track>,
 }

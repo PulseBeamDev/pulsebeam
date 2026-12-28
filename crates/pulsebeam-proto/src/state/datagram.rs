@@ -17,9 +17,9 @@ use super::{
     ControlSelectorPageRequest, ControlSelectorPageResult, ControlSessionRequest,
     ControlSessionResult, ControlSourceLookupRequest, ControlSourceLookupResult, Failure,
     FailureCode, NativeRtpInstance, ResourceObservation, ResourceRefusal, ResourceRequest,
-    ResourceSettings, WebRtpInstance, control_catalog_page, control_catalog_record,
-    control_catalog_result, control_intent, control_result, resource_request, resource_settings,
-    validation::{self, is_application_name, validate_participant, validate_track},
+    ResourceSettings, WebRtpInstance, control_catalog_page, control_catalog_result, control_intent,
+    control_result, resource_request, resource_settings,
+    validation::{self, is_application_name, validate_track},
 };
 
 pub const MAX_CONTROL_BYTES: usize = 1024;
@@ -465,7 +465,6 @@ fn valid_catalog_request(request: &ControlCatalogRequest) -> bool {
 
 fn valid_catalog_result(result: &ControlCatalogResult) -> bool {
     use control_catalog_page::Progress;
-    use control_catalog_record::Value;
     use control_catalog_result::Outcome;
 
     result.query != 0
@@ -484,15 +483,10 @@ fn valid_catalog_result(result: &ControlCatalogResult) -> bool {
                         None => false,
                     }
                     && page.records.len() <= MAX_CATALOG_ROWS
-                    && page.records.iter().all(|record| match &record.value {
-                        Some(Value::Participant(value)) => {
-                            value.room_id == page.room && validate_participant(value).is_ok()
-                        }
-                        Some(Value::Track(value)) => {
-                            value.room_id == page.room && validate_track(value).is_ok()
-                        }
-                        None => false,
-                    })
+                    && page
+                        .records
+                        .iter()
+                        .all(|track| track.room_id == page.room && validate_track(track).is_ok())
             }
             None => false,
         }
@@ -1177,22 +1171,19 @@ mod tests {
     #[test]
     fn catalog_page_carries_whole_scoped_rows_and_fits_one_rtp_payload() {
         use crate::state::{
-            ControlCatalogPage, ControlCatalogRecord, DataDelivery, DataTrack, Track,
-            control_catalog_page::Progress, control_catalog_record::Value,
+            ControlCatalogPage, DataDelivery, DataTrack, Track, control_catalog_page::Progress,
             control_catalog_result::Outcome, track,
         };
 
         let page = ControlCatalogPage {
             room: "r".into(),
             view_revision: u64::MAX,
-            records: vec![ControlCatalogRecord {
-                value: Some(Value::Track(Track {
-                    room_id: "r".into(),
-                    publication_id: "pub_1".into(),
-                    participant_id: "alice".into(),
-                    track_id: "updates".into(),
-                    kind: Some(track::Kind::Data(DataTrack::topic(DataDelivery::Ordered))),
-                })),
+            records: vec![Track {
+                room_id: "r".into(),
+                publication_id: "pub_1".into(),
+                participant_id: "alice".into(),
+                track_id: "updates".into(),
+                kind: Some(track::Kind::Data(DataTrack::topic(DataDelivery::Ordered))),
             }],
             progress: Some(Progress::NextCursor(vec![1; MAX_CATALOG_CURSOR_BYTES])),
         };
@@ -1215,10 +1206,7 @@ mod tests {
         let mut full = page.clone();
         full.records
             .resize(MAX_CATALOG_ROWS, page.records[0].clone());
-        for (index, row) in full.records.iter_mut().enumerate() {
-            let Some(Value::Track(track)) = row.value.as_mut() else {
-                panic!()
-            };
+        for (index, track) in full.records.iter_mut().enumerate() {
             track.publication_id = alloc::format!("pub_{index:014}");
         }
         result.outcome = Some(Outcome::Page(full));
@@ -1260,7 +1248,7 @@ mod tests {
             |p| p.progress = Some(Progress::NextCursor(vec![])),
             |p| p.progress = Some(Progress::NextCursor(vec![1; MAX_CATALOG_CURSOR_BYTES + 1])),
             |p| p.records.resize(MAX_CATALOG_ROWS + 1, p.records[0].clone()),
-            |p| p.records[0].value = None,
+            |p| p.records[0].kind = None,
         ];
         for invalidate in invalid_pages {
             let mut invalid = page.clone();

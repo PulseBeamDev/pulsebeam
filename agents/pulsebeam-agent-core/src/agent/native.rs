@@ -536,14 +536,7 @@ fn catalog_track<'a>(
         .into_iter()
         .flatten()
         .flat_map(|cut| &cut.records)
-        .find_map(|row| match &row.value {
-            Some(wire::control_catalog_record::Value::Track(track))
-                if track.room_id == room && matches(track) =>
-            {
-                Some(track)
-            }
-            _ => None,
-        })
+        .find(|track| track.room_id == room && matches(track))
 }
 
 fn publication(

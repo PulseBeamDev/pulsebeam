@@ -5426,7 +5426,9 @@ async fn wait_for_convergence(
             let participant = expected
                 .participants
                 .iter()
-                .find(|participant| participant.id.as_str() == id)
+                .find(|participant| {
+                    participant.id.as_str() == id && participant.connection == observation.admission
+                })
                 .context("client has no bound application participant")?;
             let requested =
                 planned_video(&expected.participants, participant, handle, &observation);

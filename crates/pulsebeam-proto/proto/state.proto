@@ -20,14 +20,6 @@ message LogicalSourceAddress {
   string track_id = 4; // Case-sensitive [A-Za-z0-9_-]{1,36}.
 }
 
-message CatalogParticipantEntry {
-  Participant participant = 1;
-  // Complete authorized list, including the empty list for presence-only entries.
-  repeated Track tracks = 2;
-  reserved 3;
-  reserved "data_recipient_id";
-}
-
 // Local execution and observation values. These are not control envelopes.
 message ConfirmedState {
   // For owned keys: latest evaluated desired revision, not merely received.
@@ -812,7 +804,9 @@ message ControlCatalogResult {
 message ControlCatalogPage {
   string room = 1;
   uint64 view_revision = 2; // Nonzero and shared by every page of this cut.
-  repeated ControlCatalogRecord records = 3;
+  reserved 3;
+  // Group by participant locally. No declaration represents room membership.
+  repeated Track records = 7;
   oneof progress {
     // Nonempty even if a bounded scan produced no visible rows on this page.
     bytes next_cursor = 4;
@@ -823,13 +817,4 @@ message ControlCatalogPage {
   }
   message Complete {}
   message CoverageUnavailable {}
-}
-
-// Complete presence and publication rows, never serialized fragments. Each
-// track names its participant and room even when presence is on another page.
-message ControlCatalogRecord {
-  oneof value {
-    Participant participant = 1;
-    Track track = 2;
-  }
 }
