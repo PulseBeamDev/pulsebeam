@@ -586,17 +586,18 @@
         return [sizes, legs];
       },
       async close() {
-        await Promise.all(readers.map(({ stream }) => stream.close()));
-        for (const { pumping } of readers) {
-          const error = await pumping;
-          if (error) throw error;
+        try {
+          await Promise.all(readers.map(({ stream }) => stream.close()));
+          for (const { pumping } of readers) {
+            const error = await pumping;
+            if (error) throw error;
+          }
+          // Detach inputs while the reconnected peers can still settle them.
+          await this.closeMedia();
+        } finally {
+          await Promise.all([sender.close(), receiver.close()]);
+          delete globalThis.__serverRestart;
         }
-        await Promise.all([
-          this.closeMedia(),
-          sender.close(),
-          receiver.close(),
-        ]);
-        delete globalThis.__serverRestart;
         return true;
       },
       closeMedia: async () => {
