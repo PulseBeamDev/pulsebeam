@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     cluster::fabric::{edge::Publication, provision::InterestLease},
-    entity::{SourceName, TrackPattern, TrackScope},
+    entity::SourceName,
 };
 use pulsebeam_runtime::sync::watch;
 
@@ -12,6 +12,7 @@ pub(super) struct Observations {
 }
 
 struct Observation {
+    watch: pulsebeam_app::owner::Watch,
     authorization: u64,
     until: Instant,
     _interest: InterestLease,
@@ -77,7 +78,6 @@ impl Observations {
         &mut self,
         controller: &ControllerActor,
         scope: ReadScope,
-        lease: &AuthorizationLease,
         now: Instant,
     ) -> Result<watch::Receiver<State>, wire::FailureCode> {
         let capacity = wire::FailureCode::CapacityExceeded;
@@ -93,7 +93,10 @@ impl Observations {
             }
             self.expirations
                 .remove(&(previous.until, scope.viewer, room));
-            if previous.reader.has_changed().is_err() || previous.until <= now {
+            if !previous.watch.guard().current(crate::clock::unix_now())
+                || previous.reader.has_changed().is_err()
+                || previous.until <= now
+            {
                 rooms.remove(&room);
                 return Err(capacity);
             }
@@ -101,26 +104,35 @@ impl Observations {
             self.expirations.insert((until, scope.viewer, room));
             return Ok(previous.reader.clone());
         }
+        let owner = controller
+            .core
+            .registry
+            .owner(scope.viewer)
+            .filter(|owner| {
+                owner.revision() == scope.authorization
+                    && owner.authority().project_id == room.project
+            })
+            .ok_or(wire::FailureCode::ResourceGone)?;
+        let watch = owner
+            .observe(room.room, Default::default(), crate::clock::unix_now())
+            .map_err(|_| wire::FailureCode::PermissionDenied)?;
+        let selectors = watch.interest().selectors.clone();
+        let guard = watch.guard();
         let (interest, prepared) = controller.lifecycle.member_interest().ok_or(capacity)?;
-        let grants = lease.authority.grants.clone();
-        let expiry = lease.expiry();
         let (writer, reader) = watch::channel(State::Pending);
         prepared
             .submit(move |_| {
-                let grant = TrackPattern::default().observe(
-                    TrackScope::Room(room),
-                    None,
-                    &grants,
-                    move |_, _| {
-                        !expiry.is_expired_at(
-                            SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_secs(),
-                        )
-                    },
-                )?;
+                let visible = guard.clone();
+                let grant =
+                    crate::cluster::fabric::edge::Grant::scoped(selectors, None, move |p| {
+                        visible.current(crate::clock::unix_now())
+                            && SourceName::resolve(room, p).is_some()
+                    })
+                    .ok_or(crate::cluster::fabric::interest::Error::Denied)?;
                 Ok(grant.with_view(move |revision, publications| {
+                    if !guard.current(crate::clock::unix_now()) {
+                        return;
+                    }
                     let Some(revision) = revision else {
                         writer.send_replace(State::Incomplete);
                         return;
@@ -145,6 +157,7 @@ impl Observations {
         rooms.insert(
             room,
             Observation {
+                watch,
                 authorization: scope.authorization,
                 until,
                 _interest: interest,

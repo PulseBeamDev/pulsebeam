@@ -10,6 +10,7 @@ use std::{collections::BTreeMap, task::Poll};
 
 /// Literal lookups and selectors resolve names, never packet selections.
 pub(super) struct Read {
+    subscription: pulsebeam_app::owner::Subscription,
     _interest: InterestLease,
     pub(super) delegated: Option<PublicationId>,
     matches: watch::Receiver<Option<BTreeMap<PublicationId, Publication>>>,
@@ -19,51 +20,39 @@ impl Read {
     pub(super) fn open(
         lifecycle: &TrackLifecycle,
         name: SourceLookupKey,
-        lease: &AuthorizationLease,
+        app: &pulsebeam_app::owner::Owner,
         delegated: Option<Publication>,
     ) -> Option<Self> {
         let (_, selector) = InterestKey::Exact(name).project_selector()?;
-        if lease.authority.project_id != name.room.project
-            || !lease
-                .permissions()
-                .allows_selector_match(name.room.project, selector, name)
+        if app.authority().project_id != name.room.project
+            || !name.address().permitted(
+                &app.authority().grants,
+                pulsebeam_core::auth::grants::Action::Subscribe,
+            )
         {
             return None;
         }
-        Self::subscribe(lifecycle, selector, lease, delegated, || {})
+        Self::subscribe(lifecycle, selector, app, delegated, || {})
     }
 
     fn subscribe(
         lifecycle: &TrackLifecycle,
         selector: SubscriptionSelector,
-        lease: &AuthorizationLease,
+        app: &pulsebeam_app::owner::Owner,
         delegated: Option<Publication>,
         wake: impl Fn() + Send + 'static,
     ) -> Option<Self> {
-        let project = lease.authority.project_id;
-        if !lease.permissions().admits_selector(project, selector) {
-            return None;
-        }
-        let crate::control::permissions::ResourcePermissions::Grants { grants, .. } =
-            lease.permissions()
-        else {
-            return None;
-        };
-        let grants = grants.clone();
-        let expiry = lease.expiry();
+        let project = app.authority().project_id;
+        let subscription = app.subscribe(selector, crate::clock::unix_now()).ok()?;
+        let guard = subscription.guard();
+        let grants = app.authority().grants.clone();
         let (interest, prepared) = lifecycle.member_interest()?;
         let (writer, matches) = watch::channel(None);
         let selected = delegated.as_ref().map(|p| p.id);
         prepared
             .submit(move |namespaces| {
-                let live = move || {
-                    !expiry.is_expired_at(
-                        SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs(),
-                    )
-                };
+                let visible = guard.clone();
+                let live = move || visible.current(crate::clock::unix_now());
                 let grant = if let Some(publication) = delegated {
                     // The lease authorizes the logical name. A validated owner
                     // selection extends only to this exact encoder publication.
@@ -87,6 +76,9 @@ impl Read {
                     )?
                 };
                 Ok(grant.with_view(move |revision, records| {
+                    if !guard.current(crate::clock::unix_now()) {
+                        return;
+                    }
                     writer.send_replace(
                         revision.map(|_| records.map(|p| (p.id, p.clone())).collect()),
                     );
@@ -95,6 +87,7 @@ impl Read {
             })
             .ok()?;
         Some(Self {
+            subscription,
             _interest: interest,
             delegated: selected,
             matches,
@@ -144,7 +137,7 @@ impl Read {
     }
 
     pub(super) fn active(&self) -> bool {
-        self.matches.has_changed().is_ok()
+        self.subscription.current(crate::clock::unix_now()) && self.matches.has_changed().is_ok()
     }
 
     pub(super) fn resolve<'a>(
@@ -175,7 +168,7 @@ impl SourceLookupIndex {
         &mut self,
         connection: ConnectionId,
         lifecycle: &TrackLifecycle,
-        lease: &AuthorizationLease,
+        app: &pulsebeam_app::owner::Owner,
         handoff: &crate::control::native::handoff::ControllerHandoff,
     ) {
         for &reference in self.selector_refs.get(&connection).into_iter().flatten() {
@@ -184,7 +177,7 @@ impl SourceLookupIndex {
                 self.member_reads.entry(owner)
                 && let Some(&InterestKey::Selector(_, selector)) = self.by_owner.get(&owner)
                 && let Some(read) =
-                    Read::subscribe(lifecycle, selector, lease, None, handoff.selector_wake())
+                    Read::subscribe(lifecycle, selector, app, None, handoff.selector_wake())
             {
                 entry.insert(read);
             }
@@ -254,8 +247,12 @@ mod tests {
                 "rooms":["stage"], "allow":[action], "participant":"publisher"
             }]))
             .unwrap();
-            AuthorizationLease::from_verified(auth.clone(), SystemTime::now(), Instant::now())
-                .unwrap()
+            pulsebeam_app::owner::Owner::bind(
+                ConnectionId::new(),
+                auth.clone(),
+                crate::clock::unix_now(),
+            )
+            .unwrap()
         };
         assert!(Read::open(&lifecycle, source, &grant("discover"), None).is_none());
         let lease = grant("subscribe");

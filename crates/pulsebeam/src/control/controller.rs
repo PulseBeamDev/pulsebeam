@@ -100,10 +100,33 @@ pub struct AuthorizationLease {
     authority: Box<VerifiedAuthorization>,
     permissions: super::permissions::ResourcePermissions,
     deadline: pulsebeam_runtime::time::Instant,
+    checked_at: u64,
     revision: u64,
 }
 
 impl AuthorizationLease {
+    pub(super) fn bind_owner(
+        &self,
+        connection: ConnectionId,
+    ) -> Result<pulsebeam_app::owner::Owner, super::registry::CommitCandidateError> {
+        pulsebeam_app::owner::Owner::bind(connection, *self.authority.clone(), self.checked_at)
+            .map_err(|_| super::registry::CommitCandidateError::Superseded)
+    }
+
+    pub(super) fn renew_owner(
+        &self,
+        owner: &mut pulsebeam_app::owner::Owner,
+        connection: ConnectionId,
+        revision: u64,
+    ) -> Result<u64, pulsebeam_app::owner::Refusal> {
+        owner.renew(
+            connection,
+            revision,
+            *self.authority.clone(),
+            self.checked_at,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture(
         scope: crate::entity::ConnectionScope,
@@ -157,6 +180,7 @@ impl AuthorizationLease {
             authority,
             permissions,
             deadline: runtime_now.checked_add(delay).unwrap_or(runtime_now),
+            checked_at: unix_now.as_secs(),
             revision: 1,
         })
     }
@@ -2212,6 +2236,19 @@ impl ControllerActor {
         let changed = (lease.authority != previous.authority)
             .then_some((lease.authority.project_id, lease.authority.token_id));
         let previous_deadline = previous.deadline();
+        lease.revision = self
+            .core
+            .registry
+            .renew(connection_id, request.expected_revision, &lease)
+            .map_err(|error| match error {
+                pulsebeam_app::owner::Refusal::Expired | pulsebeam_app::owner::Refusal::Closed => {
+                    ControllerError::GrantGone
+                }
+                pulsebeam_app::owner::Refusal::Exhausted => ControllerError::ServiceUnavailable,
+                pulsebeam_app::owner::Refusal::Stale | pulsebeam_app::owner::Refusal::Denied => {
+                    ControllerError::AuthorizationRejected
+                }
+            })?;
         self.observe_native_authorization(connection_id, &lease)?;
         self.catalog.revoke_observations(connection_id);
         self.source_lookup_index.revoke_reads(connection_id);

@@ -58,6 +58,7 @@ struct RoomParticipants {
 }
 
 pub(super) struct Registered {
+    owner: pulsebeam_app::owner::Owner,
     pub(super) meta: ParticipantMeta,
     pub(super) control: Control,
 }
@@ -140,6 +141,10 @@ impl RoomRegistry {
     ) -> Option<(ParticipantId, &ParticipantMeta)> {
         let meta = &self.connections.get(&connection)?.meta;
         Some((meta.participant_id, meta))
+    }
+
+    pub(super) fn owner(&self, connection: ConnectionId) -> Option<&pulsebeam_app::owner::Owner> {
+        Some(&self.connections.get(&connection)?.owner)
     }
 
     pub(super) fn control(&self, connection: ConnectionId) -> Option<&Control> {
@@ -279,6 +284,7 @@ impl RoomRegistry {
 
         let previous = self.install_joined(
             endpoint,
+            authorization.bind_owner(connection_id)?,
             control,
             ParticipantMeta {
                 participant_id,
@@ -312,6 +318,7 @@ impl RoomRegistry {
             return Err(CommitCandidateError::Superseded);
         };
         entry.insert(Registered {
+            owner: authorization.bind_owner(connection_id)?,
             control,
             meta: ParticipantMeta {
                 participant_id,
@@ -332,12 +339,19 @@ impl RoomRegistry {
     fn install_joined(
         &mut self,
         endpoint: EndpointKey,
+        owner: pulsebeam_app::owner::Owner,
         control: Control,
         meta: ParticipantMeta,
     ) -> Option<Registered> {
         let previous = self.endpoints.insert(endpoint, meta.connection_id);
-        self.connections
-            .insert(meta.connection_id, Registered { meta, control });
+        self.connections.insert(
+            meta.connection_id,
+            Registered {
+                meta,
+                control,
+                owner,
+            },
+        );
         previous.and_then(|connection| self.connections.remove(&connection))
     }
 
@@ -361,6 +375,19 @@ impl RoomRegistry {
             self.unindex_participant(endpoint.room, *participant_id);
         }
         Some(meta)
+    }
+
+    pub(super) fn renew(
+        &mut self,
+        connection: ConnectionId,
+        expected: u64,
+        next: &AuthorizationLease,
+    ) -> Result<u64, pulsebeam_app::owner::Refusal> {
+        let entry = self
+            .connections
+            .get_mut(&connection)
+            .ok_or(pulsebeam_app::owner::Refusal::Closed)?;
+        next.renew_owner(&mut entry.owner, connection, expected)
     }
 
     pub fn update_authorization(

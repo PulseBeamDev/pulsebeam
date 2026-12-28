@@ -2,7 +2,7 @@
 //! revoke it. Revocation is terminal, even when a renewal races with revocation.
 use crate::auth::AuthorizationExpiry;
 use std::sync::{
-    Arc,
+    Arc, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
@@ -18,7 +18,49 @@ struct State {
     revoked: AtomicBool,
 }
 
+/// A controller may revoke or renew a binding without keeping it alive.
+/// The last lease drop is terminal even if a worker still owns a guard.
+#[derive(Debug)]
+pub struct Control(Weak<State>);
+
+impl Control {
+    pub fn active(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|state| !state.revoked.load(Ordering::Acquire))
+    }
+
+    pub fn revoke(&self) {
+        if let Some(state) = self.0.upgrade() {
+            state.revoked.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn renew(&self, expiry: AuthorizationExpiry) -> bool {
+        self.0.upgrade().is_some_and(|state| state.renew(expiry))
+    }
+}
+
+impl State {
+    fn renew(&self, expiry: AuthorizationExpiry) -> bool {
+        self.expiry.store(expiry.unix_seconds(), Ordering::Release);
+        !self.revoked.load(Ordering::Acquire)
+    }
+}
+
 impl Lease {
+    pub fn current(&self, now: u64) -> bool {
+        self.0.current(now)
+    }
+
+    pub fn owns(&self, guard: &Guard) -> bool {
+        Arc::ptr_eq(&self.0.0, &guard.0)
+    }
+
+    pub fn control(&self) -> Control {
+        Control(Arc::downgrade(&self.0.0))
+    }
+
     pub fn new(expiry: AuthorizationExpiry) -> Self {
         Self(Guard(Arc::new(State {
             expiry: AtomicU64::new(expiry.unix_seconds()),
@@ -31,11 +73,7 @@ impl Lease {
     }
 
     pub fn renew(&self, expiry: AuthorizationExpiry) -> bool {
-        self.0
-            .0
-            .expiry
-            .store(expiry.unix_seconds(), Ordering::Release);
-        !self.0.stopped()
+        self.0.0.renew(expiry)
     }
 
     pub fn revoke(&self) {

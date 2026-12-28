@@ -145,7 +145,7 @@ impl SourceLookupIndex {
         )>,
         member: Option<(
             &crate::control::lifecycle::TrackLifecycle,
-            &AuthorizationLease,
+            &pulsebeam_app::owner::Owner,
         )>,
     ) -> Option<Instant> {
         let mut deadline = None;
@@ -555,6 +555,9 @@ impl ControllerActor {
             self.source_lookup_index.remove_connection(connection);
             return;
         };
+        let Some(owner) = self.core.registry.owner(connection) else {
+            return;
+        };
         let project = meta.scope.project;
         let wall_now = SystemTime::now();
         let unix_now = wall_now
@@ -688,7 +691,7 @@ impl ControllerActor {
                     self.source_lookup_index.register_member_selectors(
                         connection,
                         &self.lifecycle,
-                        &meta.authorization,
+                        owner,
                         &native.handoff,
                     );
                 }
@@ -697,17 +700,13 @@ impl ControllerActor {
                     .deadline()
                     .into_iter()
                     .chain(native.successor_refresh)
-                    .chain(
-                        self.source_lookup_index.refresh_reads(
-                            connection,
-                            revision,
-                            now,
-                            reads,
-                            self.lifecycle
-                                .member()
-                                .map(|_| (&self.lifecycle, &meta.authorization)),
-                        ),
-                    )
+                    .chain(self.source_lookup_index.refresh_reads(
+                        connection,
+                        revision,
+                        now,
+                        reads,
+                        self.lifecycle.member().map(|_| (&self.lifecycle, owner)),
+                    ))
                     .min();
                 if let Some(deadline) = deadline {
                     self.native_deadlines.insert((deadline, connection));

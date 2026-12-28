@@ -246,7 +246,7 @@ impl CatalogRuntime {
         let reader = controller
             .lifecycle
             .member()
-            .map(|_| self.member.observe(controller, read_scope, lease, now))
+            .map(|_| self.member.observe(controller, read_scope, now))
             .transpose()?;
         let state = reader.as_ref().map(|reader| reader.borrow());
         let member = match state.as_deref() {

@@ -1,10 +1,164 @@
 use super::*;
+use owner::{Owner, Refusal};
+use pulsebeam_core::{
+    auth::{AuthorizationExpiry, VerifiedAuthorization},
+    identity::ConnectionId,
+};
+
+fn credential(project: ProjectId, actions: Vec<Action>, end: u64) -> VerifiedAuthorization {
+    VerifiedAuthorization {
+        project_id: project,
+        participant_id: address().participant,
+        room_id: None,
+        expiry: AuthorizationExpiry::from_unix_seconds(end),
+        token_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+        grants: GrantSet::new(vec![
+            Grant::new(vec!["Studio".into()], actions, None, None, None).unwrap(),
+        ])
+        .unwrap(),
+    }
+}
+
+fn wildcard() -> SubscriptionSelector {
+    SubscriptionSelector {
+        project: Component::Any,
+        room: Component::Any,
+        participant: Component::Any,
+        kind: Component::Any,
+        track: Component::Any,
+    }
+}
+
+#[test]
+fn concurrent_same_address_owners_do_not_displace_or_revoke_each_other() {
+    let project = ProjectId::new();
+    let auth = credential(project, vec![Action::Publish], 100);
+    let mut a = Owner::bind(ConnectionId::new(), auth.clone(), 1).unwrap();
+    let mut b = Owner::bind(ConnectionId::new(), auth, 1).unwrap();
+    let left = a.publish(address(), Profile::Opus, 2).unwrap();
+    let right = b.publish(address(), Profile::Opus, 2).unwrap();
+    assert_eq!(left.namespace(), right.namespace());
+    assert_eq!(left.key(), right.key());
+    assert_ne!(left.binding().publication(), right.binding().publication());
+    let queued = left.binding().guard();
+    let previous = left.binding().publication();
+    drop(left);
+    let replacement = a.publish(address(), Profile::Opus, 3).unwrap();
+    assert_ne!(previous, replacement.binding().publication());
+    assert!(!queued.current(3));
+    a.close();
+    a.close();
+    assert!(!replacement.binding().guard().current(4));
+    assert!(right.binding().guard().current(4));
+    assert!(a.publish(address(), Profile::Opus, 5).is_err());
+}
+
+#[test]
+fn renewal_fences_pending_work_and_removed_rights_only() {
+    let connection = ConnectionId::new();
+    let project = ProjectId::new();
+    let mut owner = Owner::bind(
+        connection,
+        credential(project, vec![Action::Subscribe, Action::Publish], 10),
+        1,
+    )
+    .unwrap();
+    let mut pending = owner.subscribe(wildcard(), 2).unwrap();
+    let publication = owner.publish(address(), Profile::Opus, 2).unwrap();
+    let id = publication.binding().publication();
+    assert!(
+        pending
+            .resolve(&mut owner, ProjectId::new(), address(), id, 2)
+            .is_err()
+    );
+    let subscription = pending
+        .resolve(&mut owner, project, address(), id, 2)
+        .unwrap();
+    let keep = publication.binding().guard();
+    let remove = subscription.guard();
+    let next = credential(project, vec![Action::Publish], 20);
+    assert_eq!(
+        owner.renew(ConnectionId::new(), 1, next.clone(), 3),
+        Err(Refusal::Denied)
+    );
+    assert_eq!(
+        owner.renew(connection, 2, next.clone(), 3),
+        Err(Refusal::Stale)
+    );
+    assert!(remove.current(3));
+    assert_eq!(owner.renew(connection, 1, next, 4), Ok(2));
+    assert!(!remove.current(4));
+    assert!(matches!(
+        pending.resolve(&mut owner, project, address(), id, 4),
+        Err(Refusal::Stale)
+    ));
+    assert!(keep.current(19));
+    assert!(!keep.current(20));
+    assert_eq!(
+        owner.renew(
+            connection,
+            2,
+            credential(project, vec![Action::Subscribe], 40),
+            20
+        ),
+        Err(Refusal::Expired)
+    );
+    subscription.release();
+    subscription.release();
+    assert!(!remove.current(4));
+}
+
 use interest::{Pattern, TrackRefusal, namespace};
 use pulsebeam_core::{
     auth::grants::Grant,
     fabric::Profile,
     identity::{PublicationId, PublicationKey},
 };
+
+#[test]
+fn independent_watch_and_overlapping_pending_subscriptions_release_locally() {
+    let project = ProjectId::new();
+    let connection = ConnectionId::new();
+    let auth = credential(project, vec![Action::Discover, Action::Subscribe], 100);
+    let mut owner = Owner::bind(connection, auth.clone(), 1).unwrap();
+    let watch = owner
+        .observe(address().room, Pattern::default(), 1)
+        .unwrap();
+    let callback = watch.guard();
+    let mut first = owner.subscribe(wildcard(), 1).unwrap();
+    let mut exact = owner
+        .subscribe(
+            SubscriptionSelector {
+                track: Component::Literal(address().track),
+                ..wildcard()
+            },
+            1,
+        )
+        .unwrap();
+    let publication = PublicationKey::Audio(PublicationId::mint());
+    let mut reused = Owner::bind(connection, auth, 1).unwrap();
+    assert!(matches!(
+        first.resolve(&mut reused, project, address(), publication, 2),
+        Err(Refusal::Denied)
+    ));
+    let a = first
+        .resolve(&mut owner, project, address(), publication, 2)
+        .unwrap();
+    let b = exact
+        .resolve(&mut owner, project, address(), publication, 2)
+        .unwrap();
+    let queued = a.guard();
+    first.release();
+    first.release();
+    assert!(!queued.current(2));
+    assert!(b.guard().current(2));
+    drop(exact);
+    assert!(!b.guard().current(2));
+    assert!(callback.current(2));
+    watch.release();
+    assert!(!callback.current(2));
+    assert!(owner.admission(2).is_ok());
+}
 
 fn address() -> Address {
     Address {

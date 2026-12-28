@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod interest;
+pub mod owner;
 
 #[cfg(test)]
 mod tests;
