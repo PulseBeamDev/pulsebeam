@@ -9,6 +9,23 @@ frame dependencies, keyframe recovery and playout. Protocol progress is explicit
 and per connection. A due-now wakeup requires a bounded continuation, not a
 busy loop on blocked sends.
 
+## Native is independently composable
+
+PulseBeam Native MUST remain independently usable as a caller-driven packet
+engine. The host owns execution, I/O, time and scheduling.
+
+Media processing MUST be composable. Applications MUST be able to send and
+receive admitted packets without mandatory jitter buffering, frame assembly,
+codecs or device integration.
+
+Managed native SDKs and deterministic simulation MUST drive the same production
+engine. Higher-level conveniences MUST preserve direct packet access and
+explicit resource ownership.
+
+This lets embedded applications, custom media pipelines and managed clients
+share one implementation without imposing their execution or media processing
+requirements on one another.
+
 ## Authentication and paths
 
 Use fresh entropy per client association. DTLS requires handshake completion, the expected
