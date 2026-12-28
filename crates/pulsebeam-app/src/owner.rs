@@ -405,8 +405,11 @@ pub struct Watch {
 }
 
 impl Watch {
-    pub fn interest(&self) -> &Interest {
-        &self.interest
+    pub fn observation(&self) -> Observation {
+        Observation {
+            guard: self.guard(),
+            interest: self.interest.clone(),
+        }
     }
     pub fn guard(&self) -> ViewGuard {
         ViewGuard {
@@ -419,6 +422,70 @@ impl Watch {
     }
 }
 
+/// A worker can materialize only the intersection granted at preparation.
+/// Neither a pending expansion nor its resulting observation retains the resource.
+pub struct Pending {
+    project: ProjectId,
+    selector: SubscriptionSelector,
+    grants: pulsebeam_core::auth::grants::GrantSet,
+    guard: ViewGuard,
+}
+
+impl Pending {
+    pub fn expand<'a>(
+        self,
+        namespaces: impl Iterator<Item = &'a str>,
+        limit: usize,
+        now: u64,
+    ) -> Result<Observation, TrackRefusal> {
+        if !self.guard.current(now) {
+            return Err(TrackRefusal::Denied);
+        }
+        let pattern = self.selector.pattern();
+        let interest = match self.selector.room.literal() {
+            Some(room) => {
+                pattern.room(self.project, room, None, &self.grants, Action::Subscribe)?
+            }
+            None => pattern.project(
+                self.project,
+                namespaces,
+                limit,
+                &self.grants,
+                Action::Subscribe,
+            )?,
+        };
+        Ok(Observation {
+            interest,
+            guard: self.guard,
+        })
+    }
+}
+
+/// Install all selectors as a single no-output Fabric interest. Fabric matches
+/// the opaque keys; the guard checks the typed descriptor and local lifetime.
+pub struct Observation {
+    guard: ViewGuard,
+    interest: Interest,
+}
+
+impl Observation {
+    pub fn into_parts(
+        self,
+    ) -> (
+        std::collections::BTreeSet<pulsebeam_core::fabric::selector::Selector>,
+        impl Fn(&pulsebeam_core::fabric::discovery::Publication, u64) -> bool,
+    ) {
+        let Interest { selectors, rooms } = self.interest;
+        (selectors, move |publication, now| {
+            self.guard.current(now)
+                && rooms
+                    .get(&publication.namespace)
+                    .and_then(|room| Address::parse(*room, publication.profile, &publication.key))
+                    .is_some()
+        })
+    }
+}
+
 /// Pending interest is not an authorization to install any particular publication.
 pub struct Subscription {
     bindings: HashMap<PublicationKey, Share>,
@@ -428,6 +495,21 @@ pub struct Subscription {
 }
 
 impl Subscription {
+    pub fn pending(&self, owner: &Owner, now: u64) -> Result<Pending, Refusal> {
+        if !self.current(now) {
+            return Err(Refusal::Stale);
+        }
+        if !owner.epoch.owns(&self.guard) {
+            return Err(Refusal::Denied);
+        }
+        Ok(Pending {
+            project: owner.authority.project_id,
+            selector: self.selector,
+            guard: self.guard(),
+            grants: owner.authority.grants.clone(),
+        })
+    }
+
     pub fn current(&self, now: u64) -> bool {
         self.guard.current(now) && self.lease.current(now)
     }

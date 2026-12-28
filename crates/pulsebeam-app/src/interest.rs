@@ -90,6 +90,7 @@ impl SubscriptionSelector {
     }
 }
 
+#[derive(Clone)]
 pub struct Interest {
     pub selectors: BTreeSet<Selector>,
     pub rooms: BTreeMap<String, RoomId>,

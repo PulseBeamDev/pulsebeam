@@ -279,6 +279,118 @@ fn typed_selector_and_fabric_share_exact_tenant_names_and_recheck_authority() {
 }
 
 #[test]
+fn silent_publication_demand_follows_the_last_subscription_not_the_watch() {
+    use super::{controller::AuthorizationLease, lifecycle::TrackLifecycle};
+    use crate::{
+        cluster::fabric::{
+            edge::{Change, Grant, Target},
+            routing::{Input, Output, Routing},
+        },
+        entity::{ConnectionId, TrackKind},
+    };
+    use pulsebeam_core::{
+        fabric::{Profile, selector::Selector},
+        identity::PublicationKey,
+    };
+    use std::num::NonZeroU64;
+    let now = crate::clock::unix_now();
+    let room = ProjectRoomKey::fixture(RoomId::new("Studio").unwrap());
+    let name = SourceName {
+        room,
+        participant: ParticipantId::new("Alice").unwrap(),
+        kind: TrackKind::Audio,
+        track_id: TrackId::new("Mic").unwrap(),
+    };
+    let publisher = AuthorizationLease::fixture(room.into(), name.participant)
+        .bind_owner(ConnectionId::new())
+        .unwrap();
+    let connection = ConnectionId::new();
+    let viewer = AuthorizationLease::fixture(room.into(), ParticipantId::new("Bob").unwrap())
+        .bind_owner(connection)
+        .unwrap();
+    let watch = viewer.observe(room.room, Default::default(), now).unwrap();
+    let mut router = Routing::isolated(vec![room.fabric_namespace()], 4, 2);
+    let observation = TrackLifecycle::observation(watch.observation()).unwrap();
+    let _ = router
+        .submit(Input::Acquire(NonZeroU64::MAX, observation))
+        .unwrap();
+    let selector = SubscriptionSelector {
+        project: Component::Literal(room.project),
+        room: Component::Literal(room.room),
+        participant: Component::Literal(name.participant),
+        kind: Component::Literal(name.kind),
+        track: Component::Literal(name.track_id),
+    };
+    let mut exact = viewer.subscribe(selector, now).unwrap();
+    let mut broad = viewer
+        .subscribe(
+            SubscriptionSelector {
+                participant: Component::Any,
+                track: Component::Any,
+                ..selector
+            },
+            now,
+        )
+        .unwrap();
+    let published = publisher
+        .publish(name.address(), Profile::Opus, now)
+        .unwrap();
+    let key = published.binding().publication();
+    let id = key.publication_id();
+    let events = router
+        .submit(name.publish(key, Profile::Opus).unwrap())
+        .unwrap();
+    let [Output::Local(Change::Available(ticket))] = events.0.as_slice() else {
+        panic!("{events:?}")
+    };
+    let watched = *ticket;
+    assert!(router.demands().upstream(id).is_none());
+    let target = Target::from(connection);
+    assert!(router.edge().active(target, watched).is_none());
+    let mut install_count = 0;
+    let mut tickets = Vec::new();
+    for (index, subscription) in [(1, &mut exact), (2, &mut broad)] {
+        let guard = subscription
+            .resolve(&viewer, room.project, name.address(), key, now)
+            .unwrap();
+        let selected = Selector::new(
+            published.namespace().into(),
+            published.key().into(),
+            Some(id),
+        )
+        .unwrap();
+        let grant = Grant::subscribe(selected, target, 1, move |p| {
+            guard.current(now) && PublicationKey::new(name.kind, p.id) == key
+        });
+        let events = router
+            .submit(Input::Acquire(NonZeroU64::new(index).unwrap(), grant))
+            .unwrap();
+        for event in events.0 {
+            match event {
+                Output::Local(Change::Available(ticket)) => tickets.push(ticket),
+                Output::Local(Change::Install(_)) => install_count += 1,
+                _ => {}
+            }
+        }
+    }
+    assert_eq!((tickets.len(), install_count), (2, 1));
+    assert!(router.demands().upstream(id).is_some());
+    exact.release();
+    let _ = router.submit(Input::Release(NonZeroU64::MIN)).unwrap();
+    assert!(router.demands().upstream(id).is_some());
+    assert!(router.edge().active(target, tickets[1]).is_some());
+    broad.release();
+    assert!(router.edge().resolve(tickets[1]).is_none());
+    let _ = router
+        .submit(Input::Release(NonZeroU64::new(2).unwrap()))
+        .unwrap();
+    assert!(router.demands().upstream(id).is_none());
+    assert!(router.edge().resolve(watched).is_some());
+    watch.release();
+    assert!(router.edge().resolve(watched).is_none());
+}
+
+#[test]
 fn scoped_interests_never_cross_multiply_distinct_grant_predicates() {
     use crate::{
         cluster::fabric::{

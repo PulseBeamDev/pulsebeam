@@ -171,17 +171,6 @@ impl TrackPattern {
         self.scoped(scope, exact, grants, Action::Discover, None, visible)
     }
 
-    /// Resolve names under Subscribe authority without selecting packets.
-    /// Each resulting receiver still needs a separately authorized exact P.
-    pub fn pending(
-        self,
-        scope: TrackScope<'_>,
-        grants: &GrantSet,
-        visible: impl Fn(SourceName, PublicationKey) -> bool + 'static,
-    ) -> Result<Grant, TrackRefusal> {
-        self.scoped(scope, None, grants, Action::Subscribe, None, visible)
-    }
-
     pub fn subscribe(
         self,
         scope: TrackScope<'_>,

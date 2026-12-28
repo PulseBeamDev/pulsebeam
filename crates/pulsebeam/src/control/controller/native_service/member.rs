@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     cluster::fabric::{edge::Publication, provision::InterestLease},
     control::lifecycle::TrackLifecycle,
-    entity::{PublicationId, TrackScope},
+    entity::PublicationId,
     track::Track,
 };
 use pulsebeam_core::fabric::discovery::Snapshot;
@@ -25,14 +25,6 @@ impl Read {
         delegated: Option<Publication>,
     ) -> Option<Self> {
         let (_, selector) = InterestKey::Exact(name).project_selector()?;
-        if app.authority().project_id != name.room.project
-            || !name.address().permitted(
-                &app.authority().grants,
-                pulsebeam_core::auth::grants::Action::Subscribe,
-            )
-        {
-            return None;
-        }
         Self::subscribe(lifecycle, selector, app, delegated, || {})
     }
 
@@ -43,17 +35,15 @@ impl Read {
         delegated: Option<Publication>,
         wake: impl Fn() + Send + 'static,
     ) -> Option<Self> {
-        let project = app.authority().project_id;
-        let subscription = app.subscribe(selector, crate::clock::unix_now()).ok()?;
+        let now = crate::clock::unix_now();
+        let subscription = app.subscribe(selector, now).ok()?;
         let guard = subscription.guard();
-        let grants = app.authority().grants.clone();
+        let pending = subscription.pending(app, now).ok()?;
         let (interest, prepared) = lifecycle.member_interest()?;
         let (writer, matches) = watch::channel(Snapshot::Pending);
         let selected = delegated.as_ref().map(|p| p.id);
         prepared
             .submit(move |namespaces| {
-                let visible = guard.clone();
-                let live = move || visible.current(crate::clock::unix_now());
                 let grant = if let Some(publication) = delegated {
                     // The lease authorizes the logical name. A validated owner
                     // selection extends only to this exact encoder publication.
@@ -62,19 +52,16 @@ impl Read {
                         publication.key.clone(),
                         Some(publication.id),
                     )?;
+                    let visible = guard.clone();
                     crate::cluster::fabric::edge::Grant::observe(exact, move |p| {
-                        live() && p == &publication
+                        visible.current(crate::clock::unix_now()) && p == &publication
                     })
                 } else {
-                    let scope = match selector.room.literal() {
-                        Some(room) => TrackScope::Room(ProjectRoomKey { project, room }),
-                        None => TrackScope::Project(project, namespaces),
-                    };
-                    crate::entity::TrackPattern::from(selector).pending(
-                        scope,
-                        &grants,
-                        move |_, _| live(),
-                    )?
+                    TrackLifecycle::observation(pending.expand(
+                        namespaces.namespaces(),
+                        namespaces.capacity(),
+                        crate::clock::unix_now(),
+                    )?)?
                 };
                 Ok(grant.with_view(move |snapshot| {
                     if !guard.current(crate::clock::unix_now()) {

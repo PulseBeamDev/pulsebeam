@@ -1,5 +1,5 @@
 use super::*;
-use crate::{cluster::fabric::provision::InterestLease, entity::SourceName};
+use crate::cluster::fabric::provision::InterestLease;
 use pulsebeam_runtime::sync::watch;
 
 #[derive(Default)]
@@ -91,19 +91,13 @@ impl Observations {
         let watch = owner
             .observe(room.room, Default::default(), crate::clock::unix_now())
             .map_err(|_| wire::FailureCode::PermissionDenied)?;
-        let selectors = watch.interest().selectors.clone();
+        let observation = watch.observation();
         let guard = watch.guard();
         let (interest, prepared) = controller.lifecycle.member_interest().ok_or(capacity)?;
         let (writer, reader) = watch::channel(State::Pending);
         prepared
             .submit(move |_| {
-                let visible = guard.clone();
-                let grant =
-                    crate::cluster::fabric::edge::Grant::scoped(selectors, None, move |p| {
-                        visible.current(crate::clock::unix_now())
-                            && SourceName::resolve(room, p).is_some()
-                    })
-                    .ok_or(crate::cluster::fabric::interest::Error::Denied)?;
+                let grant = crate::control::lifecycle::TrackLifecycle::observation(observation)?;
                 Ok(grant.with_view(move |snapshot| {
                     if guard.current(crate::clock::unix_now()) {
                         writer.send_replace(snapshot);

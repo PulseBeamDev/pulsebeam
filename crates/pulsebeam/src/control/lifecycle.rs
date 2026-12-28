@@ -433,6 +433,16 @@ impl TrackLifecycle {
         )
     }
 
+    pub(super) fn observation(
+        observation: pulsebeam_app::owner::Observation,
+    ) -> Result<crate::cluster::fabric::edge::Grant, crate::cluster::fabric::interest::Error> {
+        let (selectors, visible) = observation.into_parts();
+        crate::cluster::fabric::edge::Grant::scoped(selectors, None, move |publication| {
+            visible(publication, crate::clock::unix_now())
+        })
+        .ok_or(crate::cluster::fabric::interest::Error::Denied)
+    }
+
     pub(super) fn member_import(&self, track: &Track) -> bool {
         self.direct_source(track).is_some()
     }
