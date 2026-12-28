@@ -21,28 +21,66 @@ use crate::rtp::fabric_ingress::ExtensionForm;
 struct RtpLoss {
     primary: u32,
     repair: u32,
-    drop_sequence: Option<u16>,
-    repair_udp_bytes: Option<usize>,
+    sequences: Vec<u16>,
+    first_ingress: Option<Instant>,
+    dropped: usize,
+    repairs: usize,
+    held_repair: Option<Vec<u8>>,
+    repair_udp_bytes: usize,
 }
 
 impl RtpLoss {
-    fn drop(&mut self, bytes: &[u8]) -> bool {
-        let [first, pt, a, b, _, _, _, _, w, x, y, z, ..] = bytes else {
+    fn new(primary: u32, repair: u32, sequences: &[u16]) -> Self {
+        Self {
+            primary,
+            repair,
+            sequences: sequences.to_vec(),
+            first_ingress: None,
+            dropped: 0,
+            repairs: 0,
+            held_repair: None,
+            repair_udp_bytes: 0,
+        }
+    }
+
+    fn release_repair(&mut self) -> Option<Vec<u8>> {
+        if self.repairs == self.sequences.len() {
+            self.held_repair.take()
+        } else {
+            None
+        }
+    }
+
+    fn withhold(&mut self, now: Instant, bytes: &[u8]) -> bool {
+        let Some((ssrc, sequence)) = fixture_rtp(bytes) else {
             return false;
         };
-        if first & 0xe0 != 0x80 || (64..=95).contains(&(pt & 0x7f)) {
+        if bytes[0] & 0x20 != 0 {
             return false;
         }
-        let ssrc = u32::from_be_bytes([*w, *x, *y, *z]);
         if ssrc == self.repair {
-            self.repair_udp_bytes = Some(bytes.len());
+            self.repairs += 1;
+            self.repair_udp_bytes += bytes.len();
+            if self.sequences.len() > 1 && self.repairs == 1 {
+                self.held_repair = Some(bytes.to_vec());
+                return true;
+            }
         }
-        if ssrc == self.primary && self.drop_sequence == Some(u16::from_be_bytes([*a, *b])) {
-            self.drop_sequence = None;
-            return true;
+        if ssrc == self.primary {
+            if self.sequences.get(self.dropped) == Some(&sequence) {
+                self.dropped += 1;
+                return true;
+            }
+            self.first_ingress.get_or_insert(now);
         }
         false
     }
+}
+
+struct DelayedHead {
+    primary: u32,
+    held: Option<net::RecvPacketBatch>,
+    markers: usize,
 }
 
 struct Pair {
@@ -56,6 +94,8 @@ struct Pair {
     data_received: Vec<str0m::channel::ChannelData>,
     refresh: Vec<str0m::media::KeyframeRequest>,
     rtp_loss: Option<RtpLoss>,
+    delay_first: Option<DelayedHead>,
+    drop_sender_reports: bool,
 }
 
 #[cfg(feature = "transport-conformance")]
@@ -65,6 +105,7 @@ struct ScopedTestUdp {
     primary: u32,
     repair: Option<u32>,
     received_primary: usize,
+    primary_bytes: usize,
     peak: usize,
 }
 
@@ -109,6 +150,7 @@ impl ScopedTestUdp {
                 );
                 if ssrc == self.primary {
                     self.received_primary += 1;
+                    self.primary_bytes += len;
                 }
             }
             receive(received);
@@ -177,6 +219,11 @@ impl Pair {
 
     fn drive_peer(&mut self, mut ingress: impl FnMut(&[u8])) {
         let now = self.clock.monotonic;
+        // Deliver the first protected repair one turn after the others.
+        // This leaves an observable turn with only part of the burst repaired.
+        if let Some(packet) = self.rtp_loss.as_mut().and_then(RtpLoss::release_repair) {
+            ingress(&packet);
+        }
         self.peer
             .handle_input(str0m::Input::Timeout(now.into()))
             .unwrap();
@@ -188,11 +235,13 @@ impl Pair {
                     if self
                         .rtp_loss
                         .as_mut()
-                        .is_some_and(|loss| loss.drop(&packet.contents))
+                        .is_some_and(|loss| loss.withhold(now, &packet.contents))
                     {
                         continue;
                     }
-                    ingress(&packet.contents);
+                    if !self.drop_sender_reports || !fixture_srtcp(&packet.contents) {
+                        ingress(&packet.contents);
+                    }
                 }
                 str0m::Output::Timeout(_) => break,
                 str0m::Output::Event(str0m::Event::RtpPacket(packet)) => self.received.push(packet),
@@ -208,23 +257,39 @@ impl Pair {
     }
 
     fn enqueue_peer(&mut self, connection: &mut Connection) {
+        let mut delay = self.delay_first.take();
+        self.peer_datagrams(|batch| {
+            if let Some(delay) = &mut delay
+                && fixture_rtp(&batch.buf).is_some_and(|(ssrc, _)| ssrc == delay.primary)
+            {
+                if delay.held.is_none() {
+                    delay.held = Some(batch);
+                    return;
+                }
+                delay.markers += usize::from(batch.buf[1] & 0x80 != 0);
+            }
+            connection
+                .transport
+                .enqueue_ingress(batch, SocketId::new(0));
+        });
+        self.delay_first = delay;
+    }
+
+    fn peer_datagrams(&mut self, mut deliver: impl FnMut(net::RecvPacketBatch)) {
         let (local, remote, clock) = (self.local, self.remote, self.clock);
         self.drive_peer(|bytes| {
             let len = bytes.len();
-            connection.transport.enqueue_ingress(
-                net::RecvPacketBatch {
-                    src: remote,
-                    dst: local,
-                    len,
-                    stride: len,
-                    buf: bytes.to_vec(),
-                    transport: net::Transport::Udp(net::UdpMode::Scalar),
-                    received_at: clock,
-                    ecn: None,
-                    offset: 0,
-                },
-                SocketId::new(0),
-            );
+            deliver(net::RecvPacketBatch {
+                src: remote,
+                dst: local,
+                len,
+                stride: len,
+                buf: bytes.to_vec(),
+                transport: net::Transport::Udp(net::UdpMode::Scalar),
+                received_at: clock,
+                ecn: None,
+                offset: 0,
+            });
         });
     }
 
@@ -326,15 +391,25 @@ fn endpoint_pair_with_control(
     .0
 }
 
+enum VideoOffer {
+    Standard(pulsebeam_core::fabric::Profile),
+    BackloggedVp8,
+}
+
 fn endpoint_pair_at(
     kind: str0m::media::MediaKind,
     direction: str0m::media::Direction,
     rtp_mode: bool,
     data_stream: Option<NonZeroU16>,
     native: bool,
-    video_profile: Option<pulsebeam_core::fabric::Profile>,
+    video: Option<VideoOffer>,
     [local, remote]: [SocketAddr; 2],
 ) -> (EndpointPair, String) {
+    let backlogged = matches!(video, Some(VideoOffer::BackloggedVp8));
+    let video_profile = video.map(|offer| match offer {
+        VideoOffer::Standard(profile) => profile,
+        VideoOffer::BackloggedVp8 => pulsebeam_core::fabric::Profile::Vp8,
+    });
     let clock = net::ReceiveTime {
         monotonic: Instant::now(),
         wall: SystemTime::UNIX_EPOCH
@@ -397,7 +472,13 @@ fn endpoint_pair_at(
                         channels: None,
                         fmtp,
                         feedback: if profile == Profile::Vp8 {
-                            ["transport-cc".into(), "nack pli".into(), "nack".into()].into()
+                            [
+                                "transport-cc".into(),
+                                "nack pli".into(),
+                                "nack".into(),
+                                "ccm fir".into(),
+                            ]
+                            .into()
                         } else {
                             ["transport-cc".into(), "nack pli".into()].into()
                         },
@@ -473,6 +554,10 @@ fn endpoint_pair_at(
         && direction == str0m::media::Direction::RecvOnly
     {
         negotiator.limits.max_retransmission_bytes = 1_232;
+        if backlogged {
+            // One full primary fits while a second must await writer progress.
+            negotiator.limits.max_queued_media_bytes = 1_232;
+        }
     }
     if native && data_stream.is_some() {
         negotiator.limits.max_buffered_data_bytes =
@@ -545,6 +630,8 @@ fn endpoint_pair_at(
         data_received: Vec::new(),
         refresh: Vec::new(),
         rtp_loss: None,
+        delay_first: None,
+        drop_sender_reports: false,
     };
     (
         (pair, config, mid, peer_mid, codec.payload_type, channel),
@@ -561,15 +648,27 @@ async fn opaque_channel_projects_capture_time_and_returns_only_authorized_refres
             refreshable: true,
             ..Default::default()
         },
+        false,
     )
     .await;
 }
 
-#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn opaque_datagrams_use_admission_time_instead_of_the_channel_timestamp() {
+    exercise_native_channel(ChannelPath::Direct, Default::default(), false).await;
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn optional_dd_preserves_one_message_across_sctp_sequence_wrap() {
+    exercise_native_channel(ChannelPath::Direct, Default::default(), true).await;
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn reliable_native_data_uses_the_exact_sctp_packet_match() {
     exercise_native_channel(
         ChannelPath::Direct,
         pulsebeam_proto::state::OpaqueOptions::topic(pulsebeam_proto::state::DataDelivery::Ordered),
+        false,
     )
     .await;
 }
@@ -593,7 +692,7 @@ async fn remote_member_data_keeps_the_channel_across_session_replacement() {
     ] {
         pulsebeam_runtime::time::timeout(
             Duration::from_secs(8),
-            exercise_native_channel(ChannelPath::Remote, options),
+            exercise_native_channel(ChannelPath::Remote, options, false),
         )
         .await
         .unwrap();
@@ -713,11 +812,7 @@ fn channel_request(
     let action = match source {
         None => Action::Publication(wire::ControlPublication {
             name: "cursor".into(),
-            profile_id: if options.topic_delivery.is_some() {
-                1
-            } else {
-                3
-            },
+            profile_id: if !options.require_capture_time { 1 } else { 3 },
             settings,
             opaque: Some(options),
             binding_id: None,
@@ -784,6 +879,7 @@ fn fabric_observation(
 async fn exercise_native_channel(
     route: ChannelPath,
     options: pulsebeam_proto::state::OpaqueOptions,
+    fragmented: bool,
 ) {
     use crate::socket::bindings::FabricRtpFixture;
     use str0m::media::{Direction, MediaKind};
@@ -803,9 +899,8 @@ async fn exercise_native_channel(
         Some(sid),
         true,
     );
-    let now = super::native_data::unix_now();
-    let mut control = fabric_native_control(&mut config, now);
-    let mut subscriber_control = fabric_native_control(&mut receiver, now);
+    let mut control = fabric_native_control(&mut config);
+    let mut subscriber_control = fabric_native_control(&mut receiver);
     let mut fixture = FabricRtpFixture::new(config, receiver, false);
     let mut fabric = crate::fabric::Control::new();
     let mut captured = fabric.capture_publication_actor();
@@ -834,7 +929,7 @@ async fn exercise_native_channel(
     };
     assert_eq!(
         data.facts.clock_rate,
-        if options.topic_delivery.is_some() {
+        if !options.require_capture_time {
             90_000
         } else {
             48_000
@@ -887,10 +982,14 @@ async fn exercise_native_channel(
             pulsebeam_rtc::ChannelPacket {
                 sequence,
                 timestamp: 10,
-                marker: true,
+                marker: fragmented && sequence == 0,
+                descriptor: match (fragmented, sequence) {
+                    (true, u16::MAX) => Some(&[0x80, 0, 10, 0x80, 1, 0xfc, 0]),
+                    (true, 0) => Some(&[0x40, 0, 10]),
+                    _ => None,
+                },
                 payload: bytes,
                 capture_time: options.require_capture_time.then_some(&[23; 8]),
-                ..Default::default()
             },
             &mut wire
         ));
@@ -908,15 +1007,18 @@ async fn exercise_native_channel(
         }
     };
     match route {
-        ChannelPath::Direct => exercise_direct_data_match(
-            &mut fixture,
-            &mut subscriber_control,
-            &track,
-            (&mut subscriber, subscriber_channel.unwrap(), reference),
-            (fabric, &mut service),
-            (source.clone(), sctp),
-            send,
-        ),
+        ChannelPath::Direct => {
+            exercise_direct_data_match(
+                &mut fixture,
+                &mut subscriber_control,
+                &track,
+                (&mut subscriber, subscriber_channel.unwrap(), reference),
+                (fabric, &mut service),
+                (source.clone(), sctp, fragmented),
+                send,
+            )
+            .await;
+        }
         #[cfg(not(feature = "sim"))]
         ChannelPath::Remote => {
             exercise_member_data_match(
@@ -1134,7 +1236,7 @@ async fn exercise_member_data_match(
     }
 }
 
-fn exercise_direct_data_match(
+async fn exercise_direct_data_match(
     fixture: &mut crate::socket::bindings::FabricRtpFixture,
     subscriber_control: &mut crate::control::native::fixture::NativeControl,
     track: &crate::track::Track,
@@ -1143,9 +1245,10 @@ fn exercise_direct_data_match(
         crate::fabric::Control,
         &mut pulsebeam_runtime::rt::ManagedService<crate::fabric::Driver>,
     ),
-    (source, foreign): (
+    (source, foreign, fragmented): (
         crate::fabric::Source,
         pulsebeam_rtc::DataChannelInstallation,
+        bool,
     ),
     mut send: impl FnMut(&mut crate::socket::bindings::FabricRtpFixture, u16, &[u8]),
 ) {
@@ -1215,8 +1318,15 @@ fn exercise_direct_data_match(
         .receiver_report("viewer", None, true)
         .unwrap();
     let mut first = None;
+    let start = Instant::now();
     for position in [u16::MAX, 0] {
+        if position == 0 {
+            pulsebeam_runtime::time::sleep(Duration::from_millis(10)).await;
+        }
+        let available = source.available_ingress();
         send(fixture, position, payload);
+        send(fixture, position, payload);
+        assert_eq!(source.available_ingress(), available - 1);
         turn();
         subscriber.clock.monotonic = subscriber.clock.monotonic.max(Instant::now());
         fixture
@@ -1230,13 +1340,40 @@ fn exercise_direct_data_match(
             .data_received
             .iter()
             .filter(|message| message.id == subscriber_channel);
+        if fragmented {
+            if position == u16::MAX {
+                assert!(messages.next().is_none(), "incomplete message escaped");
+                continue;
+            }
+            let mut reader = pulsebeam_core::dd::DependencyDescriptorReader::new();
+            let packets = messages
+                .map(|message| wire.parse(&message.data).unwrap())
+                .collect::<Vec<_>>();
+            let [head, tail] = packets.as_slice() else {
+                panic!("expected exactly one complete message, got {packets:?}");
+            };
+            assert_eq!(tail.sequence, head.sequence.wrapping_add(1));
+            assert_eq!(tail.timestamp, head.timestamp);
+            for (packet, last) in [(head, false), (tail, true)] {
+                let dd = reader.read(packet.descriptor.unwrap()).unwrap();
+                assert_eq!(
+                    (dd.start_of_frame, dd.end_of_frame, packet.marker),
+                    (!last, last, last)
+                );
+                assert_eq!(packet.payload, payload);
+            }
+            continue;
+        }
         let message = messages.next().unwrap();
         assert!(
             messages.next().is_none(),
             "one authorized copy per subscription"
         );
         let received = wire.parse(&message.data).unwrap();
-        assert!(received.marker);
+        assert_eq!(
+            received.marker,
+            matches!(track, crate::track::Track::Data(data) if data.facts.clock_rate == 90_000 && data.facts.topic_delivery.is_none())
+        );
         assert_eq!(received.payload, payload);
         let coordinates = (received.sequence, received.timestamp);
         if matches!(track, crate::track::Track::Data(data) if data.facts.require_capture_time) {
@@ -1257,7 +1394,16 @@ fn exercise_direct_data_match(
             .publisher()
             .poll_channel_feedback(subscriber.clock.monotonic);
         if let Some((sequence, timestamp)) = first.replace(coordinates) {
-            assert_eq!(coordinates, (sequence.wrapping_add(1), timestamp));
+            let ticks = if matches!(track, crate::track::Track::Data(data) if data.facts.clock_rate == 90_000 && data.facts.topic_delivery.is_none())
+            {
+                u32::try_from(Instant::now().duration_since(start).as_millis()).unwrap() * 90
+            } else {
+                0
+            };
+            assert_eq!(
+                coordinates,
+                (sequence.wrapping_add(1), timestamp.wrapping_add(ticks))
+            );
         }
     }
     subscriber.data_received.clear();
@@ -1315,30 +1461,25 @@ fn exercise_direct_data_match(
 
 fn fabric_native_control(
     config: &mut ConnectionConfig,
-    now: u64,
 ) -> crate::control::native::fixture::NativeControl {
     use pulsebeam_proto::native_lite::RtpProfile;
-    let mut control = fabric_native_control_with_capabilities(config, now, None);
+    let mut control = fabric_native_control_with_capabilities(config, None);
     control.web_profiles(RtpProfile::sctp_templates(0).unwrap());
     control
 }
 
 fn fabric_native_control_with_capabilities(
     config: &mut ConnectionConfig,
-    now: u64,
     capabilities: Option<pulsebeam_proto::state::RtpCapabilities>,
 ) -> crate::control::native::fixture::NativeControl {
     use crate::control::native::fixture::NativeControl;
-    let expiry = now.checked_add(60).unwrap();
     let (control, handoff) = NativeControl::new(
         config.participant_id,
         config.connection_id,
         config.scope.room.unwrap(),
         capabilities,
-        expiry,
+        config.authorization_expiry.unix_seconds(),
     );
-    config.authorization_expiry =
-        pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(expiry);
     config.resources.native_handoff = Some(handoff);
     control
 }
@@ -1362,6 +1503,104 @@ fn prepare_fabric_test_subscription(
         subscriber.step_with_sink(owner, None, &mut sink);
     }
     assert!(fabric_confirmation(control, fixture.receiver(), Some(track)).is_none());
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn refused_described_opus_primary_invalidates_only_its_output_dependencies() {
+    use crate::fabric::{self, Emission, subscriber::Subscriber};
+    use pulsebeam_core::{
+        fabric::{Extension, ExtensionKind, FabricPacket, Header, Profile},
+        identity::PublicationId,
+    };
+    use str0m::media::{Direction, MediaKind};
+
+    let publication = PublicationKey::Audio(PublicationId::mint());
+    let (mut rx, mut config, mid, ..) =
+        endpoint_pair(MediaKind::Audio, Direction::RecvOnly, true, None);
+    config.resources.bind_fixture_receiver(publication);
+    let grant = Subscriber::new(config.connection_id, publication);
+    let mut owner = Connection::new(config, pulsebeam_runtime::rt::EndpointWake::pair().1).0;
+    rx.connect(&mut owner);
+    let (fabric, actor, driver) = fabric::Control::fixture(publication);
+    owner.fabric = Some(fabric);
+    let mut driver = pulsebeam_runtime::rt::ManagedService::without_socket(driver);
+    let kind = ExtensionKind::DependencyDescriptor;
+    let publisher = actor
+        .publisher(Emission::new(Profile::Opus, &[kind]).unwrap(), None)
+        .unwrap();
+    assert!(owner.install_direct_rtp(
+        &publisher.source(),
+        crate::participant::DirectInput::Local(None),
+        grant
+    ));
+    drive_publication_at(&mut driver, rx.clock.monotonic).await;
+    let authority = owner.settle_direct_installs().next().unwrap();
+    let scope = pulsebeam_rtc::MediaScope::new(authority.id().into());
+    let mut queue = |owner: &mut Connection, frame: u8, value: &[u8]| {
+        let now = Instant::now();
+        let position = u64::from(frame) + 990;
+        let image = FabricPacket::new(
+            Header {
+                profile: Profile::Opus,
+                position: (u32::from(frame) + 990).into(),
+                marker: false,
+                timestamp: u32::from(frame) * 960,
+            },
+            &[Extension { kind, value }],
+            bytes::Bytes::from_static(&[0xf8, 0xff, 0xfe]),
+        )
+        .unwrap();
+        publisher.publish(fabric::Packet::local(image, position, now).into());
+        fabric::turn(&mut driver);
+        owner.drain_direct_rtp(now);
+        owner.transport.connection_stats().queued_media_bytes
+    };
+    let first = queue(&mut owner, 10, &[0xc0, 0, 10, 0x80, 1, 0xfc, 0]);
+    assert!(first > 0);
+    let handoff = |rx: &mut Pair, owner: &mut Connection, position, accepted| {
+        let offered = (0..16)
+            .find_map(|_| {
+                rx.step(owner, None);
+                owner.staged_handoff()
+            })
+            .expect("scoped primary");
+        assert_eq!(offered.scope, scope.with_source(position, None));
+        owner.dispatch_staged_media();
+        let mut udp = crate::participant::batcher::UdpBatch::new(1);
+        assert!(udp.fill(&mut owner.take_udp_work()));
+        assert!(!udp.is_empty());
+        assert_eq!(
+            udp.submit(|packets| {
+                assert_eq!(packets.len(), 1);
+                usize::from(accepted)
+            }),
+            usize::from(accepted)
+        );
+        assert!(owner.poll_udp_receipt());
+    };
+    handoff(&mut rx, &mut owner, 1000, true);
+    pulsebeam_runtime::time::sleep_until(rx.clock.monotonic).await;
+    assert!(queue(&mut owner, 11, &[0xc0, 0, 11, 0x12, 0]) > 0);
+    assert!(queue(&mut owner, 12, &[0xc0, 0, 12, 0x12, 0]) > first);
+    handoff(&mut rx, &mut owner, 1001, false);
+    rx.step(&mut owner, None);
+    pulsebeam_runtime::time::sleep_until(rx.clock.monotonic).await;
+    assert_eq!(owner.transport.connection_stats().queued_media_bytes, 0);
+    // Neither the refused 11 nor its abandoned successor 12 can be a reference.
+    assert_eq!(queue(&mut owner, 13, &[0xc0, 0, 13, 0x12, 0]), 0);
+    assert_eq!(queue(&mut owner, 14, &[0xc0, 0, 14, 0x12, 0x40]), 0);
+    // Frame 15 depends only on the transmitted frame 10.
+    assert!(queue(&mut owner, 15, &[0xc0, 0, 15, 0x12, 0x80]) > 0);
+    let offered = (0..16)
+        .find_map(|_| {
+            rx.step(&mut owner, None);
+            owner.staged_handoff()
+        })
+        .expect("protected continuation");
+    assert!(owner.transport.discard_rtp(mid));
+    assert!(owner.staged_handoff().is_none());
+    assert!(!owner.transport.resolve_handoff(offered.id, true));
+    assert_eq!(owner.transport.connection_stats().queued_media_bytes, 0);
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -1474,8 +1713,18 @@ async fn authenticated_opus_observes_the_source_clock_and_fences_retired_media()
     }
     let received = received.unwrap();
     assert_eq!(received.packet.image.payload(), &[0xf8, 0xff, 0xfe]);
-    connection.media_ingress[&primary].publisher.fence();
-    assert!(!received.authority.is_live());
+    let now = pair.clock.monotonic;
+    let binding = connection.media_ingress.get_mut(&primary).unwrap();
+    // Both positions fail the epoch check, but only exhaustion retires the
+    // publication and invalidates an already dispatched delivery.
+    for (position, live) in [(received.packet.position + 4097, true), (1 << 48, false)] {
+        let padding = binding.ingress.primary_padding(position, now.into());
+        assert_eq!(
+            binding.admit(now, &padding, None),
+            Err(pulsebeam_core::fabric::media_source::Rejected::Epoch)
+        );
+        assert_eq!(received.authority.is_live(), live);
+    }
     write(&mut pair, 80, &[0xf8, 0xff, 0xfe]);
     for _ in 0..200 {
         pair.step_with_sink(&mut connection, None, &mut sink);
@@ -1541,7 +1790,7 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
     let now = tx.clock.monotonic.max(rx.clock.monotonic);
     tx.clock.monotonic = now;
     rx.clock.monotonic = now;
-    let send = |tx: &mut Pair, sequence: u64, bytes: &[u8]| {
+    let send = |tx: &mut Pair, sequence: u64, marker: bool, bytes: &[u8]| {
         tx.peer
             .direct_api()
             .stream_tx_by_mid(tx_mid, None)
@@ -1554,15 +1803,14 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
                     tx.clock.monotonic.into(),
                     bytes,
                 )
-                .marker(true)
+                .marker(marker)
                 .nackable(true),
             );
     };
-    // Use an opaque NAL that fits the new envelope but not the old image.
+    // A single NAL that fits the new envelope but not the old image.
     let mut bytes = [0x65; 1150];
-    bytes[0] = 0x1f;
     bytes[1149] = 0xa5;
-    send(&mut tx, 99, &bytes);
+    send(&mut tx, 65534, true, &bytes);
     let mut ingress = None;
     for _ in 0..200 {
         tx.step(
@@ -1582,7 +1830,7 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
                     },
                 )
                 .unwrap();
-                assert_eq!(packet.wire_header().sequence, 99);
+                assert_eq!(packet.wire_header().sequence, 65534);
                 let input = binding.prepare(packet).unwrap().unwrap();
                 let pulsebeam_core::fabric::media_source::Input::Media(media) = input.input()
                 else {
@@ -1607,7 +1855,10 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
         .bind_fixture_receiver(publication);
     let (mut driver, observer) = fixture.install_stock(publication, ingress.unwrap());
     let mut observer = observer.unwrap();
-    send(&mut tx, 100, &bytes);
+    // A direct FU-A start must reach the client before the publisher
+    // submits its end, which will arrive only via RTX.
+    bytes[..2].copy_from_slice(&[0x7c, 0x85]);
+    send(&mut tx, 65535, false, &bytes);
     for _ in 0..200 {
         let (owner, mut sink) = fixture.publisher_with_sink();
         tx.step_with_sink(owner, None, &mut sink);
@@ -1631,18 +1882,14 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
     }
     assert_eq!(rx.received.len(), 1);
     assert_eq!(rx.received[0].payload.as_ref(), bytes);
-    assert!(rx.received[0].header.marker);
+    assert!(!rx.received[0].header.marker);
 
     let mut lost = bytes;
-    lost[1] = 0x55;
-    tx.rtp_loss = Some(RtpLoss {
-        primary: *ssrc,
-        repair: *repair,
-        drop_sequence: Some(101),
-        repair_udp_bytes: None,
-    });
-    send(&mut tx, 101, &lost);
-    send(&mut tx, 102, &[0x1f, 0x10]);
+    lost[1] = 0x45;
+    // Lose the first primary of the next cycle. Its RTX carries OSN zero.
+    tx.rtp_loss = Some(RtpLoss::new(*ssrc, *repair, &[0]));
+    send(&mut tx, 65536, true, &lost);
+    send(&mut tx, 65537, true, &[0x61, 0x10]);
     for _ in 0..200 {
         let (owner, mut sink) = fixture.publisher_with_sink();
         tx.step_with_sink(owner, None, &mut sink);
@@ -1658,8 +1905,8 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
         }
     }
     let witness = tx.rtp_loss.take().unwrap();
-    assert_eq!(witness.drop_sequence, None);
-    assert!(matches!(witness.repair_udp_bytes, Some(1180..=1216)));
+    assert_eq!((witness.dropped, witness.repairs), (1, 1));
+    assert!((1180..=1216).contains(&witness.repair_udp_bytes));
     let repaired = rx
         .received
         .iter()
@@ -1678,9 +1925,9 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
     for frame in frames {
         let offer = frame.packet;
         let expected = match offer.position {
-            100 => &bytes,
-            101 => &lost,
-            102 => continue,
+            65535 => &bytes,
+            65536 => &lost,
+            65537 => continue,
             other => panic!("unexpected source position {other}"),
         };
         large_positions.push(offer.position);
@@ -1699,7 +1946,10 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
             ),
             Ok(1174)
         );
-        assert_eq!(image[0..2], [0x90, 0xe6]);
+        assert_eq!(
+            image[0..2],
+            [0x90, if offer.position == 65535 { 102 } else { 0xe6 }]
+        );
         let (decoded, hop) = media_binding
             .decode_owned(Budget::MAX, bytes::Bytes::copy_from_slice(&image))
             .unwrap();
@@ -1707,7 +1957,64 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
         assert_eq!(decoded.header().position.get(), offer.position);
         assert!(decoded.same_content(&offer.image));
     }
-    assert_eq!(large_positions, [100, 101]);
+    assert_eq!(large_positions, [65535, 65536]);
+
+    // One source packet remains one original on the observer branch, even
+    // when the receiver must emit multiple protected FU-A packets.
+    fixture
+        .receiver()
+        .media_egress
+        .values_mut()
+        .next()
+        .unwrap()
+        .leg
+        .set_wire_budget(512);
+    let first = rx.received.len();
+    let mut nal = bytes;
+    nal[0] = 0x65;
+    send(&mut tx, 65538, true, &nal);
+    send(&mut tx, 65539, true, &[0x61, 0x23]);
+    for _ in 0..200 {
+        let (owner, mut sink) = fixture.publisher_with_sink();
+        tx.step_with_sink(owner, None, &mut sink);
+        drive_publication_at(&mut driver, tx.clock.monotonic).await;
+        fixture.receiver().drain_direct_rtp(tx.clock.monotonic);
+        rx.step_receiver(&mut fixture);
+        if rx
+            .received
+            .last()
+            .is_some_and(|p| p.payload.as_ref() == [0x61, 0x23])
+        {
+            break;
+        }
+    }
+    let original = observer.try_receive().unwrap().packet;
+    assert_eq!(original.position, 65538);
+    assert_eq!(original.image.payload(), nal);
+    let suffix = &rx.received[first..];
+    let start = suffix
+        .iter()
+        .position(|packet| packet.payload.first() == Some(&0x7c))
+        .unwrap();
+    let fragments = &suffix[start..];
+    assert_eq!(fragments.last().unwrap().payload.as_ref(), [0x61, 0x23]);
+    let mut rebuilt = vec![0x65];
+    for (i, pair) in fragments.windows(2).enumerate() {
+        let packet = &pair[0];
+        assert_eq!(
+            pair[1].header.sequence_number,
+            packet.header.sequence_number.wrapping_add(1)
+        );
+        let last = i + 2 == fragments.len();
+        assert_eq!(packet.header.marker, last);
+        assert_eq!(packet.payload[0], 0x7c);
+        assert_eq!(
+            packet.payload[1],
+            5 | (u8::from(i == 0) << 7) | (u8::from(last) << 6)
+        );
+        rebuilt.extend_from_slice(&packet.payload[2..]);
+    }
+    assert_eq!(rebuilt, nal);
 
     rx.peer
         .direct_api()
@@ -1729,13 +2036,13 @@ async fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reache
 }
 
 #[cfg(feature = "transport-conformance")]
-#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn h264_dd_repair_and_structure_change_decode_on_nonfragmenting_udp() {
     decode_stock_h264_on_participant_udp(true).await;
 }
 
 #[cfg(feature = "transport-conformance")]
-#[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn dd_free_h264_repairs_at_exact_protected_ceiling_on_participant_udp() {
     decode_stock_h264_on_participant_udp(false).await;
 }
@@ -1743,7 +2050,7 @@ async fn dd_free_h264_repairs_at_exact_protected_ceiling_on_participant_udp() {
 #[cfg(feature = "transport-conformance")]
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn native_maximum_encoded_opus_reaches_authenticated_rtp() {
-    use crate::stock_rtc::{LoopbackMedia, NativeMediaEndpoint, assert_decoded_stock_opus};
+    use crate::stock_rtc::{LoopbackMedia, assert_decoded_stock_opus};
 
     let opus = padded_stock_opus_packet(1_200);
     assert_decoded_stock_opus(opus.clone(), 960);
@@ -1751,18 +2058,16 @@ async fn native_maximum_encoded_opus_reaches_authenticated_rtp() {
     // The observation socket must not inherit the narrower Fabric limit.
     let (mut publisher, config, _, primary) =
         NativePublisherUdp::connect_with_cap(LoopbackMedia::OpusPublisher, 1_500).await;
-    let mut endpoint =
-        NativeParticipantUdp::connect_with_publisher(LoopbackMedia::Opus, Some(config)).await;
+    let mut origin = publisher.origin(config, false);
     publisher.native.push_opus(opus.clone(), 960);
     let mut protected = None;
     let mut authenticated = false;
     for _ in 0..200 {
-        let mut reports = Default::default();
-        let mut sink = PipelineSinkRef::new(&mut reports, endpoint.fixture.publisher());
+        let (owner, mut sink) = origin.with_sink();
         publisher
             .step(
-                endpoint.now,
-                endpoint.fixture.publisher(),
+                Instant::now().max(owner.transport.clock()),
+                owner,
                 &mut sink,
                 Some(&mut |packet: AuthenticatedRtp<'_>| {
                     assert_eq!(packet.primary_ssrc, primary.get());
@@ -1773,24 +2078,14 @@ async fn native_maximum_encoded_opus_reaches_authenticated_rtp() {
                 |bytes| {
                     if let Some((ssrc, _)) = fixture_rtp(bytes) {
                         assert_eq!(ssrc, primary.get());
-                        let base = 12 + usize::from(bytes[0] & 0x0f) * 4;
-                        let extension = if bytes[0] & 0x10 != 0 {
-                            4 + 4 * usize::from(u16::from_be_bytes([
-                                bytes[base + 2],
-                                bytes[base + 3],
-                            ]))
-                        } else {
-                            0
-                        };
-                        assert_eq!(bytes[0] & 0x20, 0, "no RTP padding");
-                        assert_eq!(bytes.len(), base + extension + opus.len() + 16);
+                        assert_eq!(fixture_protected_payload_len(bytes), opus.len() + 16);
                         assert!(protected.replace(bytes.len()).is_none());
                     }
                     true
                 },
             )
             .await;
-        endpoint.step(NativeMediaEndpoint::deliver);
+        pulsebeam_runtime::time::advance(Duration::from_millis(1)).await;
         if authenticated {
             break;
         }
@@ -1826,65 +2121,45 @@ async fn stock_opus_decodes_across_capped_whip_and_whep_udp() {
     use pulsebeam_core::fabric::Profile;
 
     const PUBLISHER_WIRE_BYTES: u16 = 1_232;
-    let opus = padded_stock_opus_packet(1_196);
+    let probe = padded_stock_opus_packet(1_196);
+    let opus = padded_stock_opus_packet(pulsebeam_core::fabric::MAX_CLIENT_RTP_BYTES - 36);
     let (mut publisher, config, mid, primary) =
         NativePublisherUdp::connect_with_cap(LoopbackMedia::OpusPublisher, PUBLISHER_WIRE_BYTES)
             .await;
-    let mut endpoint = NativeParticipantUdp::connect_with_cap(
-        LoopbackMedia::Opus,
-        Some(config),
-        PUBLISHER_WIRE_BYTES,
-    )
-    .await;
-    let mut binding = None;
-    publisher.native.push_opus(opus.clone(), 960);
+    let mut origin = publisher.origin(config, false);
+    let mut authenticated = false;
+    publisher.native.push_opus(probe, 960);
     for _ in 0..200 {
-        let mut reports = Default::default();
-        let mut sink = PipelineSinkRef::new(&mut reports, endpoint.fixture.publisher());
+        let (owner, mut sink) = origin.with_sink();
         publisher
             .step(
-                endpoint.now,
-                endpoint.fixture.publisher(),
+                Instant::now().max(owner.transport.clock()),
+                owner,
                 &mut sink,
                 Some(&mut |packet: AuthenticatedRtp<'_>| {
                     assert_eq!(packet.primary_ssrc, primary.get());
-                    let negotiated = packet.binding();
-                    let form = if negotiated.allow_mixed_extensions {
-                        ExtensionForm::Mixed
-                    } else {
-                        ExtensionForm::OneByte
-                    };
-                    binding = Some(
-                        RtpIngress::bind_whole(
-                            Profile::Opus,
-                            negotiated,
-                            form,
-                            &[],
-                            Anchors::default(),
-                            Limits {
-                                positions: NonZeroU16::new(64).unwrap(),
-                                max_age: Duration::from_millis(120),
-                                max_idle: Duration::from_secs(2),
-                            },
-                        )
-                        .expect("core-only Opus ingress must match the fixture emission"),
+                    assert_eq!(
+                        packet.protected_bytes(),
+                        Some(usize::from(PUBLISHER_WIRE_BYTES))
                     );
+                    authenticated = true;
                 }),
                 |_| true,
             )
             .await;
-        endpoint.step(NativeMediaEndpoint::deliver);
-        if binding.is_some() {
+        pulsebeam_runtime::time::advance(Duration::from_millis(1)).await;
+        if authenticated {
             break;
         }
     }
-    let publication = endpoint
-        .fixture
-        .publisher()
-        .upstream
-        .publication_for_mid(mid)
-        .unwrap();
-    let (initial, timestamp, _) = endpoint.install_stock(publication, binding.unwrap());
+    assert!(authenticated);
+    let mut endpoint = NativeParticipantUdp::connect_with_cap(
+        LoopbackMedia::Opus,
+        Some(origin),
+        PUBLISHER_WIRE_BYTES,
+    )
+    .await;
+    let (initial, timestamp, _) = endpoint.install_stock(mid, primary, Profile::Opus);
     let endpoint_original_ssrc = endpoint.udp.primary;
     let mut input = None;
     let mut output = None;
@@ -1903,7 +2178,37 @@ async fn stock_opus_decodes_across_capped_whip_and_whep_udp() {
             .await;
         endpoint.step(NativeMediaEndpoint::deliver);
     }
-    publisher.native.push_opus(opus.clone(), 1920);
+    // This primary fits the publisher path but is one byte too large for
+    // the client. It must not take the initial client sequence or timestamp.
+    publisher
+        .native
+        .push_opus(padded_stock_opus_packet(opus.len() + 1), 1920);
+    let mut oversized = false;
+    for _ in 0..200 {
+        let (owner, mut sink) = endpoint.fixture.publisher_with_sink();
+        publisher
+            .step(endpoint.now, owner, &mut sink, None, |bytes| {
+                if let Some((ssrc, _)) = fixture_rtp(bytes) {
+                    assert_eq!(ssrc, primary.get());
+                    assert_eq!(
+                        bytes.len(),
+                        pulsebeam_core::fabric::MAX_CLIENT_RTP_BYTES + 1
+                    );
+                    oversized = true;
+                }
+                true
+            })
+            .await;
+        endpoint.step(|native, bytes| {
+            assert!(fixture_rtp(bytes).is_none());
+            native.deliver(bytes);
+        });
+        if oversized {
+            break;
+        }
+    }
+    assert!(oversized);
+    publisher.native.push_opus(opus.clone(), 2880);
     for _ in 0..400 {
         let (owner, mut sink) = endpoint.fixture.publisher_with_sink();
         publisher
@@ -1932,16 +2237,18 @@ async fn stock_opus_decodes_across_capped_whip_and_whep_udp() {
         let recv = endpoint.fixture.receiver().transport.connection_stats();
         panic!("stock Opus did not reach fresh decode: publisher={input:?} receiver={output:?} receiver RTC={recv:?}");
     });
-    assert_eq!(input, Some(usize::from(PUBLISHER_WIRE_BYTES)));
-    assert!(
-        (1_217..=usize::from(PUBLISHER_WIRE_BYTES)).contains(&output.unwrap()),
-        "Opus delivery must fit the protected UDP ceiling"
-    );
+    assert_eq!(input, Some(opus.len() + 36));
+    assert_eq!(output, Some(pulsebeam_core::fabric::MAX_CLIENT_RTP_BYTES));
     assert_eq!(endpoint.udp.received_primary, 1);
     assert_eq!(audio.ssrc, endpoint.udp.primary);
     assert_eq!(audio.rtp_timestamp, timestamp);
     assert_eq!(audio.data, opus);
     assert_decoded_stock_opus(audio.data, audio.rtp_timestamp);
+    eprintln!(
+        "EXERCISED WHIP to WHEP Opus decoded input_bytes={} output_bytes={}",
+        input.unwrap(),
+        output.unwrap()
+    );
 }
 
 #[cfg(feature = "transport-conformance")]
@@ -1993,25 +2300,18 @@ async fn prove_stock_video_on_capped_udp(profile: pulsebeam_core::fabric::Profil
         _ => panic!("stock video test requires a video profile"),
     };
     let (mut publisher, config, mid, primary) = NativePublisherUdp::connect(publisher_media).await;
-    let mut endpoint =
-        NativeParticipantUdp::connect_with_topology(receiver_media, Some(config), 1_216, split)
-            .await;
-    assert!(publisher.native.dd_id.is_none() && endpoint.native.dd_id.is_none());
-    publisher.ingress_socket = endpoint.fixture.publisher_socket();
-    let mut binding = None;
+    let mut origin = publisher.origin(config, split);
     let mut publisher_repair = None;
     let mut initialized = false;
     let mut probe_wire_rtp = 0;
     let mut probe_auth_rtp = 0;
-    let mut probe_payloads = Vec::new();
     push(&mut publisher.native);
     for _ in 0..200 {
-        let mut reports = Default::default();
-        let mut sink = PipelineSinkRef::new(&mut reports, endpoint.fixture.publisher());
+        let (owner, mut sink) = origin.with_sink();
         publisher
             .step(
-                endpoint.now,
-                endpoint.fixture.publisher(),
+                Instant::now().max(owner.transport.clock()),
+                owner,
                 &mut sink,
                 Some(&mut |packet: AuthenticatedRtp<'_>| {
                     probe_auth_rtp += 1;
@@ -2021,33 +2321,6 @@ async fn prove_stock_video_on_capped_udp(profile: pulsebeam_core::fabric::Profil
                         .expect("stock publisher RTX FID");
                     assert!(packet.rid.is_none());
                     assert_eq!(*publisher_repair.get_or_insert(repair), repair);
-                    if binding.is_none() {
-                        let form = if packet.allow_mixed_extensions {
-                            ExtensionForm::Mixed
-                        } else if matches!(packet.extension_profile(), Some(0x1000..=0x100f)) {
-                            ExtensionForm::TwoByte
-                        } else {
-                            ExtensionForm::OneByte
-                        };
-                        binding = Some(
-                            RtpIngress::bind_whole(
-                                profile,
-                                packet.binding(),
-                                form,
-                                &[],
-                                Anchors::default(),
-                                Limits {
-                                    positions: NonZeroU16::new(64).unwrap(),
-                                    max_age: Duration::from_millis(120),
-                                    max_idle: Duration::from_secs(2),
-                                },
-                            )
-                            .unwrap(),
-                        );
-                    }
-                    if split && !packet.is_repair && !packet.wire_payload().is_empty() {
-                        probe_payloads.push(packet.wire_payload().to_vec());
-                    }
                     initialized |= packet.wire_header().marker;
                 }),
                 |bytes| {
@@ -2056,7 +2329,7 @@ async fn prove_stock_video_on_capped_udp(profile: pulsebeam_core::fabric::Profil
                 },
             )
             .await;
-        endpoint.step(crate::stock_rtc::NativeMediaEndpoint::deliver);
+        pulsebeam_runtime::time::advance(Duration::from_millis(1)).await;
         if initialized {
             break;
         }
@@ -2065,71 +2338,77 @@ async fn prove_stock_video_on_capped_udp(profile: pulsebeam_core::fabric::Profil
         initialized,
         "stock source completes the binding probe frame: {probe_wire_rtp} UDP RTP, {probe_auth_rtp} authenticated"
     );
-    let publication = endpoint
-        .fixture
-        .publisher()
-        .upstream
-        .publication_for_mid(mid)
-        .unwrap();
-    let (mut first_output, _, mut observer) = endpoint.install_stock(publication, binding.unwrap());
+    let mut endpoint =
+        NativeParticipantUdp::connect_with_cap(receiver_media, Some(origin), 1_216).await;
+    assert!(publisher.native.dd_id.is_none() && endpoint.native.dd_id.is_none());
+    let (mut first_output, _, mut observer) = endpoint.install_stock(mid, primary, profile);
     let fid = [endpoint.udp.primary, endpoint.udp.repair.unwrap()];
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Recovery {
         Direct,
-        PublisherLoss,
-        SubscriberLoss,
+        PublisherLoss(usize),
+        SubscriberLoss(usize),
         Refresh,
     }
     let mut previous_timestamp = None;
-    let cases: &[_] = if split && profile == Profile::H264 {
-        &[
-            Recovery::SubscriberLoss,
-            Recovery::PublisherLoss,
-            Recovery::Refresh,
-        ]
-    } else if split {
-        &[Recovery::Direct]
+    let mut reference = None;
+    let mut next_position = None;
+    // Keep the original cold loss on each codec's first observed leg. Then
+    // compare the identical stock keyframe across refresh and burst repair.
+    let mut cases = [
+        Recovery::PublisherLoss(1),
+        Recovery::SubscriberLoss(1),
+        Recovery::Refresh,
+        Recovery::PublisherLoss(2),
+        Recovery::SubscriberLoss(2),
+    ];
+    if profile == Profile::H264 {
+        cases.swap(0, 1);
+    }
+    let cases = if split && profile == Profile::Av1 {
+        &[Recovery::Direct, Recovery::PublisherLoss(2)][..]
     } else {
-        &[
-            Recovery::PublisherLoss,
-            Recovery::SubscriberLoss,
-            Recovery::Refresh,
-        ]
+        &cases[..]
     };
     for &recovery in cases {
-        let mut witness = observer.take();
         publisher.feedback_peak = 0;
         endpoint.feedback_peak = 0;
         if recovery == Recovery::Refresh {
             prove_native_video_refresh(&mut publisher, &mut endpoint, primary.get()).await;
         }
-        let mut input = RepairWitness::new(
-            [primary.get(), publisher_repair.unwrap()],
-            recovery == Recovery::PublisherLoss,
-        );
-        let mut output = RepairWitness::new(fid, recovery == Recovery::SubscriberLoss);
+        let (up, down) = match recovery {
+            Recovery::PublisherLoss(n) => (n, 0),
+            Recovery::SubscriberLoss(n) => (0, n),
+            Recovery::Direct | Recovery::Refresh => (0, 0),
+        };
+        let mut input = RepairWitness::new([primary.get(), publisher_repair.unwrap()], up);
+        let mut output = RepairWitness::new(fid, down);
+        publisher.originals.clear();
         let mut crossed_payloads = Vec::new();
+        let submitted = endpoint.now;
         push(&mut publisher.native);
         let mut decoded = None;
         for _ in 0..1_000 {
+            let now = endpoint.now;
             let (owner, mut sink) = endpoint.fixture.publisher_with_sink();
             publisher
-                .step(endpoint.now, owner, &mut sink, None, |bytes| {
-                    input.receive(bytes)
+                .step(now, owner, &mut sink, None, |bytes| {
+                    input.receive(now, bytes)
                 })
                 .await;
             endpoint.step(|native, bytes| {
-                if output.receive(bytes) {
+                if output.receive(now, bytes) {
                     native.deliver(bytes);
                 }
             });
-            if let Some(observer) = &mut witness {
+            if let Some(observer) = &mut observer {
                 while let Some(delivery) = observer.try_receive() {
                     let packet = &delivery.packet.image;
                     let header = packet.header();
                     assert_eq!(header.profile, profile);
                     crossed_payloads.push((
                         header.position.get(),
+                        header.marker,
                         packet.payload().to_vec(),
                         packet.source_protected_bytes(),
                     ));
@@ -2148,57 +2427,115 @@ async fn prove_stock_video_on_capped_udp(profile: pulsebeam_core::fabric::Profil
                 crossed_payloads.len(), publisher.feedback_peak, endpoint.feedback_peak,
             );
         });
-        assert_ne!(previous_timestamp, Some(frame.rtp_timestamp));
-        previous_timestamp = Some(frame.rtp_timestamp);
-        let first_input = input.first.unwrap();
-        assert_eq!(output.first, Some(first_output));
+        let (first_input, input_start, input_time) = input.first.unwrap();
+        let (sequence, output_start, output_time) = output.first.unwrap();
+        assert_eq!(frame.rtp_timestamp, output_time);
+        if let Some((prior_input, prior_output)) =
+            previous_timestamp.replace((input_time, output_time))
+        {
+            let delta = input_time.wrapping_sub(prior_input);
+            assert!((1..=0x7fff_ffff).contains(&delta));
+            assert_eq!(output_time.wrapping_sub(prior_output), delta);
+        }
+        assert_eq!(sequence, first_output);
         assert!(
             input.primary_sizes.len() >= 3
-                && input.primary_sizes.values().any(|bytes| *bytes >= 1_100)
+                && input.primary_sizes.values().any(|size| size.wire >= 1_100)
         );
         assert_eq!(input.primary_sizes.len(), output.primary_sizes.len());
-        for sequence in input.primary_sizes.keys() {
+        for (sequence, size) in &input.primary_sizes {
             let projected = first_output.wrapping_add(sequence.wrapping_sub(first_input));
-            assert!(
-                output.primary_sizes[&projected]
-                    <= usize::from(pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES)
-            );
+            let sent = output.primary_sizes[&projected];
+            assert!(sent.wire <= pulsebeam_core::fabric::MAX_CLIENT_RTP_BYTES);
+            assert_eq!(sent.payload, size.payload, "direct RTP fragment length");
         }
         first_output = first_output.wrapping_add(u16::try_from(input.primary_sizes.len()).unwrap());
-        if witness.is_some() {
-            assert_eq!(crossed_payloads.len(), input.primary_sizes.len());
-            for ((sequence, payload, protected), expected_payload) in
-                crossed_payloads.iter().zip(&probe_payloads)
-            {
-                let sequence = u16::try_from(sequence & u64::from(u16::MAX)).unwrap();
-                assert_eq!(payload, expected_payload);
-                assert_eq!(
-                    usize::from(protected.unwrap().get()),
-                    input.primary_sizes[&sequence]
-                );
+        if observer.is_some() {
+            // Repairs can cross the worker boundary after later primaries.
+            // Reconstruct by N, not by observation order or RTX sequence.
+            if up != 0 {
+                crossed_payloads.sort_unstable_by_key(|packet| packet.0);
             }
-            assert_eq!(crossed_payloads.len(), probe_payloads.len());
+            assert_eq!(crossed_payloads.len(), input.primary_sizes.len());
+            assert_eq!(crossed_payloads.len(), publisher.originals.len());
+            for (position, crossed_marker, payload, protected) in &crossed_payloads {
+                assert_eq!(*next_position.get_or_insert(*position), *position);
+                next_position = Some(position + 1);
+                let sequence = u16::try_from(position & u64::from(u16::MAX)).unwrap();
+                let original = &publisher.originals[&sequence];
+                assert_eq!(payload, &original.payload);
+                assert_eq!(*crossed_marker, original.marker);
+                assert_eq!(original.repair, input.lost.contains(&sequence));
+                // A recovered original has no observed protected primary size.
+                let observed = (!original.repair).then(|| input.primary_sizes[&sequence].wire);
+                assert_eq!(protected.map(|size| usize::from(size.get())), observed);
+            }
         }
         let repair = match recovery {
-            Recovery::PublisherLoss => Some((&input, publisher.feedback_peak)),
-            Recovery::SubscriberLoss => Some((&output, endpoint.feedback_peak)),
+            Recovery::PublisherLoss(_) => Some(input.verify_repair(publisher.feedback_peak, 1_216)),
+            Recovery::SubscriberLoss(_) => {
+                let mut expected: Vec<_> = output
+                    .lost
+                    .iter()
+                    .map(|seq| output.primary_sizes[seq].wire + 2)
+                    .collect();
+                expected.sort_unstable();
+                let mut actual = output.repair_sizes();
+                actual.sort_unstable();
+                assert_eq!(actual, expected, "fixed viewer extension layout");
+                Some(output.verify_repair(
+                    endpoint.feedback_peak,
+                    pulsebeam_core::fabric::MAX_CLIENT_RTP_BYTES,
+                ))
+            }
             Recovery::Direct | Recovery::Refresh => None,
         };
-        if let Some((witness, feedback)) = repair {
-            let (_, lost_size) = witness
-                .lost
-                .expect("large interior primary deliberately dropped");
-            assert!((1_100..=1_216).contains(&witness.repair_peak));
-            assert!((1..=1_216).contains(&feedback));
-            if recovery == Recovery::SubscriberLoss {
-                assert_eq!(
-                    witness.repair_peak,
-                    lost_size + 2,
-                    "standard RTX adds its two-byte OSN"
-                );
-            }
-        }
         decode(&frame);
+        if let Some(expected) = &reference {
+            assert!(
+                &frame.data == expected,
+                "{profile:?} {recovery:?}: different access unit after repair"
+            );
+        } else {
+            reference = Some(frame.data);
+        }
+        let input_end = input.marker.unwrap();
+        let output_end = output.marker.unwrap();
+        // The cold H.264 source spans several turns. Later keyframes
+        // can arrive in a single turn, with no earlier handoff possible.
+        if profile == Profile::H264 && recovery == Recovery::SubscriberLoss(1) {
+            assert!(
+                output_start < input_end,
+                "direct H.264 waited for the complete picture"
+            );
+        }
+        let ms = |at: Instant| at.duration_since(submitted).as_millis();
+        let path = if profile == Profile::Av1 {
+            "Native media"
+        } else {
+            "WHIP to WHEP"
+        };
+        eprintln!(
+            "EXERCISED {path} {profile:?} split={split} {recovery:?} decoded=1280x720 primaries={} input_bytes={} output_bytes={} input_rtx={:?} output_rtx={:?} input_ms={}..{} output_ms={}..{} repair={repair:?} reassembled_ms={}",
+            input.primary_sizes.len(),
+            input
+                .primary_sizes
+                .values()
+                .map(|size| size.wire)
+                .sum::<usize>(),
+            output
+                .primary_sizes
+                .values()
+                .map(|size| size.wire)
+                .sum::<usize>(),
+            input.repair_sizes(),
+            output.repair_sizes(),
+            ms(input_start),
+            ms(input_end),
+            ms(output_start),
+            ms(output_end),
+            ms(endpoint.now)
+        );
     }
 }
 
@@ -2258,48 +2595,108 @@ async fn prove_native_video_refresh(
 }
 
 #[cfg(feature = "transport-conformance")]
+fn fixture_protected_payload_len(bytes: &[u8]) -> usize {
+    let base = 12 + usize::from(bytes[0] & 0x0f) * 4;
+    let extension = if bytes[0] & 0x10 != 0 {
+        4 + 4 * usize::from(u16::from_be_bytes([bytes[base + 2], bytes[base + 3]]))
+    } else {
+        0
+    };
+    assert_eq!(bytes[0] & 0x20, 0, "no RTP padding");
+    bytes.len() - base - extension
+}
+
+#[cfg(feature = "transport-conformance")]
+#[derive(Debug, Clone, Copy)]
+struct ProtectedSize {
+    wire: usize,
+    payload: usize,
+}
+
+#[cfg(feature = "transport-conformance")]
 #[derive(Debug)]
 struct RepairWitness {
     fid: [u32; 2],
-    drop_primary: bool,
-    first: Option<u16>,
-    primary_sizes: std::collections::BTreeMap<u16, usize>,
-    lost: Option<(u16, usize)>,
-    repair_peak: usize,
+    drop_count: usize,
+    first: Option<(u16, Instant, u32)>,
+    marker: Option<Instant>,
+    primary_sizes: std::collections::BTreeMap<u16, ProtectedSize>,
+    lost: Vec<u16>,
+    lost_at: Option<Instant>,
+    repairs: Vec<ProtectedSize>,
+    repaired_at: Option<Instant>,
 }
 
 #[cfg(feature = "transport-conformance")]
 impl RepairWitness {
-    fn new(fid: [u32; 2], drop_primary: bool) -> Self {
+    fn new(fid: [u32; 2], drop_count: usize) -> Self {
         Self {
             fid,
-            drop_primary,
+            drop_count,
             first: None,
+            marker: None,
             primary_sizes: Default::default(),
-            lost: None,
-            repair_peak: 0,
+            lost: Vec::new(),
+            lost_at: None,
+            repairs: Vec::new(),
+            repaired_at: None,
         }
     }
 
-    fn receive(&mut self, bytes: &[u8]) -> bool {
+    fn repair_sizes(&self) -> Vec<usize> {
+        self.repairs.iter().map(|size| size.wire).collect()
+    }
+
+    fn verify_repair(&self, feedback: usize, cap: usize) -> Duration {
+        assert_eq!(self.lost.len(), self.drop_count, "{self:?}");
+        assert!((1..=1_216).contains(&feedback));
+        assert!(
+            self.repairs
+                .iter()
+                .all(|size| (1_100..=cap).contains(&size.wire))
+        );
+        // RTX can carry a different extension block (for example repaired
+        // RID). The SRTP tag is unchanged; only the payload gains an OSN.
+        let mut expected: Vec<_> = self
+            .lost
+            .iter()
+            .map(|seq| self.primary_sizes[seq].payload + 2)
+            .collect();
+        let mut actual: Vec<_> = self.repairs.iter().map(|size| size.payload).collect();
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, expected, "standard RTX adds its two-byte OSN");
+        self.repaired_at
+            .unwrap()
+            .duration_since(self.lost_at.unwrap())
+    }
+
+    fn receive(&mut self, now: Instant, bytes: &[u8]) -> bool {
         let Some((ssrc, sequence)) = fixture_rtp(bytes) else {
             return true;
         };
+        let size = ProtectedSize {
+            wire: bytes.len(),
+            payload: fixture_protected_payload_len(bytes),
+        };
         if ssrc == self.fid[1] {
-            // Receiver feedback may also request the publisher's temporarily
-            // missing packet; only the selected loss must have a repair.
-            self.repair_peak = self.repair_peak.max(bytes.len());
+            self.repairs.push(size);
+            self.repaired_at = Some(now);
         } else {
             assert_eq!(ssrc, self.fid[0]);
-            assert!(self.primary_sizes.insert(sequence, bytes.len()).is_none());
-            let first = *self.first.get_or_insert(sequence);
-            if self.drop_primary
-                && self.lost.is_none()
-                && sequence != first
-                && bytes.len() >= 1_100
-                && bytes[1] & 0x80 == 0
+            assert!(self.primary_sizes.insert(sequence, size).is_none());
+            let timestamp = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+            let (first, _, sample) = *self.first.get_or_insert((sequence, now, timestamp));
+            assert_eq!(timestamp, sample);
+            if bytes[1] & 0x80 != 0 {
+                assert!(self.marker.replace(now).is_none());
+            } else if self.lost.len() < self.drop_count && sequence != first && bytes.len() >= 1_100
             {
-                self.lost = Some((sequence, bytes.len()));
+                if let Some(previous) = self.lost.last() {
+                    assert_eq!(sequence, previous.wrapping_add(1), "loss must be a burst");
+                }
+                self.lost_at.get_or_insert(now);
+                self.lost.push(sequence);
                 return false;
             }
         }
@@ -2307,12 +2704,10 @@ impl RepairWitness {
     }
 }
 
-#[cfg(feature = "transport-conformance")]
 fn fixture_srtcp(bytes: &[u8]) -> bool {
     matches!(bytes, [first, 192..=223, ..] if first >> 6 == 2)
 }
 
-#[cfg(feature = "transport-conformance")]
 fn fixture_rtp(bytes: &[u8]) -> Option<(u32, u16)> {
     let [first, pt, seq_hi, seq_lo, _, _, _, _, w, x, y, z, ..] = bytes else {
         return None;
@@ -2327,6 +2722,7 @@ fn fixture_rtp(bytes: &[u8]) -> Option<(u32, u16)> {
 fn native_loopback_admission(
     local: SocketAddr,
     media: crate::stock_rtc::LoopbackMedia,
+    source: Option<&crate::track::Track>,
 ) -> (
     crate::stock_rtc::PeerFixture,
     pulsebeam_rtc::SessionInfo,
@@ -2356,14 +2752,19 @@ fn native_loopback_admission(
                 assert_eq!(caps.feedback, PacketFeedbackKind::Rfc8888);
                 caps
             });
-            let (accepted, _, resources) = crate::control::Negotiator::new(config.local_candidates)
-                .create_answer(
-                    offer.as_str().to_owned(),
-                    crate::control::ufrag::test_credentials(),
-                    now.into(),
-                    capabilities,
-                )
-                .unwrap();
+            let mut negotiator = crate::control::Negotiator::new(config.local_candidates);
+            let creds = crate::control::ufrag::test_credentials();
+            let offer = offer.as_str().to_owned();
+            let (accepted, _, resources) = if let Some(source) = source {
+                assert!(capabilities.is_none());
+                negotiator
+                    .create_whep_answer(offer, creds, now.into(), source)
+                    .unwrap()
+            } else {
+                negotiator
+                    .create_answer(offer, creds, now.into(), capabilities)
+                    .unwrap()
+            };
             negotiated = Some((accepted.session.clone(), resources));
             accepted
         },
@@ -2502,17 +2903,34 @@ async fn maximum_control_packets_cross_capped_dtls13_udp() {
 }
 
 #[cfg(feature = "transport-conformance")]
+struct StockOriginal {
+    payload: Vec<u8>,
+    marker: bool,
+    repair: bool,
+}
+
+#[cfg(feature = "transport-conformance")]
 struct NativePublisherUdp {
     local: pulsebeam_udp::UdpSocket,
     remote: pulsebeam_udp::UdpSocket,
     native: crate::stock_rtc::NativeMediaEndpoint,
     ingress_socket: SocketId,
+    originals: std::collections::BTreeMap<u16, StockOriginal>,
     feedback_sent: usize,
     feedback_peak: usize,
 }
 
 #[cfg(feature = "transport-conformance")]
 impl NativePublisherUdp {
+    fn origin(
+        &mut self,
+        config: ConnectionConfig,
+        split: bool,
+    ) -> crate::socket::bindings::DirectRtpOrigin {
+        self.ingress_socket = SocketId::new(if split { 1 } else { 0 });
+        crate::socket::bindings::DirectRtpOrigin::at(config, self.ingress_socket, 2)
+    }
+
     async fn connect(
         media: crate::stock_rtc::LoopbackMedia,
     ) -> (Self, ConnectionConfig, Mid, NonZeroU32) {
@@ -2524,7 +2942,14 @@ impl NativePublisherUdp {
         cap: u16,
     ) -> (Self, ConnectionConfig, Mid, NonZeroU32) {
         let local = bind_fixture_udp(SocketAddr::from(([127, 0, 0, 1], 0)), cap).await;
-        let (mut stock, session, resources) = native_loopback_admission(local.local_addr(), media);
+        let whip = !matches!(media, crate::stock_rtc::LoopbackMedia::Av1Publisher);
+        let (mut stock, session, mut resources) =
+            native_loopback_admission(local.local_addr(), media, None);
+        if whip {
+            resources
+                .name_whip_tracks(&session, &Default::default())
+                .unwrap();
+        }
         let [media] = session.inbound_media.as_ref() else {
             panic!("one stock media source");
         };
@@ -2537,6 +2962,9 @@ impl NativePublisherUdp {
             stock.native_media_srtp_profile(mid.as_str()),
             Some(0x0007 | 0x0008)
         ));
+        if let Some(elapsed) = Instant::from(stock.at()).checked_duration_since(Instant::now()) {
+            pulsebeam_runtime::time::advance(elapsed).await;
+        }
         let (connection, native) = stock.into_native_media_endpoint();
         let remote = bind_fixture_udp(native.remote, cap).await;
         let config = ConnectionConfig {
@@ -2559,6 +2987,7 @@ impl NativePublisherUdp {
                 remote,
                 native,
                 ingress_socket: SocketId::new(0),
+                originals: Default::default(),
                 feedback_sent: 0,
                 feedback_peak: 0,
             },
@@ -2616,7 +3045,29 @@ impl NativePublisherUdp {
                 let output = if let Some(observer) = observer.as_deref_mut() {
                     publisher.transport.poll_output(Some(observer))
                 } else {
-                    publisher.poll_transport().0
+                    publisher
+                        .poll_transport_with(|packet| {
+                            // Identical keyframes can be fragmented differently as
+                            // the sender adapts. Compare the actual authenticated AU.
+                            let header = packet.wire_header();
+                            let payload = packet.wire_payload();
+                            if payload.is_empty() {
+                                return;
+                            }
+                            let (seq, bytes) = if packet.is_repair {
+                                let (osn, bytes) = payload.split_at(2);
+                                (u16::from_be_bytes(osn.try_into().unwrap()), bytes)
+                            } else {
+                                (header.sequence, payload)
+                            };
+                            let original = StockOriginal {
+                                payload: bytes.to_vec(),
+                                marker: header.marker,
+                                repair: packet.is_repair,
+                            };
+                            assert!(self.originals.insert(seq, original).is_none());
+                        })
+                        .0
                 };
                 match output {
                     TransportPollOutput::Event(event) => publisher.handle_event(now, *event, sink),
@@ -2732,26 +3183,10 @@ struct NativeParticipantUdp {
 
 #[cfg(feature = "transport-conformance")]
 impl NativeParticipantUdp {
-    async fn connect_with_publisher(
-        media: crate::stock_rtc::LoopbackMedia,
-        publisher: Option<ConnectionConfig>,
-    ) -> Self {
-        Self::connect_with_cap(media, publisher, 1_216).await
-    }
-
     async fn connect_with_cap(
         media: crate::stock_rtc::LoopbackMedia,
-        publisher: Option<ConnectionConfig>,
+        mut publisher: Option<crate::socket::bindings::DirectRtpOrigin>,
         cap: u16,
-    ) -> Self {
-        Self::connect_with_topology(media, publisher, cap, false).await
-    }
-
-    async fn connect_with_topology(
-        media: crate::stock_rtc::LoopbackMedia,
-        publisher: Option<ConnectionConfig>,
-        cap: u16,
-        split: bool,
     ) -> Self {
         use crate::socket::bindings::FabricRtpFixture;
         use crate::stock_rtc::LoopbackMedia;
@@ -2769,7 +3204,15 @@ impl NativeParticipantUdp {
         };
         let local = bind_fixture_udp(SocketAddr::from(([127, 0, 0, 1], 0)), cap).await;
         let local_addr = local.local_addr();
-        let (mut stock, session, resources) = native_loopback_admission(local_addr, media);
+        let source = publisher.as_mut().map(|origin| {
+            origin
+                .take_publication()
+                .expect("authenticated source announcement")
+        });
+        let whep = source
+            .as_ref()
+            .filter(|_| !matches!(media, LoopbackMedia::Av1));
+        let (mut stock, session, resources) = native_loopback_admission(local_addr, media, whep);
         let mid = Mid::new(&stock.sender_mid).unwrap();
         let (primary, repair) = if matches!(media, LoopbackMedia::Opus) {
             (stock.connection.stats().senders[0].ssrc, None)
@@ -2793,17 +3236,14 @@ impl NativeParticipantUdp {
             primary,
             repair,
             received_primary: 0,
+            primary_bytes: 0,
             peak: 0,
         };
-        let (publisher_config, control_peer) = if let Some(config) = publisher {
-            (config, None)
-        } else {
-            let (peer, config, _, _, _) = media_pair(kind, Direction::SendOnly, true);
-            (config, Some(peer))
-        };
         let receiver_config = ConnectionConfig {
-            scope: entity::ProjectRoomKey::fixture(entity::RoomId::new("fabric-match").unwrap())
-                .into(),
+            scope: entity::ConnectionScope {
+                project: *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID,
+                room: None,
+            },
             participant_id: entity::ParticipantId::new("native-receiver").unwrap(),
             connection_id: entity::ConnectionId::new(),
             profile: SignalingProtocol::Whep,
@@ -2815,11 +3255,15 @@ impl NativeParticipantUdp {
             },
             resources,
         };
-        let mut fixture = FabricRtpFixture::new(publisher_config, receiver_config, split);
-        if let Some(mut peer) = control_peer {
+        let mut fixture = if let Some(origin) = publisher {
+            FabricRtpFixture::from_origin(origin, receiver_config)
+        } else {
+            let (mut peer, config, _, _, _) = media_pair(kind, Direction::SendOnly, true);
+            let mut fixture = FabricRtpFixture::new(config, receiver_config, false);
             peer.connect(fixture.publisher());
             now = now.max(peer.clock.monotonic);
-        }
+            fixture
+        };
         now = now
             .max(fixture.publisher().transport.clock())
             .max(fixture.receiver().transport.clock());
@@ -2835,11 +3279,37 @@ impl NativeParticipantUdp {
 
     fn install_stock(
         &mut self,
-        publication: PublicationKey,
-        binding: RtpIngress,
+        mid: Mid,
+        primary: NonZeroU32,
+        profile: pulsebeam_core::fabric::Profile,
     ) -> (u16, u32, Option<crate::fabric::Subscriber>) {
+        let publisher = self.fixture.publisher();
+        let publication = publisher.upstream.publication_for_mid(mid).unwrap();
+        let binding = if profile == pulsebeam_core::fabric::Profile::Av1 {
+            // This fixture negotiates AV1 with explicit Native capabilities,
+            // not the public WHIP offer policy. Exercise only the media binding.
+            let (_, binding) = publisher
+                .transport
+                .sdp_receive_binding(mid, primary.get())
+                .unwrap();
+            RtpIngress::bind_local_endpoint(profile, binding).unwrap()
+        } else {
+            let (track, binding) = publisher.prepare_whip_rtp_ingress(publication).unwrap();
+            assert_eq!(track.id, publication);
+            assert!(track.track_id.is_some());
+            binding
+        };
+        assert_eq!(binding.primary_ssrc(), primary.get());
+        assert_eq!(binding.emission().profile(), profile);
         let receiver = self.fixture.receiver();
-        receiver.negotiated.bind_fixture_receiver(publication);
+        if profile == pulsebeam_core::fabric::Profile::Av1 {
+            receiver.negotiated.bind_fixture_receiver(publication);
+        } else {
+            let [media] = receiver.negotiated.media_sections() else {
+                panic!("one WHEP receiver")
+            };
+            assert_eq!(media.receive_publication, Some(publication));
+        }
         let [.., a, b, c, d, e, f] = *receiver.connection_id.as_bytes();
         let (driver, observer) = self.fixture.install_stock(publication, binding);
         self.driver = Some(driver);
@@ -2907,11 +3377,11 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
     };
     use pulsebeam_core::fabric::{Extension, ExtensionKind, FabricPacket, Header, Profile};
 
-    const WIRE_CAP: u16 = pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES;
+    const WIRE_CAP: usize = pulsebeam_core::fabric::MAX_CLIENT_RTP_BYTES;
     const RTP_HEADER: usize = 12;
     const GCM_TAG: usize = 16;
     const RTX_OSN: usize = 2;
-    const PAYLOAD_CAP: usize = WIRE_CAP as usize - RTP_HEADER - GCM_TAG - RTX_OSN;
+    const PAYLOAD_CAP: usize = WIRE_CAP - RTP_HEADER - GCM_TAG - RTX_OSN;
     let packets: Vec<(bytes::Bytes, bool)> = if filtered {
         let mut source = crate::stock_rtc::PeerFixture::connected_video_with_rfc8888();
         assert!(matches!(
@@ -2944,7 +3414,12 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
     } else {
         LoopbackMedia::H264
     };
-    let mut endpoint = NativeParticipantUdp::connect_with_cap(media, None, WIRE_CAP).await;
+    let mut endpoint = NativeParticipantUdp::connect_with_cap(
+        media,
+        None,
+        pulsebeam_core::fabric::MAX_UDP_PAYLOAD_BYTES,
+    )
+    .await;
     let fid = [endpoint.udp.primary, endpoint.udp.repair.unwrap()];
     let receiver = endpoint.fixture.receiver();
     let publication = crate::entity::fixture_publication(
@@ -2981,7 +3456,7 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
                 && first >> 6 == 2
                 && !(64..=95).contains(&(pt & 127))
             {
-                assert!(bytes.len() <= usize::from(WIRE_CAP));
+                assert!(bytes.len() <= WIRE_CAP);
                 let ssrc = u32::from_be_bytes([*w, *x, *y, *z]);
                 let sequence = u16::from_be_bytes([*a, *b]);
                 if ssrc == fid[0] {
@@ -3010,11 +3485,7 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
                     assert_eq!(ssrc, fid[1]);
                     assert!(dropped);
                     if !filtered {
-                        assert_eq!(
-                            bytes.len(),
-                            usize::from(WIRE_CAP),
-                            "full-size protected RTX"
-                        );
+                        assert_eq!(bytes.len(), WIRE_CAP, "full-size protected RTX");
                     }
                     repaired = true;
                 }
@@ -3113,7 +3584,7 @@ async fn decode_stock_h264_on_participant_udp(filtered: bool) {
         dropped && repaired,
         "Native decoded after a lost primary was repaired on its installed FID"
     );
-    assert!((1_000..=usize::from(WIRE_CAP)).contains(&endpoint.udp.peak));
+    assert!((1_000..=WIRE_CAP).contains(&endpoint.udp.peak));
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -3151,7 +3622,15 @@ fn direct_whip_video(profile: pulsebeam_core::fabric::Profile) -> DirectVideo {
             true,
             None,
             false,
-            Some(profile),
+            Some(
+                if profile == pulsebeam_core::fabric::Profile::Vp8
+                    && direction == Direction::RecvOnly
+                {
+                    VideoOffer::BackloggedVp8
+                } else {
+                    VideoOffer::Standard(profile)
+                },
+            ),
             [
                 "127.0.0.1:6000".parse().unwrap(),
                 "127.0.0.1:5000".parse().unwrap(),
@@ -3196,7 +3675,15 @@ fn write_direct_video(
     sequence: u32,
     raw: Option<&[u8]>,
 ) {
-    write_direct_fragment(tx, mid, pt, sequence, (sequence * 900, true), raw, 3);
+    write_direct_fragment(
+        tx,
+        mid,
+        pt,
+        sequence,
+        (sequence * 900, true),
+        raw,
+        vec![0x61, 0, sequence.to_le_bytes()[0]],
+    );
 }
 
 fn write_direct_fragment(
@@ -3206,15 +3693,13 @@ fn write_direct_fragment(
     sequence: u32,
     (timestamp, marker): (u32, bool),
     raw: Option<&[u8]>,
-    payload_bytes: usize,
+    payload: Vec<u8>,
 ) {
     let mut ext = str0m::rtp::ExtensionValues::default();
     if let Some(raw) = raw {
         ext.user_values
             .set(PeerDescriptor::from_bytes(raw).unwrap());
     }
-    let mut payload = vec![0xff, 0x00, sequence.to_le_bytes()[0]];
-    payload.resize(payload_bytes, 0x45);
     tx.peer
         .direct_api()
         .stream_tx_by_mid(mid, None)
@@ -3363,6 +3848,20 @@ async fn exercise_remote_rtp(
         let binding = request.binding.unwrap();
         (request.declaration_id, binding.primary, binding.repair)
     };
+    let av1 = source
+        .as_video()
+        .and_then(|video| video.format.as_ref())
+        .is_some_and(|f| f.mime_type.eq_ignore_ascii_case("video/av1"));
+    let payload = |sequence: u32| {
+        let tag = sequence.to_le_bytes()[0];
+        if av1 {
+            vec![
+                0x28, 11, 8, 0, 0, 0, 44, 196, 255, 103, 0, 96, 2, 0x30, 0x10, tag,
+            ]
+        } else {
+            vec![0x61, 0, tag]
+        }
+    };
     let structure = source
         .as_video()
         .filter(|video| video.guarantees_video_dd)
@@ -3425,8 +3924,15 @@ async fn exercise_remote_rtp(
         assert_eq!(path.apply_changes(&mut changes), ssrcs.len());
         let mut held = Vec::<crate::fabric::Match>::new();
         let mut expected_copies = 0;
-        for sequence in [100, 103] {
-            expected_copies += 1;
+        let burst = if ssrcs.len() == 2 {
+            u32::try_from(crate::participant::direct_rtp::DELIVERY_BATCH).unwrap() + 1
+        } else {
+            1
+        };
+        for sequence in [100, 100 + burst.max(3)] {
+            let split = sequence == 100 && ssrcs.len() == 2;
+            let count = if split { burst } else { 1 };
+            expected_copies += usize::try_from(count).unwrap();
             while demand.get() == 0 {
                 progress.notified().await;
             }
@@ -3440,10 +3946,21 @@ async fn exercise_remote_rtp(
             if let Some(raw) = descriptor(sequence, false) {
                 // A DD publisher must qualify the descriptor on its source
                 // worker even without a local viewer.
-                publish_direct_video(tx, path, tx_mid, tx_pt, sequence, Some(&raw)).await;
+                write_direct_fragment(
+                    tx,
+                    tx_mid,
+                    tx_pt,
+                    sequence,
+                    (sequence * 900, true),
+                    Some(&raw),
+                    payload(sequence),
+                );
+                flush_direct_video(tx, path, sequence).await;
                 path.drive_fabric();
             } else {
-                write_direct_video(tx, tx_mid, tx_pt, sequence, None);
+                for n in sequence..sequence + count {
+                    write_direct_fragment(tx, tx_mid, tx_pt, n, (n * 900, true), None, payload(n));
+                }
                 let (sender, mut sink) = path.origin.with_sink();
                 tx.step_with_sink(sender, None, &mut sink);
             }
@@ -3451,21 +3968,43 @@ async fn exercise_remote_rtp(
                 progress.notified().await;
             }
             crate::fabric::turn(&mut service);
-            // Simulate a turn already past its control poll when the
-            // import and its first packet arrived on different queues.
+            // The actor can activate after the control poll but before the
+            // endpoint settles changes. That sweep cannot see the binding yet.
+            assert!(
+                path.receiver()
+                    .settle_direct_installs()
+                    .all(|m| !m.is_live())
+            );
             assert!(path.receiver().drain_direct_rtp(Instant::now()).is_some());
-            assert_eq!(path.apply_changes(&mut changes), ssrcs.len());
-            let live = path
+            // Hold the first Opus binding across more than one drain budget.
+            // The second receiver must continue before the first is installed.
+            let delayed = split.then(|| changes.changes().next().unwrap());
+            assert_eq!(
+                path.apply_changes(&mut changes),
+                ssrcs.len() - usize::from(split)
+            );
+            let mut live = path
                 .receiver()
                 .settle_direct_installs()
                 .filter(crate::fabric::Match::is_live)
                 .collect::<Vec<_>>();
+            if let Some(change) = delayed {
+                assert_eq!(live.len(), 1);
+                assert_eq!(live[0].grant().target().receiver, Some(SECOND_RESOURCE));
+                for n in sequence..sequence + burst {
+                    crate::fabric::turn(&mut service);
+                    receive_native_payload(rx, path, false, &ssrcs[1..], n, &payload(n));
+                }
+                path.apply_change(change);
+                live.insert(0, path.receiver().settle_direct_installs().next().unwrap());
+            }
             assert_eq!(
                 live.iter()
                     .map(|m| m.grant().target().receiver)
                     .collect::<Vec<_>>(),
                 expected
             );
+            assert!(path.receiver().settle_direct_installs().next().is_none());
             assert!(
                 held.iter()
                     .all(|old| !old.is_live() && !old.source().same_installation(live[0].source()))
@@ -3488,7 +4027,13 @@ async fn exercise_remote_rtp(
                 assert!(live[0].is_live());
                 assert_eq!(path.apply_changes(&mut changes), 0);
             }
-            receive_native_rtp(rx, path, sequence, ssrcs);
+            if split {
+                for n in sequence..sequence + burst {
+                    receive_native_payload(rx, path, false, &ssrcs[..1], n, &payload(n));
+                }
+            } else {
+                receive_native_payload(rx, path, false, ssrcs, sequence, &payload(sequence));
+            }
             assert_eq!(copies.get(), expected_copies);
             held = live;
             if sequence == 100 {
@@ -3497,15 +4042,16 @@ async fn exercise_remote_rtp(
                     // The next base is still admitted on the same output.
                     for (n, enhancement) in [(101, true), (102, false)] {
                         tx.clock.monotonic = tx.clock.monotonic.max(Instant::now());
-                        publish_direct_video(
+                        write_direct_fragment(
                             tx,
-                            path,
                             tx_mid,
                             tx_pt,
                             n,
+                            (n * 900, true),
                             descriptor(n, enhancement).as_deref(),
-                        )
-                        .await;
+                            payload(n),
+                        );
+                        flush_direct_video(tx, path, n).await;
                         path.drive_fabric();
                     }
                     expected_copies += 1;
@@ -3515,7 +4061,7 @@ async fn exercise_remote_rtp(
                         result = &mut service => panic!("import ended: {result:?}"),
                         () = std::future::poll_fn(|cx| path.poll_wake(cx)) => {}
                     }
-                    receive_native_rtp(rx, path, 102, ssrcs);
+                    receive_native_payload(rx, path, false, ssrcs, 102, &payload(102));
                     while copies.get() < expected_copies {
                         progress.notified().await;
                     }
@@ -3568,6 +4114,24 @@ fn receive_native_rtp(
     sequence: u32,
     ssrcs: &[u32],
 ) {
+    receive_native_payload(
+        rx,
+        path,
+        sequence == 101,
+        ssrcs,
+        sequence,
+        &[0x61, 0, sequence.to_le_bytes()[0]],
+    );
+}
+
+fn receive_native_payload(
+    rx: &mut Pair,
+    path: &mut crate::socket::bindings::DirectRtpFixture,
+    check_cutoff: bool,
+    ssrcs: &[u32],
+    position: u32,
+    expected_payload: &[u8],
+) {
     rx.clock.monotonic = rx.clock.monotonic.max(Instant::now());
     path.receiver().drain_direct_rtp(rx.clock.monotonic);
     for _ in ssrcs {
@@ -3577,7 +4141,9 @@ fn receive_native_rtp(
                 path.handoff()
             })
             .expect("exact Native RTC handoff");
-        if sequence == 101 {
+        assert_eq!(admitted.scope.source_position(), Some(u64::from(position)));
+        assert_eq!(admitted.scope.provenance(), None);
+        if check_cutoff {
             path.prove_scoped_tcp_cutoff(admitted, Some(SECOND_RESOURCE));
         } else {
             submit_direct_video(rx, path, admitted);
@@ -3587,15 +4153,12 @@ fn receive_native_rtp(
         .received
         .drain(..)
         .map(|packet| {
-            assert_eq!(
-                packet.payload.as_ref(),
-                [0xff, 0x00, sequence.to_le_bytes()[0]]
-            );
+            assert_eq!(packet.payload.as_ref(), expected_payload);
             *packet.header.ssrc
         })
         .collect();
     actual.sort_unstable();
-    assert_eq!(actual, if sequence == 101 { &[] } else { ssrcs });
+    assert_eq!(actual, if check_cutoff { &[] } else { ssrcs });
 }
 
 async fn exercise_native_opus(route: AudioPath) {
@@ -3628,11 +4191,7 @@ async fn exercise_native_opus(route: AudioPath) {
         endpoint_pair_with_control(MediaKind::Audio, Direction::RecvOnly, true, None, true);
     let capabilities = crate::control::rtp::capabilities();
     crate::control::rtp::initialize(&mut config.rtc.connection, &capabilities).unwrap();
-    let mut control = fabric_native_control_with_capabilities(
-        &mut config,
-        native_data::unix_now(),
-        Some(capabilities),
-    );
+    let mut control = fabric_native_control_with_capabilities(&mut config, Some(capabilities));
     let mut path = DirectRtpFixture::new(origin, config, publication);
     rx.connect(path.receiver());
     let mut reports = std::collections::VecDeque::new();
@@ -3800,7 +4359,7 @@ async fn exercise_native_opus(route: AudioPath) {
     assert!(path.poll_wake(&mut cx).is_ready());
     assert_eq!(path.receiver().settle_direct_installs().count(), 1);
     waiting(&mut control, &mut path, SECOND_RESOURCE);
-    path.reinstall_import(SECOND_RESOURCE);
+    path.reinstall_import(Some(SECOND_RESOURCE));
     path.drive_fabric();
     assert_eq!(path.receiver().settle_direct_installs().count(), 1);
     assert_eq!(
@@ -3817,6 +4376,103 @@ async fn exercise_native_opus(route: AudioPath) {
     assert_eq!(path.receiver().settle_direct_installs().count(), 1);
     waiting(&mut control, &mut path, SECOND_RESOURCE);
     assert_eq!(path.receiver().settle_direct_installs().count(), 0);
+
+    // The first receiver was absent after 100. The second admitted 101
+    // before the TCP cutoff. Neither receiver resource was released.
+    let import = path.replace_import();
+    path.set_receivers(&expected);
+    path.reinstall_import(Some(SECOND_RESOURCE));
+    path.drive_fabric();
+    assert_eq!(path.receiver().settle_direct_installs().count(), 2);
+    for (n, targets) in [
+        (100u32, &[][..]),
+        (101, &[7]),
+        (102, &[7]),
+        (103, &[7, 8]),
+        (104, &[7, 8]),
+        (105, &[7, 8]),
+    ] {
+        let now = Instant::now().max(rx.clock.monotonic);
+        pulsebeam_runtime::time::sleep_until(now).await;
+        let payload = [0x61, 0, n.to_le_bytes()[0]];
+        let image = pulsebeam_core::fabric::OwnedPacket::new(
+            pulsebeam_core::fabric::Header {
+                profile: pulsebeam_core::fabric::Profile::Opus,
+                position: n.into(),
+                timestamp: n * 900,
+                marker: true,
+            },
+            &[],
+            bytes::Bytes::copy_from_slice(&payload),
+        )
+        .unwrap();
+        import
+            .publisher()
+            .publish(crate::fabric::Packet::member(image, n.into(), now).into());
+        path.drive_fabric();
+        // Check the admission boundary before an output timeline can hide a replay.
+        path.receiver()
+            .drain_direct_rtp(now - Duration::from_millis(1));
+        assert_eq!(
+            path.receiver()
+                .direct_rtp
+                .as_ref()
+                .unwrap()
+                .deferred_outputs()
+                .count(),
+            targets.len(),
+            "admissions for N={n}"
+        );
+        rx.clock.monotonic = now;
+        path.receiver().drain_direct_rtp(now);
+        if n == 104 {
+            // Endpoint changes run before the previous turn's UDP receipt.
+            // One receiver is in the writer and the other is still queued.
+            let handoff = (0..16)
+                .find_map(|_| {
+                    rx.step(path.receiver(), None);
+                    path.handoff()
+                })
+                .unwrap();
+            assert_eq!(handoff.scope.source_position(), Some(n.into()));
+            path.stage_udp(handoff);
+            path.set_receivers(&[]);
+            assert!(
+                path.receiver().disconnect_reason.is_none(),
+                "{:?}",
+                path.receiver().disconnect_reason
+            );
+            path.assert_udp_refused(handoff);
+            assert_eq!(
+                path.receiver()
+                    .transport
+                    .connection_stats()
+                    .queued_media_bytes,
+                0
+            );
+            assert!(rx.received.is_empty());
+            path.set_receivers(&expected);
+            path.drive_fabric();
+            assert_eq!(path.receiver().settle_direct_installs().count(), 2);
+            continue;
+        }
+        for _ in 0..16 {
+            rx.step(path.receiver(), None);
+            if let Some(handoff) = path.handoff() {
+                submit_direct_video(&mut rx, &mut path, handoff);
+            }
+        }
+        let mut received = rx
+            .received
+            .drain(..)
+            .map(|packet| {
+                assert_eq!(packet.payload.as_ref(), payload);
+                *packet.header.ssrc
+            })
+            .collect::<Vec<_>>();
+        received.sort_unstable();
+        assert_eq!(received, targets, "outputs for N={n}");
+    }
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -3903,7 +4559,7 @@ async fn exercise_native_video(route: ChannelPath) {
                 true,
                 None,
                 true,
-                Some(profile),
+                Some(VideoOffer::Standard(profile)),
                 [
                     "127.0.0.1:6000".parse().unwrap(),
                     "127.0.0.1:5000".parse().unwrap(),
@@ -3915,6 +4571,9 @@ async fn exercise_native_video(route: ChannelPath) {
             pair(Direction::RecvOnly);
         let mut id = *receiver.connection_id.as_bytes();
         id[..2].copy_from_slice(&u16::MAX.to_be_bytes());
+        if selected && profile == Profile::Av1 {
+            id[10..12].copy_from_slice(&u16::MAX.to_be_bytes());
+        }
         receiver.connection_id = entity::ConnectionId::from_bytes(id);
         let caps = crate::control::rtp::capabilities();
         let format = caps
@@ -3925,11 +4584,7 @@ async fn exercise_native_video(route: ChannelPath) {
             .unwrap();
         let configure = |config: &mut ConnectionConfig| {
             crate::control::rtp::initialize(&mut config.rtc.connection, &caps).unwrap();
-            fabric_native_control_with_capabilities(
-                config,
-                native_data::unix_now(),
-                Some(caps.clone()),
-            )
+            fabric_native_control_with_capabilities(config, Some(caps.clone()))
         };
         let mut tx_control = configure(&mut sender);
         let mut rx_control = configure(&mut receiver);
@@ -4120,12 +4775,9 @@ async fn exercise_native_video(route: ChannelPath) {
         }
         path.set_receivers(&[Some(FIRST_RESOURCE)]);
         path.drive_fabric();
+        let authority = path.receiver().settle_direct_installs().next().unwrap();
         assert_eq!(
-            path.receiver()
-                .settle_direct_installs()
-                .next()
-                .unwrap()
-                .install_state(),
+            authority.install_state(),
             crate::fabric::InstallState::Installed
         );
         let live = fabric_confirmation(&mut rx_control, path.receiver(), Some(&source)).unwrap();
@@ -4134,8 +4786,33 @@ async fn exercise_native_video(route: ChannelPath) {
             (FIRST_RESOURCE, publication.as_str())
         );
         if !selected {
-            for sequence in [100, 101] {
-                write_direct_video(&mut tx, tx_mid, tx_pt, sequence, None);
+            let first: u32 = if profile == Profile::Av1 {
+                path.receiver()
+                    .media_egress
+                    .get_mut(&mid)
+                    .unwrap()
+                    .leg
+                    .set_wire_budget(1104);
+                prove_whole_av1(&mut tx, tx_mid, tx_pt, &mut rx, &mut path, &authority).await;
+                115
+            } else {
+                100
+            };
+            for sequence in [first, first + 1] {
+                let payload = if profile == Profile::Av1 {
+                    vec![0x10, 0x30, 0x30]
+                } else {
+                    vec![0x61, 0, sequence.to_le_bytes()[0]]
+                };
+                write_direct_fragment(
+                    &mut tx,
+                    tx_mid,
+                    tx_pt,
+                    sequence,
+                    (sequence * 900, true),
+                    None,
+                    payload.clone(),
+                );
                 flush_direct_video(&mut tx, &mut path, sequence).await;
                 path.drive_fabric();
                 rx.clock.monotonic = rx.clock.monotonic.max(Instant::now());
@@ -4146,13 +4823,13 @@ async fn exercise_native_video(route: ChannelPath) {
                         path.handoff()
                     })
                     .expect("whole Native picture reached RTC");
-                if sequence == 101 {
+                if sequence != first {
                     path.prove_scoped_tcp_cutoff(handoff, Some(FIRST_RESOURCE));
                 } else {
                     submit_direct_video(&mut rx, &mut path, handoff);
                     let packet = rx.received.pop().unwrap();
                     assert_eq!(*packet.header.ssrc, rx_ssrc);
-                    assert_eq!(packet.payload.as_ref(), [0xff, 0, 100]);
+                    assert_eq!(packet.payload.as_ref(), payload);
                     assert!(packet.header.marker);
                 }
             }
@@ -4191,10 +4868,32 @@ async fn exercise_native_video(route: ChannelPath) {
         let fragments = if temporal { 2 } else { 3 };
         let mut last_sequence: Option<u16> = None;
         let mut descriptors = DependencyDescriptorReader::new();
-        for picture in 0..23_u32 {
+        let payload = |index: usize, seq: u32, entry: bool| {
+            let byte = seq.to_le_bytes()[0];
+            if profile == Profile::Av1 {
+                match index {
+                    0 if !entry => vec![0x50, 0x30, 0x30],
+                    1 if !entry => vec![0x90, byte],
+                    0 => vec![0x18, 8, 0, 0, 0, 44, 196, 255, 103, 0, 96, 2],
+                    1 => vec![0x10, 0x30, 0x10, byte],
+                    _ => vec![0x10, 0x34, 0x08, byte],
+                }
+            } else {
+                vec![0x61, 0, byte]
+            }
+        };
+        let final_picture = if temporal || profile == Profile::Av1 {
+            25_u32
+        } else {
+            22
+        };
+        for picture in 0..=final_picture {
             let refused = picture < 19;
-            let cutoff = picture == 22;
-            let after_pli = temporal && picture == 20;
+            let split = profile == Profile::Av1 && picture == 19;
+            let cutoff = picture == final_picture;
+            let incompatible = profile == Profile::Av1 && picture == 22;
+            let after_loss =
+                temporal && matches!(picture, 20 | 23) || profile == Profile::Av1 && picture == 23;
             if temporal && picture == 21 {
                 structure.resolutions[0].width = 288;
             }
@@ -4209,7 +4908,7 @@ async fn exercise_native_video(route: ChannelPath) {
                 let now = Instant::now();
                 let padding = binding
                     .ingress
-                    .primary_padding(u16::try_from(first - 1).unwrap(), now.into());
+                    .primary_padding(u64::from(first - 1), now.into());
                 binding.admit(now, &padding, None).unwrap();
             }
             tx.clock.monotonic += Duration::from_millis(90);
@@ -4220,6 +4919,9 @@ async fn exercise_native_video(route: ChannelPath) {
                 .leg
                 .set_wire_budget(match picture {
                     17 => 2, // 128 bytes for the entire staged picture.
+                    // Refuse even the protected header for splittable payloads.
+                    _ if refused && matches!(profile, Profile::H264 | Profile::Av1) => 28,
+                    _ if split => 160,
                     _ if refused => 128,
                     _ => 1200,
                 });
@@ -4238,7 +4940,7 @@ async fn exercise_native_video(route: ChannelPath) {
                     end_of_frame: end,
                     template_id: u8::from(index == 2),
                     frame_number: u16::try_from(first).unwrap() + u16::from(index == 2),
-                    attached_structure: (index == 0 && !after_pli && !padded)
+                    attached_structure: (index == 0 && !after_loss && !padded)
                         .then(|| Box::new(structure.clone())),
                     frame_dependencies: template,
                     ..Default::default()
@@ -4252,7 +4954,25 @@ async fn exercise_native_video(route: ChannelPath) {
                     seq,
                     (first * 900, marker),
                     Some(&raw[..len]),
-                    if refused && index == 1 { 160 } else { 3 },
+                    {
+                        let mut bytes = payload(index, seq, !after_loss && !padded);
+                        if incompatible && index == 0 {
+                            // The DD is unchanged, but the sequence switches from Main
+                            // to High. A continuation cannot restore the Main decoder.
+                            bytes = vec![0x18, 8, 32, 0, 0, 44, 196, 255, 103, 0, 96, 16];
+                        }
+                        if split && index == 0 {
+                            // Split the DD structure carrier, then the unfinished frame OBU.
+                            bytes.splice(..1, [0x68, 11]);
+                            bytes.extend([0x30, 0x10]);
+                            bytes.resize(160, 0x45);
+                        } else if split && index == 1 {
+                            bytes = vec![0x90; 160];
+                        } else if refused && index == 1 {
+                            bytes.resize(160, 0x45);
+                        }
+                        bytes
+                    },
                 );
                 flush_direct_video(&mut tx, &mut path, seq).await;
                 path.drive_fabric();
@@ -4281,6 +5001,13 @@ async fn exercise_native_video(route: ChannelPath) {
                     );
                 }
                 let deadline = path.receiver().drain_direct_rtp(rx.clock.monotonic);
+                if padded && index == 0 {
+                    assert!(deadline.is_some(), "a continuation waits for its end");
+                    for _ in 0..16 {
+                        rx.step(path.receiver(), None);
+                        assert!(path.handoff().is_none(), "partial frame reached RTC");
+                    }
+                }
                 if index == 0 && picture == 16 {
                     let due = deadline.expect("partial picture owns an absolute deadline");
                     pulsebeam_runtime::time::sleep_until(due).await;
@@ -4309,7 +5036,7 @@ async fn exercise_native_video(route: ChannelPath) {
             if refused {
                 continue;
             }
-            if after_pli {
+            if after_loss || incompatible {
                 for _ in 0..16 {
                     rx.step(path.receiver(), None);
                     assert!(
@@ -4319,7 +5046,8 @@ async fn exercise_native_video(route: ChannelPath) {
                 }
                 continue;
             }
-            for fragment in 0..2 {
+            let last = if split { 4_u8 } else { 1 };
+            for fragment in 0..=last {
                 let handoff = (0..24)
                     .find_map(|_| {
                         rx.step(path.receiver(), None);
@@ -4330,21 +5058,35 @@ async fn exercise_native_video(route: ChannelPath) {
                     path.prove_scoped_tcp_cutoff(handoff, Some(FIRST_RESOURCE));
                     break;
                 }
+                if temporal && picture == 22 && fragment == 1 {
+                    // The first fragment reached the client, but the final
+                    // protected datagram is refused by the writer.
+                    path.refuse_udp(handoff);
+                    for _ in 0..16 {
+                        rx.step(path.receiver(), None);
+                    }
+                    break;
+                }
                 submit_direct_video(&mut rx, &mut path, handoff);
                 let packet = rx.received.pop().unwrap();
-                assert_eq!(
-                    packet.payload.as_ref(),
-                    [0xff, 0, first.to_le_bytes()[0] + fragment]
-                );
-                assert_eq!(packet.header.marker, fragment == 1);
+                let expected = match (split, fragment) {
+                    (true, 1) => [vec![0x50, 0x30, 0x10], vec![0x45; 71]].concat(),
+                    (true, 2) => [vec![0xd0], vec![0x45; 74]].concat(),
+                    (true, 3) => [vec![0xd0], vec![0x90; 79]].concat(),
+                    (true, 4) => vec![0x90; 81],
+                    _ => payload(usize::from(fragment), first + u32::from(fragment), !padded),
+                };
+                assert_eq!(packet.payload.as_ref(), expected);
+                assert_eq!(packet.header.marker, fragment == last);
                 if let Some(previous) = last_sequence.replace(packet.header.sequence_number) {
-                    // Target omissions compact. Primary padding and true loss
-                    // both preserve the original sequence space.
-                    let missing = u16::from((padded || picture == 21) && fragment == 0);
                     assert_eq!(
                         packet.header.sequence_number.wrapping_sub(previous),
-                        1 + missing,
-                        "compress only observed target omissions, never a missing primary"
+                        if temporal && picture == 24 && fragment == 0 {
+                            2
+                        } else {
+                            1
+                        },
+                        "only a refused protected handoff should appear as client loss"
                     );
                 }
                 let raw = packet
@@ -4364,7 +5106,18 @@ async fn exercise_native_video(route: ChannelPath) {
                     assert_eq!(dd.attached_structure.is_some(), fragment == 0);
                 }
                 assert_eq!(dd.start_of_frame, fragment == 0);
-                assert_eq!(dd.end_of_frame, fragment == 1);
+                assert_eq!(dd.end_of_frame, fragment == last);
+                if split {
+                    assert_eq!(
+                        packet.header.sequence_number,
+                        u16::MAX.wrapping_add(fragment.into())
+                    );
+                    assert_eq!(dd.frame_number, u16::MAX);
+                    assert_eq!(dd.attached_structure.is_some(), fragment == 0);
+                    if fragment != 0 {
+                        assert!(dd.active_decode_targets.is_none());
+                    }
+                }
                 let mask = descriptors.active_decode_targets();
                 assert_eq!(mask.count_ones(), 1);
                 if !temporal {
@@ -4439,11 +5192,14 @@ async fn direct_fabric_transmits_opaque_whole_vp8_and_vp9() {
             .expect("whole RTP admits an opaque payload");
         submit_direct_video(&mut pair, &mut path, admitted);
         assert_eq!(pair.received.len(), 1);
-        assert_eq!(pair.received[0].payload.as_ref(), [0xff, 0x00, 100]);
+        assert_eq!(pair.received[0].payload.as_ref(), [0x61, 0x00, 100]);
         if profile != Profile::Vp8 {
             continue;
         }
-        for sequence in [101, 102] {
+        let backlog = crate::participant::direct_rtp::DELIVERY_BATCH;
+        let payload_size = |sequence: u32| if sequence <= 103 { 800 } else { 450 };
+        let last = 103 + u8::try_from(backlog).unwrap();
+        for sequence in 101..=u32::from(last) {
             tx.clock.monotonic = tx.clock.monotonic.max(pair.clock.monotonic);
             write_direct_fragment(
                 &mut tx,
@@ -4452,10 +5208,17 @@ async fn direct_fabric_transmits_opaque_whole_vp8_and_vp9() {
                 sequence,
                 (sequence * 900, true),
                 None,
-                800,
+                {
+                    let mut payload = vec![0xff, 0, sequence.to_le_bytes()[0]];
+                    payload.resize(payload_size(sequence), 0x45);
+                    payload
+                },
             );
             flush_direct_video(&mut tx, &mut path, sequence).await;
             path.drive_fabric();
+            if sequence >= 103 {
+                continue;
+            }
             pair.clock.monotonic = pair.clock.monotonic.max(Instant::now());
             path.receiver().drain_direct_rtp(pair.clock.monotonic);
             let handoff = (0..16)
@@ -4470,25 +5233,224 @@ async fn direct_fabric_transmits_opaque_whole_vp8_and_vp9() {
                 submit_direct_video(&mut pair, &mut path, handoff);
             }
         }
-        let handoff = (0..100)
-            .find_map(|_| {
-                let now = pair.clock.monotonic.max(tx.clock.monotonic);
-                tx.clock.monotonic = now;
-                pair.clock.monotonic = now;
-                path.origin.poll_refresh(now);
-                let (source, mut sink) = path.origin.with_sink();
-                tx.step_with_sink(source, None, &mut sink);
-                path.receiver().drain_direct_rtp(now);
-                pair.step(path.receiver(), None);
-                path.handoff()
-            })
-            .expect("publisher RTX must restore the evicted viewer sample without fanout");
-        assert_eq!(handoff.scope.source_position(), Some(101));
-        submit_direct_video(&mut pair, &mut path, handoff);
-        assert_eq!(pair.received.len(), 3);
-        let mut expected = vec![0xff, 0, 101];
-        expected.resize(800, 0x45);
-        assert_eq!(pair.received.last().unwrap().payload.as_ref(), expected);
+        // Generate the NACK for 101, then saturate the primary writer before
+        // the upstream repair returns. 103 fits, the rest fill the retry list.
+        pair.clock.monotonic = pair.clock.monotonic.max(Instant::now());
+        for _ in 0..40 {
+            pair.step(path.receiver(), None);
+        }
+        let now = pair.clock.monotonic;
+        for _ in 0..2 {
+            assert!(path.receiver().drain_direct_rtp(now).is_some());
+        }
+        assert_eq!(
+            path.receiver()
+                .direct_rtp
+                .as_ref()
+                .unwrap()
+                .deferred_outputs()
+                .count(),
+            backlog
+        );
+        tx.clock.monotonic = now;
+        for _ in 0..16 {
+            path.origin.poll_refresh(tx.clock.monotonic);
+            let (source, mut sink) = path.origin.with_sink();
+            tx.step_with_sink(source, None, &mut sink);
+            path.receiver().drain_direct_rtp(tx.clock.monotonic);
+        }
+        pair.clock.monotonic = tx.clock.monotonic;
+        let first = pair.received[0].header.sequence_number;
+        for n in std::iter::once(101_u8).chain(103..=last) {
+            let handoff = (0..crate::fabric::MAX_AGE.as_millis())
+                .find_map(|_| {
+                    path.receiver().drain_direct_rtp(pair.clock.monotonic);
+                    pair.step(path.receiver(), None);
+                    path.handoff()
+                })
+                .unwrap_or_else(|| panic!("viewer stalled at source position {n}"));
+            assert_eq!(handoff.scope.source_position(), Some(u64::from(n)));
+            submit_direct_video(&mut pair, &mut path, handoff);
+            let received = pair.received.last().unwrap();
+            let mut expected = vec![0xff, 0, n];
+            expected.resize(payload_size(n.into()), 0x45);
+            assert_eq!(received.payload.as_ref(), expected);
+            assert_eq!(
+                received.header.sequence_number,
+                first.wrapping_add(u16::from(n - 100))
+            );
+        }
+        assert_eq!(pair.received.len(), 4 + backlog);
+        assert!(
+            path.receiver()
+                .drain_direct_rtp(pair.clock.monotonic)
+                .is_none()
+        );
+    }
+}
+
+async fn prove_whole_av1(
+    tx: &mut Pair,
+    tx_mid: str0m::media::Mid,
+    tx_pt: u8,
+    rx: &mut Pair,
+    path: &mut crate::socket::bindings::DirectRtpFixture,
+    authority: &crate::fabric::Match,
+) {
+    use pulsebeam_core::media::av1::{Aggregation, Reconstruction};
+
+    let start = [0x58, 8, 0, 0, 0, 44];
+    let high = [0x58, 8, 32, 0, 0, 44];
+    let end = [0xa0, 6, 196, 255, 103, 0, 96, 2, 0x30, 0x10];
+    let high_end = [0xa0, 6, 196, 255, 103, 0, 96, 16, 0x30, 0x10];
+    let delta = [0x10, 0x30, 0x30];
+    // Firefox can aggregate the sequence header with the first fragment
+    // of a large frame. Neither original fits this receiver's protected leg.
+    let mut large = vec![
+        0x68, 11, 8, 0, 0, 0, 44, 196, 255, 103, 0, 96, 2, 0x30, 0x10,
+    ];
+    large.resize(1104, 7);
+    let tail = vec![0x90; 1102];
+    let mut received = 0;
+    for (sequence, time, marker, payload, expected) in [
+        (100, 1, true, delta.as_slice(), 0),
+        (101, 2, false, &start, 0),
+        (102, 2, true, &end, 2),
+        (103, 3, true, &delta, 3),
+        (104, 4, false, &high, 3),
+        (105, 4, true, &high_end, 3),
+        (106, 5, true, &delta, 3),
+        (107, 6, false, &start, 3),
+        (108, 6, true, &delta, 3), // missing Z
+        (109, 7, false, &start, 3),
+        (110, 7, true, &end, 5),
+        (112, 9, true, &delta, 5), // a gap may hide a sequence change
+        (113, 10, false, &large, 5),
+        (114, 10, true, &tail, 10),
+    ] {
+        tx.clock.monotonic = tx.clock.monotonic.max(rx.clock.monotonic);
+        write_direct_fragment(
+            tx,
+            tx_mid,
+            tx_pt,
+            sequence,
+            (time * 3000, marker),
+            None,
+            payload.to_vec(),
+        );
+        flush_direct_video(tx, path, sequence).await;
+        path.drive_fabric();
+        if sequence == 112 {
+            pulsebeam_runtime::time::sleep(crate::fabric::REORDER_WAIT).await;
+            path.drive_fabric();
+        }
+        rx.clock.monotonic = rx.clock.monotonic.max(Instant::now());
+        path.receiver().drain_direct_rtp(rx.clock.monotonic);
+        for _ in 0..8 {
+            rx.step(path.receiver(), None);
+            if let Some(handoff) = path.handoff() {
+                submit_direct_video(rx, path, handoff);
+                received += 1;
+            }
+        }
+        assert_eq!(received, expected, "after original {sequence}");
+        assert!(authority.is_live());
+    }
+    assert_eq!(rx.received.len(), received);
+    let expected = [&start[..], &end, &delta, &start, &end];
+    let first = rx.received[0].header.sequence_number;
+    let mut picture = Reconstruction::new(4096);
+    for (index, packet) in rx.received.iter().enumerate() {
+        assert_eq!(
+            packet.header.sequence_number,
+            first.wrapping_add(u16::try_from(index).unwrap())
+        );
+        if let Some(bytes) = expected.get(index) {
+            assert_eq!(packet.payload.as_ref(), *bytes);
+        } else {
+            let header = Aggregation::parse(&packet.payload).unwrap();
+            assert_eq!(header.new_sequence, index == expected.len());
+            assert_eq!(packet.header.marker, index + 1 == received);
+            picture.append_packet(header).unwrap();
+        }
+    }
+    let mut original = Reconstruction::new(4096);
+    for payload in [&large, &tail] {
+        original
+            .append_packet(Aggregation::parse(payload).unwrap())
+            .unwrap();
+    }
+    assert_eq!(picture.finish().unwrap(), original.finish().unwrap());
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn direct_h264_stops_only_the_incompatible_receiver_before_the_changed_sps() {
+    for changed in [
+        vec![0x7c, 0x87, 0x64, 0, 0x1f, 0x8c],    // High, level 3.1
+        vec![0x7c, 0x87, 0x42, 0xc0, 0x28, 0x8c], // Constrained Baseline, level 4.0
+    ] {
+        reject_changed_sps(changed).await;
+    }
+}
+
+async fn reject_changed_sps(changed: Vec<u8>) {
+    let DirectVideo {
+        mut tx,
+        tx_mid,
+        tx_pt,
+        mut rx,
+        mut path,
+        publication,
+        ..
+    } = direct_whip_video(pulsebeam_core::fabric::Profile::H264);
+    path.install();
+    path.drive_fabric();
+    let authority = path.receiver().settle_direct_installs().next().unwrap();
+    assert!(authority.is_live());
+    for (sequence, payload) in [
+        (
+            100,
+            vec![
+                0x67, 0x42, 0xc0, 0x15, 0x8c, 0x68, 0x14, 0x1f, 0x20, 0x1e, 0x11, 0x08, 0xd4,
+            ],
+        ),
+        (101, vec![0x7c, 0x85, 0x88]),
+        (102, vec![0x7c, 0x45, 0x80]),
+        (103, changed),
+    ] {
+        write_direct_fragment(
+            &mut tx,
+            tx_mid,
+            tx_pt,
+            sequence,
+            (if sequence == 103 { 93000 } else { 90000 }, sequence == 102),
+            None,
+            payload.clone(),
+        );
+        flush_direct_video(&mut tx, &mut path, sequence).await;
+        path.drive_fabric();
+        rx.clock.monotonic = rx.clock.monotonic.max(Instant::now());
+        path.receiver().drain_direct_rtp(rx.clock.monotonic);
+        let handoff = (0..24).find_map(|_| {
+            rx.step(path.receiver(), None);
+            path.handoff()
+        });
+        if sequence == 103 {
+            assert!(handoff.is_none());
+            assert!(!authority.is_live());
+            assert!(authority.source().is_live());
+            assert!(authority.grant().is_live());
+            assert!(!path.receiver().install_direct_rtp(
+                authority.source(),
+                crate::participant::DirectInput::Link,
+                authority.grant().clone()
+            ));
+            path.receiver().settle_direct_installs().for_each(drop);
+            assert!(!path.receiver().has_direct_whep_rtp(publication));
+        } else {
+            submit_direct_video(&mut rx, &mut path, handoff.unwrap());
+            assert_eq!(rx.received.pop().unwrap().payload.as_ref(), payload);
+        }
     }
 }
 
@@ -4569,22 +5531,33 @@ async fn inherited_descriptor_requires_proven_primary_padding() {
             );
             rx.clock.monotonic = rx.clock.monotonic.max(Instant::now());
             path.receiver().drain_direct_rtp(rx.clock.monotonic);
-            let handoff = (0..16)
-                .find_map(|_| {
-                    rx.step(path.receiver(), None);
-                    path.handoff()
-                })
-                .expect("media delivery");
-            submit_direct_video(&mut rx, &mut path, handoff);
+            let handoff = (0..16).find_map(|_| {
+                rx.step(path.receiver(), None);
+                path.handoff()
+            });
+            if sequence == 102 && !padded {
+                assert!(
+                    handoff.is_none(),
+                    "an unresolved descriptor must not be stripped"
+                );
+                continue;
+            }
+            submit_direct_video(
+                &mut rx,
+                &mut path,
+                handoff.expect("verified media delivery"),
+            );
             let packet = rx.received.last().unwrap();
             assert_eq!(packet.payload[2], sequence.to_le_bytes()[0]);
-            let dd = packet.header.ext_vals.user_values.get::<PeerDescriptor>();
-            assert_eq!(dd.is_some(), sequence == 100 || padded);
-            if let Some(raw) = dd {
-                reader.read(raw.as_bytes()).unwrap();
-            }
+            let dd = packet
+                .header
+                .ext_vals
+                .user_values
+                .get::<PeerDescriptor>()
+                .unwrap();
+            reader.read(dd.as_bytes()).unwrap();
         }
-        assert_eq!(rx.received.len(), 2);
+        assert_eq!(rx.received.len(), if padded { 2 } else { 1 });
     }
 }
 
@@ -4715,7 +5688,21 @@ async fn direct_fabric_revalidates_held_dd_at_rtc_admission() {
             )
             .await;
             path.drive_fabric();
-            admit(&mut pair, &mut path).expect("101 establishes the next admitted output")
+            assert!(
+                admit(&mut pair, &mut path).is_none(),
+                "101 cannot reference the structure withheld from this receiver"
+            );
+            publish_direct_video(
+                &mut tx,
+                &mut path,
+                tx_mid,
+                tx_pt,
+                102,
+                Some(&[0xc0, 0, 12, 0x80, 0, 0x3b, 0x40, 0][..]),
+            )
+            .await;
+            path.drive_fabric();
+            admit(&mut pair, &mut path).expect("102 supplies a verified structure")
         } else {
             head.expect("uncertain late metadata must not block 100")
         };
@@ -4725,7 +5712,7 @@ async fn direct_fabric_revalidates_held_dd_at_rtc_admission() {
         }
         submit_direct_video(&mut pair, &mut path, admitted);
         assert_eq!(pair.received.len(), 1);
-        assert_eq!(pair.received[0].payload.as_ref(), [0xff, 0x00, 100]);
+        assert_eq!(pair.received[0].payload.as_ref(), [0x61, 0x00, 100]);
 
         let at = tx
             .clock
@@ -4787,7 +5774,7 @@ async fn direct_fabric_revalidates_held_dd_at_rtc_admission() {
         submit_direct_video(&mut pair, &mut path, successor);
         assert_eq!(
             pair.received.last().unwrap().payload.as_ref(),
-            [0xff, 0x00, 102]
+            [0x61, 0x00, 102]
         );
     }
 }
@@ -4809,7 +5796,7 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
             true,
             None,
             false,
-            selected,
+            selected.map(VideoOffer::Standard),
             [
                 "127.0.0.1:6000".parse().unwrap(),
                 "127.0.0.1:5000".parse().unwrap(),
@@ -4828,12 +5815,24 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
     publisher.connect(fixture.publisher());
     pair.connect(fixture.receiver());
     let clock_rate = profile.clock_rate();
-    let payload = |sequence: u32| [0xf8, 0xff, sequence.to_le_bytes()[0]];
+    let payload = |sequence: u32| {
+        let byte = sequence.to_le_bytes()[0];
+        if profile == Profile::Av1 && sequence == 104 {
+            return vec![0x10, 0x30, 0x30, byte];
+        }
+        if profile == Profile::Av1 {
+            return vec![
+                0x28, 11, 8, 0, 0, 0, 44, 196, 255, 103, 0, 96, 2, 0x30, 0x10, byte,
+            ];
+        }
+        let header = if profile == Profile::H264 { 0x61 } else { 0xf8 };
+        vec![header, 0xff, byte]
+    };
     let packet = |sequence: u32, timestamp, marker| {
         FabricPacket::new(
             Header {
                 profile,
-                marker,
+                marker: marker || profile == Profile::Av1,
                 position: sequence.into(),
                 timestamp,
             },
@@ -4856,7 +5855,7 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
                     publisher.clock.monotonic.into(),
                     payload(sequence).as_slice(),
                 )
-                .marker(marker),
+                .marker(marker || profile == Profile::Av1),
             );
     };
     send(&mut publisher, 99_u32, 900, false);
@@ -4940,6 +5939,7 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
     .into_iter()
     .enumerate()
     {
+        let marker = marker || profile == Profile::Av1;
         let offer = remote.try_receive().expect("one Fabric publication").packet;
         assert_eq!(offer.position, u64::from(sequence));
         assert_eq!(offer.image.header().marker, marker);
@@ -5025,20 +6025,50 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
     drop(remote);
     assert_eq!(
         fixture.receiver().transport.fabric_primary_progress(mid),
-        Some(502)
+        Some((502, 503, 1))
     );
 
+    // AV1 has an unissued dependent picture. Losing 103 must drop 104
+    // before a fresh entry can use the next unissued client number.
+    let queued_source = if profile == Profile::Av1 {
+        pair.step(fixture.receiver(), None);
+        assert_eq!(
+            fixture.receiver().transport.fabric_primary_progress(mid),
+            Some((502, 503, 0))
+        );
+        let at = pair.clock.monotonic;
+        publish(&previous, 105, origin.wrapping_add(199_000), true, at);
+        drive_publication_at(&mut driver, at).await;
+        fixture.receiver().drain_direct_rtp(at);
+        106
+    } else {
+        105
+    };
     // The old epoch reserves a future timestamp. Revoke the branch after
     // protection and batching, but before the socket sees the datagram.
     pair.stage_receiver_handoff(&mut fixture);
     fixture.queue_receiver_datagrams();
+    let queued_at = pair.clock.monotonic;
+    publish(
+        &previous,
+        queued_source,
+        origin.wrapping_add(199_000),
+        true,
+        queued_at,
+    );
+    drive_publication_at(&mut driver, queued_at).await;
+    fixture.receiver().drain_direct_rtp(queued_at);
+    assert_eq!(
+        fixture.receiver().transport.fabric_primary_progress(mid),
+        Some((502, 504, 2))
+    );
     drop(previous);
     fixture.install_receiver(publication, replacement.source());
     crate::fabric::turn(&mut driver);
     fixture.submit_receiver(|_| panic!("revoked datagram reached the socket"));
     assert_eq!(
         fixture.receiver().transport.fabric_primary_progress(mid),
-        Some(502)
+        Some((502, 504, 0))
     );
     let cut_at = pair.clock.monotonic;
     publish(&replacement, 4, origin.wrapping_add(800), true, cut_at);
@@ -5049,7 +6079,8 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
     }
     assert_eq!(pair.received.len(), 4);
     let cut_packet = &pair.received[3];
-    assert_eq!(cut_packet.header.sequence_number, 506);
+    // 503 and 504 reached protection. The queued 505 did not.
+    assert_eq!(cut_packet.header.sequence_number, 505);
     assert_eq!(cut_packet.payload.as_ref(), payload(4));
     assert!(cut_packet.header.marker);
     let cut_timestamp = u64::from(cut_packet.header.timestamp);
@@ -5068,6 +6099,7 @@ async fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profi
         }
     }
     let probe = &pair.received[4];
+    assert_eq!(probe.header.sequence_number, 506);
     assert_eq!(probe.payload.as_ref(), payload(5));
     assert_eq!(u64::from(probe.header.timestamp), cut_timestamp + 480);
     let new_report = probe.last_sender_info.expect("report after cut");

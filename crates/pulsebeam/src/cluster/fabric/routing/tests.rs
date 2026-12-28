@@ -874,7 +874,7 @@ async fn only_continuing_contributors_drive_one_upstream_picture_command() {
         panic!("{updates:?}")
     };
     assert_eq!((command.publication(), command.need()), (P, Need::Refresh));
-    assert!(command.is_live());
+    assert_eq!(command.selection(), 3);
     ring.apply(
         R,
         subscribe(Selector::new("a".into(), "camera".into(), Some(P)).unwrap()),
@@ -899,13 +899,44 @@ async fn only_continuing_contributors_drive_one_upstream_picture_command() {
     assert!(command.is_live());
     ring.apply(E, Input::Release(VIEWER));
     ring.drain(3);
-    assert!(command.is_live()); // D still uses the same A-R binding.
+    assert_eq!(command.selection(), 1); // D still uses the same A-R binding.
     ring.apply(D, Input::Release(VIEWER));
     ring.drain(4);
     assert!(command.is_live());
     ring.apply(R, Input::Select(ring.viewers[&R], 2));
-    assert!(command.is_live());
+    assert_eq!(command.selection(), 2);
+    ring.apply(R, Input::Select(ring.viewers[&R], 4));
+    let current = ring.output(R);
+    let updates = ring
+        .nodes
+        .get_mut(&R)
+        .unwrap()
+        .submit(Input::Picture(&current, Need::Refresh))
+        .unwrap();
+    let [Output::Picture(fresh)] = updates.0.as_slice() else {
+        panic!("{updates:?}");
+    };
+    // The original suppression interval elapsed before the new request.
+    assert_eq!(fresh.additional(), None);
+    assert!(!command.is_live());
+    ring.apply(R, Input::Select(ring.viewers[&R], 6));
+    let current = ring.output(R);
+    let updates = ring
+        .nodes
+        .get_mut(&R)
+        .unwrap()
+        .submit(Input::Picture(&current, Need::Refresh))
+        .unwrap();
+    let [Output::Picture(extra)] = updates.0.as_slice() else {
+        panic!("{updates:?}");
+    };
+    assert_eq!(extra.additional(), Some(2));
+    assert_eq!(extra.selection(), 2);
+    ring.apply(R, Input::Select(ring.viewers[&R], 4));
+    assert!(!extra.is_live());
+    assert!(fresh.is_live());
     ring.apply(R, Input::Release(VIEWER));
+    assert!(!fresh.is_live());
     assert!(!command.is_live());
 }
 

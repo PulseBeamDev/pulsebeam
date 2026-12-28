@@ -16,6 +16,10 @@ use crate::bitrate::Bitrate;
 use crate::ice_tcp::{Adoption, FlowRoute, TcpFlow, TcpFlowId, TcpInput};
 use crate::media::{ChannelId, KeyframeRequest, Mid, Rid, Ssrc};
 use crate::participant::batcher::{Handoff, UdpWork};
+use crate::rtp::publisher_clock::DeferredReport;
+
+mod pictures;
+pub(super) use pictures::PictureOutput;
 
 pub(crate) const MAX_PENDING_INGRESS: usize = 256;
 const MAX_PENDING_TCP: usize = 8;
@@ -130,7 +134,7 @@ struct Encoding {
     mid: Mid,
     rid: Option<Rid>,
     payload_types: Box<[u8]>,
-    pending_fabric_report: Option<pulsebeam_rtc::SenderReport>,
+    pending_fabric_report: Option<DeferredReport>,
     fabric_claimed: bool,
 }
 pub(crate) struct RtcDriver {
@@ -141,6 +145,7 @@ pub(crate) struct RtcDriver {
     input_observation: Option<InputObservation>,
     pub(super) udp_packets: UdpWork,
     udp_receipt: Option<(u64, pulsebeam_runtime::sync::oneshot::Receiver<bool>)>,
+    tcp_capacity: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>,
     scoped_media: Option<ScopedMedia>,
     tcp_flows: HashMap<(SocketAddr, SocketAddr), TcpFlow>,
     pending_ingress: Inbox,
@@ -169,6 +174,7 @@ impl RtcDriver {
                 input_observation: None,
                 udp_packets: UdpWork::default(),
                 udp_receipt: None,
+                tcp_capacity: None,
                 scoped_media: None,
                 tcp_flows: HashMap::new(),
                 pending_ingress,
@@ -231,25 +237,14 @@ impl RtcDriver {
         }
     }
 
-    pub(crate) fn incoming_layers(&self, mid: Mid) -> Vec<crate::media::SimulcastLayer> {
-        self.sdp
-            .as_ref()
-            .and_then(|sdp| {
-                sdp.inbound_media
-                    .iter()
-                    .find(|info| info.mid.as_ref() == mid.as_str())
-            })
-            .map(|info| {
-                info.rids
-                    .iter()
-                    .filter_map(|rid| {
-                        Rid::new(rid)
-                            .ok()
-                            .map(|rid| crate::media::SimulcastLayer { rid })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+    pub(crate) fn incoming_layers(&self, mid: Mid) -> Option<crate::track::RankedEncodings> {
+        let section = self
+            .sdp
+            .as_ref()?
+            .inbound_media
+            .iter()
+            .find(|info| info.mid.as_ref() == mid.as_str())?;
+        crate::track::RankedEncodings::rids(&section.rids)
     }
 
     #[cfg(test)]
@@ -352,13 +347,44 @@ impl RtcDriver {
     }
 
     #[cfg(test)]
-    pub(super) fn fabric_primary_progress(&self, mid: Mid) -> Option<u64> {
-        self.rtc.rtp_egress_progress(mid.as_str(), None)?.primary
+    pub(super) fn fabric_primary_progress(&self, mid: Mid) -> Option<(u64, u64, usize)> {
+        let progress = self.rtc.rtp_egress_progress(mid.as_str(), None)?;
+        let stats = self.rtc.stats();
+        let sender = stats
+            .senders
+            .iter()
+            .find(|s| s.mid.as_ref() == mid.as_str())?;
+        Some((progress.primary?, progress.issued?, sender.queued_packets))
     }
 
     #[cfg(test)]
     pub(super) fn connection_stats(&self) -> pulsebeam_rtc::ConnectionStats {
         self.rtc.stats().connection
+    }
+
+    pub(super) fn send_tcp(&mut self, local: SocketAddr, remote: SocketAddr, packet: Vec<u8>) {
+        // Deferred replies belong to the original socket, even after EOF.
+        let flow = self.tcp_flow_for(local, remote);
+        self.tcp_capacity = self
+            .with_tcp_writer(local, remote, flow, packet.len(), |writer| {
+                writer.try_send(packet).then(|| writer.wait_if_full())
+            })
+            .flatten()
+            .map(|wait| Box::pin(wait) as _);
+    }
+
+    pub(super) fn poll_tcp_capacity(&mut self, wake: &std::task::Waker) -> bool {
+        if let Some(wait) = &mut self.tcp_capacity {
+            if wait
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(wake))
+                .is_pending()
+            {
+                return false;
+            }
+            self.tcp_capacity = None;
+        }
+        true
     }
 
     pub(super) fn poll_udp_receipt(&mut self, wake: &std::task::Waker) -> bool {
@@ -386,7 +412,10 @@ impl RtcDriver {
         resolved
     }
 
-    pub(super) fn set_sender_report_time(&mut self, clock: &crate::clock::reference::MediaClock) {
+    pub(super) fn set_sender_report_time(
+        &mut self,
+        clock: &mut crate::clock::reference::MediaClock,
+    ) {
         let at = self.rtc_clock.into_std();
         if self.rtc.sender_report_due(at) {
             self.rtc
@@ -459,11 +488,7 @@ impl RtcDriver {
                         }
                     }
                     TransmitTarget::IceTcp { local, remote, .. } => {
-                        // Deferred replies belong to the original socket, even after EOF.
-                        let flow = self.tcp_flow_for(local, remote);
-                        self.with_tcp_writer(local, remote, flow, tx.payload.len(), |writer| {
-                            writer.try_send(tx.payload.into()).then_some(())
-                        });
+                        self.send_tcp(local, remote, tx.payload.into());
                     }
                 }
                 TransportPollOutput::Transmit
@@ -594,6 +619,7 @@ impl RtcDriver {
             }
         }
         self.rtc.update_compiled_rtp(patch)?;
+        self.cancel_stale_handoff();
         self.state.wake();
         Ok(())
     }
@@ -604,6 +630,7 @@ impl RtcDriver {
         active: bool,
     ) -> Result<(), pulsebeam_rtc::RtpConfigurationError> {
         self.rtc.set_rtp_encoding_active(primary, active)?;
+        self.cancel_stale_handoff();
         self.state.wake();
         Ok(())
     }
@@ -709,11 +736,12 @@ impl RtcDriver {
                 fabric_claimed: false,
             });
     }
-    pub(super) fn rtp_receive_binding(
+    pub(super) fn rtp_receive_binding_at(
         &self,
-        primary: u32,
+        group: &pulsebeam_rtc::CompiledRtpBinding,
+        rank: usize,
     ) -> Option<pulsebeam_rtc::RtpReceiveBinding<'_>> {
-        self.rtc.rtp_receive_binding(primary)
+        self.rtc.rtp_receive_binding_at(group, rank)
     }
 
     pub(super) fn sdp_receive_binding(
@@ -744,18 +772,18 @@ impl RtcDriver {
         ))
     }
 
-    pub(super) fn sdp_fabric_send_profile(
+    pub(super) fn direct_rtp_output(
         &self,
         mid: Mid,
-    ) -> Option<pulsebeam_core::fabric::Profile> {
-        let sender = self
-            .sdp
-            .as_ref()?
-            .senders
-            .iter()
-            .find(|sender| sender.mid.as_ref() == mid.as_str())?;
-        crate::control::rtp::packet_profile(sender.codec.profile)
-            .filter(|profile| *profile != pulsebeam_core::fabric::Profile::Opaque)
+        primary: u32,
+        profile: pulsebeam_core::fabric::Profile,
+    ) -> Option<(Mid, u32, pulsebeam_rtc::CodecProfile)> {
+        let codec = self.rtc.rtp_egress_profile(mid.as_str(), Some(primary))?;
+        let matches = crate::control::rtp::packet_profile(codec) == Some(profile)
+            || codec
+                .independent_video(u16::MAX, u16::MAX)
+                .is_some_and(|video| video.profile() == profile);
+        matches.then_some((mid, primary, codec))
     }
 
     pub(super) fn local_rtp_output_form(
@@ -807,10 +835,13 @@ impl RtcDriver {
     }
 
     fn cancel_stale_handoff(&mut self) {
-        self.scoped_media
-            .take_if(|media| !self.rtc.handoff_pending(media.id));
-        self.udp_receipt
-            .take_if(|(id, _)| !self.rtc.handoff_pending(*id));
+        // Only an offer can be withdrawn. Submitted work still owes a receipt.
+        if let Some(media) = self
+            .scoped_media
+            .take_if(|media| !self.rtc.handoff_pending(media.id))
+        {
+            self.resolve_handoff(media.id, false);
+        }
     }
 
     pub(super) fn queue_fabric_rtp(
@@ -832,7 +863,7 @@ impl RtcDriver {
         Ok(())
     }
 
-    pub(super) fn queue_fabric_rtp_entry<'p>(
+    pub(super) fn queue_fabric_rtp_batch<'p>(
         &mut self,
         leg: &mut crate::rtp::fabric_egress::SenderLeg,
         scope: pulsebeam_rtc::MediaScope,
@@ -844,7 +875,7 @@ impl RtcDriver {
                 pulsebeam_rtc::WriteError::WouldBlock,
             ));
         }
-        leg.admit_entry(&mut self.rtc, self.rtc_clock.into(), scope, source, packets)?;
+        leg.admit_batch(&mut self.rtc, self.rtc_clock.into(), scope, source, packets)?;
         self.state.wake();
         Ok(())
     }
@@ -874,11 +905,8 @@ impl RtcDriver {
     pub(super) fn defer_fabric_sender_report(&mut self, report: pulsebeam_rtc::SenderReport) {
         if let Some(encoding) = self.encodings.get_mut(&report.ssrc.into())
             && !encoding.fabric_claimed
-            && encoding
-                .pending_fabric_report
-                .is_none_or(|old| old.arrival < report.arrival)
         {
-            encoding.pending_fabric_report = Some(report);
+            let _ = DeferredReport::record(&mut encoding.pending_fabric_report, report);
         }
     }
 
@@ -886,7 +914,7 @@ impl RtcDriver {
         &mut self,
         ssrc: u32,
         mid: Mid,
-    ) -> Option<pulsebeam_rtc::SenderReport> {
+    ) -> Option<DeferredReport> {
         let encoding = self.encodings.get_mut(&ssrc.into())?;
         if encoding.mid != mid || std::mem::replace(&mut encoding.fabric_claimed, true) {
             return None;
@@ -894,9 +922,17 @@ impl RtcDriver {
         encoding.pending_fabric_report.take()
     }
 
-    pub(crate) fn keyframe_request(&self, ssrc: u32) -> Option<KeyframeRequest> {
+    pub(crate) fn keyframe_request(
+        &self,
+        ssrc: u32,
+        kind: pulsebeam_rtc::PictureRequest,
+    ) -> Option<KeyframeRequest> {
         let mid = Mid::new(self.rtc.rtp_sender_mid(ssrc)?).ok()?;
-        Some(KeyframeRequest { mid, rid: None })
+        Some(KeyframeRequest {
+            kind,
+            mid,
+            rid: None,
+        })
     }
     pub(crate) fn has_pending_ingress(&mut self) -> bool {
         self.pending_ingress.front_mut().is_some()
@@ -931,6 +967,12 @@ impl RtcDriver {
         accepted
     }
 
+    pub(super) fn request_full_intra(&mut self, now: Instant, ssrc: u32) -> bool {
+        let accepted = self.rtc.request_full_intra(now.into_std(), ssrc).is_ok();
+        self.state.wake_if(accepted);
+        accepted
+    }
+
     pub(super) fn request_fabric_refresh(&mut self, ssrc: u32) -> bool {
         let accepted = self.rtc.request_keyframe(ssrc).is_ok();
         self.state.wake_if(accepted);
@@ -938,7 +980,11 @@ impl RtcDriver {
     }
 
     pub(super) fn service_ingress_before_drain(&mut self) {
-        if self.ready() && self.has_pending_ingress() && self.rtc.can_advance_ingress() {
+        if self.ready()
+            && self.tcp_capacity.is_none()
+            && self.has_pending_ingress()
+            && self.rtc.can_advance_ingress()
+        {
             self.receive_pending();
         }
     }
@@ -1063,6 +1109,7 @@ impl RtcDriver {
         self.pending_ingress.close();
         self.input_observation = None;
         self.udp_receipt = None;
+        self.tcp_capacity = None;
         self.udp_packets.discard();
         self.tcp_flows.clear();
         self.rtc.abort();
@@ -1160,7 +1207,13 @@ mod tests {
                 }
             };
             receive_and_drain(&mut transport, NetworkProtocol::IceTcp);
+            // The reply fills the one-slot writer. Only a dequeue can resume output.
+            let (mut wakes, wake) = pulsebeam_runtime::rt::EndpointWake::pair();
+            assert!(!transport.poll_tcp_capacity(&wake));
+            assert!(!wakes.take());
             assert!(original_output.try_recv().is_ok());
+            assert!(wakes.take());
+            assert!(transport.poll_tcp_capacity(&wake));
             let port = adopted.try_recv().unwrap();
             assert!(
                 port.offer(EndpointInput::Tcp(TcpInput::Frame(TcpPacket::fixture(
@@ -1224,6 +1277,129 @@ mod tests {
     }
 
     #[test]
+    fn deferred_reports_cannot_choose_a_clock_by_event_order() {
+        use crate::clock::reference::MediaClock;
+        use crate::rtp::publisher_clock::PublisherClock;
+        use pulsebeam_clock::time::{Binding, ClockRate, DomainId, Generation, GlobalInstant};
+
+        let start = Instant::now();
+        let now = start + Duration::from_secs(1);
+        let mid = Mid::from("audio");
+        let first = pulsebeam_rtc::SenderReport {
+            arrival: now.into(),
+            ssrc: 5,
+            ntp_seconds: u32::MAX - 1,
+            ntp_fraction: 0,
+            rtp_timestamp: 48_000,
+        };
+        let conflict = pulsebeam_rtc::SenderReport {
+            rtp_timestamp: 0,
+            ..first
+        };
+        // The pair spans more than the admission slack. Neither report
+        // may be lost when both arrive before the publication is claimed.
+        let prior = pulsebeam_rtc::SenderReport {
+            arrival: start.into(),
+            ntp_seconds: first.ntp_seconds - 1,
+            rtp_timestamp: 0,
+            ..first
+        };
+        let drift = pulsebeam_rtc::SenderReport {
+            rtp_timestamp: 48_100,
+            ..first
+        };
+        for (reports, aligned) in [
+            ([first, first, first], true),
+            ([first, conflict, first], false),
+            ([conflict, first, conflict], false),
+            ([first, conflict, drift], false),
+            ([prior, first, first], true),
+            ([prior, drift, drift], false),
+        ] {
+            for split in 0..=reports.len() {
+                let (mut transport, _) = RtcDriver::new(
+                    std::task::Waker::noop().clone(),
+                    crate::control::application_only_test_connection().into(),
+                    start,
+                    #[cfg(feature = "sim")]
+                    tracing::Span::none(),
+                );
+                transport.register_encoding(pulsebeam_rtc::EncodingInfo {
+                    mid: mid.as_str().into(),
+                    ssrc: first.ssrc,
+                    kind: MediaKind::Audio,
+                    rid: None,
+                    payloads: Box::new([pulsebeam_rtc::RtpPayloadInfo {
+                        payload_type: 111,
+                        clock_rate: 48_000,
+                    }]),
+                });
+                for report in &reports[..split] {
+                    transport.defer_fabric_sender_report(*report);
+                }
+                let claim = if split == 0 { start } else { now };
+                let reference = MediaClock::fixture(
+                    start,
+                    GlobalInstant::from_nanos(2_085_978_493_000_000_000),
+                )
+                .now(claim)
+                .unwrap();
+                let mut clock = PublisherClock::admit(
+                    Binding {
+                        domain: DomainId(1),
+                        generation: Generation(0),
+                    },
+                    first.ssrc,
+                    ClockRate::OPUS,
+                    claim,
+                    &reference,
+                    transport.claim_fabric_sender_report(first.ssrc, mid),
+                )
+                .unwrap();
+                for report in &reports[split..] {
+                    let _ = clock.report(*report, now);
+                }
+                let initial = clock.assign_sample(0, 48_000, now, now);
+                assert_eq!(
+                    initial.timing_at(&clock, now).unwrap().source.is_some(),
+                    aligned,
+                    "{split} reports before claim: {reports:?}"
+                );
+                assert_eq!(clock.report(first, now), Err(pulsebeam_clock::Error::Stale));
+                if !aligned && reports[0].arrival == reports[1].arrival {
+                    let retry = now + Duration::from_millis(1);
+                    for report in reports {
+                        let copy = pulsebeam_rtc::SenderReport {
+                            arrival: retry.into(),
+                            ..report
+                        };
+                        assert_eq!(
+                            clock.report(copy, retry),
+                            Err(pulsebeam_clock::Error::Stale)
+                        );
+                    }
+                }
+
+                let later = now + std::time::Duration::from_secs(1);
+                clock
+                    .report(
+                        pulsebeam_rtc::SenderReport {
+                            arrival: later.into(),
+                            ntp_seconds: u32::MAX,
+                            rtp_timestamp: 96_000,
+                            ..first
+                        },
+                        later,
+                    )
+                    .unwrap();
+                let renewed = clock.assign_sample(0, 96_000, later, later);
+                assert!(renewed.timing_at(&clock, later).unwrap().source.is_some());
+                assert_eq!(renewed.timestamp.wrapping_sub(initial.timestamp), 48_000);
+            }
+        }
+    }
+
+    #[test]
     fn ingress_uses_accepted_encoding_formats_not_bootstrap_media() {
         let accepted = crate::control::application_only_test_connection();
         let (mut transport, _) = RtcDriver::new(
@@ -1268,7 +1444,10 @@ mod tests {
             transport.claim_fabric_sender_report(0, Mid::from("other")),
             None
         );
-        assert_eq!(transport.claim_fabric_sender_report(0, mid), Some(report));
+        assert_eq!(
+            transport.claim_fabric_sender_report(0, mid),
+            Some(DeferredReport::new(report))
+        );
         transport.defer_fabric_sender_report(report);
         assert_eq!(transport.claim_fabric_sender_report(0, mid), None);
         let mut header = pulsebeam_rtc::RtpHeader {
@@ -1303,8 +1482,11 @@ mod tests {
         assert!(transport.accepts_primary(&header, mid, None));
         transport.defer_fabric_sender_report(pulsebeam_rtc::SenderReport { ssrc: 2, ..report });
         assert_eq!(
-            transport.claim_fabric_sender_report(2, mid).unwrap().ssrc,
-            2
+            transport.claim_fabric_sender_report(2, mid),
+            Some(DeferredReport::new(pulsebeam_rtc::SenderReport {
+                ssrc: 2,
+                ..report
+            }))
         );
     }
 

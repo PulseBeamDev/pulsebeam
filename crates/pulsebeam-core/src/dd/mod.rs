@@ -3,6 +3,7 @@ pub mod evidence;
 pub mod fixed;
 pub mod model;
 pub mod output;
+pub mod publication;
 pub mod read;
 pub mod write;
 

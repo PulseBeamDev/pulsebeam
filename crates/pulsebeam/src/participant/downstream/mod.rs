@@ -9,6 +9,7 @@ use crate::media::{Mid, Rid};
 use crate::participant::downstream::video::START_BANDWIDTH;
 use crate::track::Track;
 use pulsebeam_runtime::time::Instant;
+pub(crate) use video::PictureSelection;
 pub use video::{DownstreamVideo, VideoOutput};
 
 #[derive(Clone)]

@@ -86,6 +86,76 @@ fn negotiated_capture_time_preserves_signed_offset_and_absence() {
 }
 
 #[test]
+fn rejected_whole_descriptor_never_retries_without_metadata_or_advances_the_timeline() {
+    let mut context = pulsebeam_core::dd::evidence::SourceContext::default();
+    let entry = context
+        .observe(10, Some(&[0x80, 0, 42, 0x80, 0, 0xe0]))
+        .unwrap()
+        .unwrap();
+    let tail = context.observe(11, Some(&[0x40, 0, 42])).unwrap().unwrap();
+    let at = std::time::Instant::now();
+    let scope = MediaScope::new(std::num::NonZeroU128::MIN);
+    let mut projection = Projection::new(timeline::Timeline::new(500, 1500, 90_000, 128).unwrap());
+    projection.enable_descriptors(77);
+    let evidence = |position, dd| OutputEvidence {
+        mode: Mode::Whole,
+        entry: false,
+        reset_after: None,
+        dd: Some((42, dd)),
+        output_position: position,
+        marker: position == 11,
+    };
+    let mut offered = Vec::new();
+    let result = projection.admit(
+        at,
+        scope,
+        timeline::Progress::Sctp,
+        100,
+        &evidence(10, entry.clone()),
+        |layout| {
+            offered.push((layout.output.sequence, layout.dd.unwrap().to_vec()));
+            Err(pulsebeam_rtc::WriteError::RtpTooLarge)
+        },
+    );
+    assert_eq!(
+        result,
+        Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::RtpTooLarge))
+    );
+    assert_eq!(offered.len(), 1);
+    assert!(!projection.active(scope));
+    assert_eq!(
+        projection.admit(
+            at,
+            scope,
+            timeline::Progress::Sctp,
+            100,
+            &evidence(11, tail),
+            |_| panic!("unmapped tail")
+        ),
+        Err(AdmissionError::DependencyDescriptor(
+            output::Rejected::Bootstrap
+        ))
+    );
+    projection
+        .admit(
+            at,
+            scope,
+            timeline::Progress::Sctp,
+            100,
+            &evidence(10, entry),
+            |layout| {
+                assert_eq!(
+                    offered[0],
+                    (layout.output.sequence, layout.dd.unwrap().to_vec())
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(projection.active(scope));
+}
+
+#[test]
 fn rewritten_dependency_descriptor_must_fit_the_negotiated_form() {
     let mappings = [Mapping {
         id: 14,

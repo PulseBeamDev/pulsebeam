@@ -12,6 +12,8 @@ pub enum DdReadError {
     TooLong(usize),
     #[error("no template structure received yet")]
     NoStructure,
+    #[error("descriptor conflicts with the publication target count or template assignment")]
+    ConflictingStructure,
     #[error("unknown template id {0}")]
     UnknownTemplateId(u8),
     #[error("too many templates")]
@@ -67,6 +69,13 @@ impl DependencyDescriptorReader {
 
     pub fn active_decode_targets(&self) -> u32 {
         self.active_decode_targets
+    }
+
+    pub(super) fn retained(structure: &TemplateDependencyStructure) -> Self {
+        Self {
+            structure: Some(Box::new(structure.clone())),
+            active_decode_targets: 0,
+        }
     }
 
     pub fn reset(&mut self) {

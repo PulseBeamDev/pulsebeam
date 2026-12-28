@@ -3,6 +3,13 @@
 use pulsebeam_core::fabric::OwnedPacket;
 use pulsebeam_core::fabric::{ExtensionKind, Profile};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Selection {
+    Whole,
+    Described,
+    Independent,
+}
+
 /// Fixed at source installation. `extensions` describes the full possible
 /// emission set even when a particular packet carries none of those hints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,7 +17,9 @@ pub struct Emission {
     profile: Profile,
     mask: u16,
     minimum_revision: u8,
-    selectable: bool,
+    selection: Selection,
+    pub(super) admission_clock: bool,
+    pub(super) ordered: bool,
     pub(crate) peer_refresh: bool,
     pub(crate) clock_rate: u32,
     pub(crate) service: pulsebeam_core::fabric::PacketService,
@@ -28,7 +37,9 @@ impl Emission {
         portable_bytes: None,
         mask: 0,
         minimum_revision: 0,
-        selectable: false,
+        selection: Selection::Whole,
+        admission_clock: false,
+        ordered: false,
         peer_refresh: false,
     };
 
@@ -51,9 +62,32 @@ impl Emission {
             service: profile.default_service(),
             require_capture_time: false,
             portable_bytes: None,
-            selectable: matches!(profile, Profile::H264 | Profile::Vp8 | Profile::Vp9)
-                && mask & bit(ExtensionKind::DependencyDescriptor) != 0,
+            admission_clock: false,
+            ordered: false,
+            selection: if matches!(profile, Profile::H264 | Profile::Vp8 | Profile::Vp9)
+                && mask & bit(ExtensionKind::DependencyDescriptor) != 0
+            {
+                Selection::Described
+            } else {
+                Selection::Whole
+            },
         })
+    }
+
+    pub(super) fn pictures(profile: Profile) -> Option<Self> {
+        match profile {
+            Profile::H264Independent | Profile::Vp8 | Profile::Vp9 | Profile::Av1Independent => {
+                let mut emission = Self::new(profile, &[ExtensionKind::DependencyDescriptor])?;
+                emission.selection = Selection::Independent;
+                emission.peer_refresh = true;
+                Some(emission)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn independent_pictures(self) -> bool {
+        self.selection == Selection::Independent
     }
 
     pub(crate) fn opaque(facts: pulsebeam_proto::state::DataTrack) -> Option<Self> {
@@ -71,7 +105,12 @@ impl Emission {
             extensions.push(ExtensionKind::AbsoluteCaptureTime);
         }
         let mut emission = Self::new(Profile::Opaque, &extensions)?;
-        emission.selectable = facts.require_descriptor;
+        if facts.require_descriptor {
+            emission.selection = Selection::Described;
+        }
+        emission.admission_clock = crate::rtp::publisher_clock::DatagramClock::applies(facts);
+        emission.ordered =
+            facts.topic_delivery == Some(pulsebeam_proto::state::DataDelivery::Ordered.into());
         emission.peer_refresh = facts.refreshable;
         emission.clock_rate = facts.clock_rate;
         emission.require_capture_time = facts.require_capture_time;
@@ -106,7 +145,7 @@ impl Emission {
     }
 
     pub(crate) fn carries_video_dd(self) -> bool {
-        self.selectable
+        self.selection != Selection::Whole
             || (self.profile == Profile::Av1 && self.includes(ExtensionKind::DependencyDescriptor))
     }
 
@@ -114,16 +153,22 @@ impl Emission {
         if self.profile != Profile::Av1 || !self.carries_video_dd() {
             return None;
         }
-        self.selectable = true;
+        self.selection = Selection::Described;
         Some(self)
     }
 
     pub(crate) fn selects_dd_encoding(self) -> bool {
-        self.selectable
+        self.selection == Selection::Described
     }
 
     pub(crate) fn spatial_targets(self) -> bool {
-        self.selectable && matches!(self.profile, Profile::Vp9 | Profile::Av1 | Profile::Opaque)
+        self.selects_dd_encoding()
+            && matches!(self.profile, Profile::Vp9 | Profile::Av1 | Profile::Opaque)
+    }
+
+    /// Fixed rows have stable indices without a measured spatial ladder.
+    pub(crate) fn projects_targets(self) -> bool {
+        self.independent_pictures() || self.selects_dd_encoding()
     }
 
     pub(crate) fn supports_wan_rtp(self) -> bool {
@@ -153,7 +198,8 @@ impl Emission {
             }
         }
         self.check_packet(
-            self.profile == Profile::Opaque && self.selectable,
+            self.profile == Profile::Opaque && self.selects_dd_encoding()
+                || self.independent_pictures(),
             packet.payload().len(),
             descriptor,
             capture,

@@ -165,6 +165,54 @@ pub(crate) fn select(
     Ok((ProfileTable::new(profiles)?, rtc))
 }
 
+#[test]
+fn h264_levels_are_selected_independently_in_each_direction() {
+    use pulsebeam_proto::native_lite::DirectionCapabilities;
+
+    let offer = |level: u32| {
+        let mut codec = super::video_capability("video/h264", CCFB, []);
+        codec.format = Some(wire::CodecFormat::from(wire::codec_format::Codec::H264(
+            wire::H264Parameters {
+                profile_level_id: Some(0x42e000 | level),
+                level_asymmetry_allowed: Some(true),
+            },
+        )));
+        DirectionCapabilities {
+            rtp: wire::RtpCapabilities {
+                codecs: vec![codec],
+                header_extensions: vec![wire::RtpHeaderExtensionType::RtpHeaderExtensionMid.into()],
+                rtcp_modes: vec![wire::RtcpMode::ReducedSize.into()],
+            },
+            extension_forms: vec![ExtensionForm::Mixed],
+            opaque: vec![],
+        }
+    };
+    for (send, receive) in [(40, 31), (31, 40), (41, 31)] {
+        let capabilities = DirectionalCapabilities {
+            client_to_edge: offer(send),
+            edge_to_client: offer(receive),
+        };
+        let (profiles, rtc) = select(&capabilities).unwrap();
+        pulsebeam_rtc::RtpBindingCompiler::new(rtc).unwrap();
+        for (direction, level) in [
+            (Direction::ClientToEdge, send),
+            (Direction::EdgeToClient, receive),
+        ] {
+            let mut selected = profiles.for_direction(direction);
+            if level != 41 {
+                let profile = selected.next().unwrap();
+                let expected = capabilities.get(direction).rtp.codecs[0]
+                    .format
+                    .clone()
+                    .unwrap();
+                assert_eq!(profile.format, PayloadFormat::Media { codec: expected });
+                assert!(profile.rtx_payload_type.is_some());
+            }
+            assert!(selected.next().is_none());
+        }
+    }
+}
+
 pub(crate) fn media_capabilities(table: &ProfileTable) -> wire::RtpCapabilities {
     let mut codecs: Vec<wire::RtpCodecCapability> = Vec::new();
     let mut header_extensions = std::collections::BTreeSet::new();

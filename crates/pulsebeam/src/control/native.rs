@@ -267,8 +267,14 @@ pub(crate) struct DataPublication {
     pub(crate) enabled: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PublicationProfile {
+    Packets(pulsebeam_core::fabric::Profile),
+    Pictures(pulsebeam_core::fabric::Profile),
+}
+
 pub(crate) struct RtpPublication {
-    pub(crate) profile: pulsebeam_core::fabric::Profile,
+    pub(crate) profile: PublicationProfile,
     pub(crate) track_id: TrackId,
     pub(crate) kind: TrackKind,
     pub(crate) binding: CompiledRtpBinding,

@@ -13,6 +13,7 @@ pub(super) struct Transit {
     excess: Option<Duration>,
     phase: ImportWindow,
     since: Option<Instant>,
+    priced_since: Option<Instant>,
 }
 
 impl Transit {
@@ -40,10 +41,20 @@ impl Transit {
     fn picture(&mut self, now: Instant, timestamp: u32, priced: bool) {
         let since = *self.since.get_or_insert(now);
         let age = now.saturating_duration_since(since);
+        let ready = priced
+            && now.saturating_duration_since(*self.priced_since.get_or_insert(now))
+                >= Duration::from_millis(500);
+        if !priced {
+            self.priced_since = None;
+        }
         match self.phase {
-            // Leave room for the next allocator pass and its entry picture.
+            // A pruned gap can hide activity. Leave the allocator half a
+            // second after pricing the recovered epoch, capped at two windows.
             ImportWindow::Acquire
-                if age >= FABRIC_SAMPLE_WINDOW.saturating_add(Duration::from_millis(500)) =>
+                if age >= FABRIC_SAMPLE_WINDOW.saturating_mul(2)
+                    || ready
+                        && age
+                            >= FABRIC_SAMPLE_WINDOW.saturating_add(Duration::from_millis(500)) =>
             {
                 self.phase = ImportWindow::Normal;
                 self.since = Some(now);
@@ -56,6 +67,7 @@ impl Transit {
                     && age >= FABRIC_SAMPLE_WINDOW.saturating_mul(3) =>
             {
                 self.phase = ImportWindow::Acquire;
+                self.priced_since = None;
                 self.since = Some(now);
                 self.reset(now, timestamp);
                 return;
@@ -124,10 +136,35 @@ mod tests {
         };
         use ImportWindow::{Acquire, Normal};
         assert_eq!(picture(0, false), Acquire);
+        assert_eq!(picture(1500, true), Acquire);
         assert_eq!(picture(2000, true), Normal);
         assert_eq!(picture(6499, false), Normal);
         assert_eq!(picture(6500, true), Normal);
         assert_eq!(picture(6501, false), Acquire);
+    }
+
+    #[test]
+    fn delayed_pricing_leaves_one_bounded_acquisition_interval() {
+        use ImportWindow::{Acquire, Normal};
+        for available in [Some(1900), None] {
+            let mut path = Transit::default();
+            let start = Instant::now();
+            let mut sample = |ms: u32| {
+                path.observe(
+                    start.checked_add(Duration::from_millis(ms.into())).unwrap(),
+                    ms.into(),
+                    ms * 90,
+                    1000,
+                    available.is_some_and(|first| ms >= first),
+                )
+            };
+            assert_eq!(sample(0), Acquire);
+            assert_eq!(sample(1900), Acquire);
+            assert_eq!(sample(2000), Acquire);
+            let end = if available.is_some() { 2400 } else { 3000 };
+            assert_eq!(sample(end - 1), Acquire);
+            assert_eq!(sample(end), Normal);
+        }
     }
 
     #[test]

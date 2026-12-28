@@ -11,7 +11,7 @@ thread_local! {
 
 type Edge = (SocketAddr, SocketAddr);
 
-pub(crate) fn original_position(wire: &[u8]) -> Option<u64> {
+pub fn original_position(wire: &[u8]) -> Option<u64> {
     let packet = pulsebeam_core::packet::RtpPacket::parse(wire).ok()?;
     let id = packet
         .extensions()
@@ -46,6 +46,7 @@ pub struct Report {
     pub late_original_offers: Option<usize>,
     pub dd_cursor_before_first_offer: Option<u64>,
     pub rtc_enqueues: usize,
+    pub successor_before_repair: Option<u32>,
 }
 
 impl Report {
@@ -66,6 +67,7 @@ impl Report {
             late_original_offers: None,
             dd_cursor_before_first_offer: None,
             rtc_enqueues: 0,
+            successor_before_repair: None,
         }
     }
 }
@@ -74,12 +76,15 @@ struct Fault {
     profile: Profile,
     edge: Edge,
     after: Option<u64>,
+    interior: bool,
+    previous: Option<(NonZeroU32, u32, u64)>,
     lost: Option<Lost>,
     target: Option<Target>,
 }
 
 struct Target {
     receiver: Option<SessionKey>,
+    successor: Option<(SessionKey, u64, u32)>,
     held: Option<Vec<u8>>,
     primary_index: u64,
     repaired: Option<OwnedPacket>,
@@ -87,23 +92,29 @@ struct Target {
 }
 
 pub fn arm(from: SocketAddr, to: SocketAddr, after: Option<u64>) {
-    arm_media((from, to), Profile::Opus, after);
+    arm_media((from, to), Profile::Opus, after, false);
 }
 
 pub fn arm_h264(edge: Edge) {
-    arm_media(edge, Profile::H264, None);
+    arm_media(edge, Profile::H264, None, false);
 }
 
 pub fn arm_av1(edge: Edge) {
-    arm_media(edge, Profile::Av1, None);
+    arm_media(edge, Profile::Av1, None, false);
 }
 
-fn arm_media(edge: Edge, profile: Profile, after: Option<u64>) {
+pub fn arm_av1_interior(edge: Edge) {
+    arm_media(edge, Profile::Av1, None, true);
+}
+
+fn arm_media(edge: Edge, profile: Profile, after: Option<u64>, interior: bool) {
     PROBE.with_borrow_mut(|probe| {
         *probe = Some(Fault {
             profile,
             edge,
             after,
+            interior,
+            previous: None,
             lost: None,
             target: None,
         });
@@ -169,8 +180,21 @@ pub(crate) fn hold_primary(edge: Edge, bytes: &[u8], index: u64) -> bool {
             && probe.target.is_none()
             && probe.after.is_none_or(|after| position > after)
         {
+            if probe.interior {
+                let previous = probe.previous.replace((ssrc, packet.timestamp(), position));
+                if packet.marker()
+                    || !previous.is_some_and(|(stream, time, n)| {
+                        stream == ssrc
+                            && time == packet.timestamp()
+                            && n.checked_add(1) == Some(position)
+                    })
+                {
+                    return false;
+                }
+            }
             probe.target = Some(Target {
                 receiver: None,
+                successor: None,
                 held: Some(bytes.to_vec()),
                 primary_index: index,
                 repaired: None,
@@ -238,13 +262,23 @@ pub(crate) fn arrival(
             .as_mut()
             .filter(|p| p.edge == edge && p.profile == original.profile)
             .and_then(|p| p.target.as_mut())
-            .filter(|t| t.report.position == original.position.get())
         else {
             return;
         };
         let Some(ssrc) = NonZeroU32::new(ssrc) else {
             return;
         };
+        let position = original.position.get();
+        if target.report.position != position {
+            if ssrc == target.report.live
+                && position > target.report.position
+                && original.timestamp != target.report.live_wire_timestamp
+                && target.report.opened_repair.is_none()
+            {
+                target.successor = Some((key, position, original.timestamp));
+            }
+            return;
+        }
         assert_eq!(*target.receiver.get_or_insert(key), key);
         let [.., hi, lo] = target.primary_index.to_be_bytes();
         let primary_sequence = u16::from_be_bytes([hi, lo]);
@@ -268,14 +302,21 @@ pub(crate) fn arrival(
 
 pub(crate) fn admission(key: SessionKey, ssrc: u32, position: u64, admitted: bool) {
     PROBE.with_borrow_mut(|probe| {
-        let Some(target) = probe
-            .as_mut()
-            .and_then(|p| p.target.as_mut())
-            .filter(|t| t.receiver == Some(key) && t.report.position == position)
-        else {
+        let Some(target) = probe.as_mut().and_then(|p| p.target.as_mut()) else {
             return;
         };
         let report = &mut target.report;
+        if report.position != position || target.receiver != Some(key) {
+            if admitted
+                && report.live.get() == ssrc
+                && report.opened_repair.is_none()
+                && let Some((session, n, timestamp)) = target.successor
+                && (session, n) == (key, position)
+            {
+                report.successor_before_repair.get_or_insert(timestamp);
+            }
+            return;
+        }
         if report
             .opened_repair
             .is_some_and(|(alias, _)| alias.get() == ssrc)

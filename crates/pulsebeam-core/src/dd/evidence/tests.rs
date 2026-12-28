@@ -23,7 +23,7 @@ fn reused_templates_after_a_gap_need_new_context() {
             .unwrap()
             .unwrap()
             .active_targets,
-        1
+        Some(1)
     );
     let missing_structure = encode(&mut writer, &keyframe(&newer));
     let ambiguous = encode(&mut writer, &delta(&newer, 0, 1));
@@ -32,7 +32,7 @@ fn reused_templates_after_a_gap_need_new_context() {
         .observe(110, Some(&missing_structure))
         .unwrap()
         .unwrap();
-    assert_eq!(late.active_targets, 7);
+    assert_eq!(late.active_targets, Some(7));
     assert!(source.observe(112, Some(&ambiguous)).unwrap().is_none());
     assert_eq!(
         source
@@ -40,7 +40,7 @@ fn reused_templates_after_a_gap_need_new_context() {
             .unwrap()
             .unwrap()
             .active_targets,
-        7
+        Some(7)
     );
 
     let mut update = delta(&newer, 0, 2);
@@ -52,7 +52,7 @@ fn reused_templates_after_a_gap_need_new_context() {
             .unwrap()
             .unwrap()
             .active_targets,
-        3
+        Some(3)
     );
     assert_eq!(
         source
@@ -60,7 +60,7 @@ fn reused_templates_after_a_gap_need_new_context() {
             .unwrap()
             .unwrap()
             .active_targets,
-        3
+        Some(3)
     );
     assert!(source.observe(116, None).unwrap().is_none());
     assert!(source.observe(117, Some(&ambiguous)).unwrap().is_none());
@@ -114,21 +114,154 @@ fn normalized_reannouncement_does_not_fill_a_pruned_interval() {
     let mut structure = structure_minimal();
     let repeated = encode(&mut writer, &keyframe(&structure));
     let mut source = SourceContext::default();
+    let mut assignments = crate::dd::publication::Structures::default();
     for n in [100, 103] {
         let dd = source
-            .observe_normalized(n, Some(&repeated))
+            .observe_normalized(n, Some(&repeated), 1, &mut assignments)
             .unwrap()
             .unwrap();
         assert_eq!((dd.structure_sequence, dd.structure_origin), (n, 100));
     }
     assert!(source.qualify(102, Some(&[0, 0, 1])).unwrap().is_none());
+    let mut continuation = delta(&structure, 0, 1);
+    continuation.fields.set_custom_dtis(true);
+    let raw = encode(&mut writer, &continuation);
+    let retained = source
+        .observe_normalized(105, Some(&raw), 1, &mut assignments)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.active_targets, None);
+    assert_eq!(
+        (retained.structure_sequence, retained.structure_origin),
+        (103, 100)
+    );
     structure.template_id_offset = 4;
     let changed = encode(&mut writer, &keyframe(&structure));
     let dd = source
-        .observe_normalized(106, Some(&changed))
+        .observe_normalized(106, Some(&changed), 1, &mut assignments)
         .unwrap()
         .unwrap();
     assert_eq!(dd.structure_origin, 106);
+}
+
+#[test]
+fn imported_paths_share_reservations_but_never_inherit_another_paths_active_mask() {
+    let mut writer = DependencyDescriptorWriter::new();
+    let mut full = SourceContext::default();
+    let mut other = SourceContext::default();
+    let mut assigned = crate::dd::publication::Structures::default();
+    let mut s = structure_l1t3();
+    s.template_id_offset = 63;
+    let mut entry = keyframe(&s);
+    entry.active_decode_targets = Some(1);
+    let raw = encode(&mut writer, &entry);
+    assert_eq!(
+        full.observe_normalized(100, Some(&raw), 3, &mut assigned)
+            .unwrap()
+            .unwrap()
+            .active_targets,
+        Some(1)
+    );
+    let simple = encode(&mut writer, &delta(&s, 2, 1));
+    assert!(matches!(
+        other.observe_normalized(101, Some(&simple), 3, &mut assigned),
+        Err(DdReadError::NoStructure)
+    ));
+    assert!(matches!(
+        full.observe_normalized(101, Some(&simple), 2, &mut assigned),
+        Err(DdReadError::ConflictingStructure)
+    ));
+    let mut ordinary = delta(&s, 2, 2);
+    ordinary.fields.set_custom_dtis(true);
+    let explicit = encode(&mut writer, &ordinary);
+    let gap = other
+        .observe_normalized(103, Some(&explicit), 3, &mut assigned)
+        .unwrap()
+        .unwrap();
+    assert_eq!(gap.active_targets, None);
+    let activity = |source: &mut SourceContext,
+                    assigned: &mut crate::dd::publication::Structures,
+                    n,
+                    raw: &[u8]| {
+        source
+            .observe_normalized(n, Some(raw), 3, assigned)
+            .unwrap()
+            .unwrap()
+            .active_targets
+    };
+    assert_eq!(activity(&mut other, &mut assigned, 104, &explicit), None);
+    ordinary.active_decode_targets = Some(0);
+    let pause = encode(&mut writer, &ordinary);
+    assert_eq!(activity(&mut other, &mut assigned, 105, &pause), Some(0));
+    assert_eq!(activity(&mut other, &mut assigned, 106, &explicit), Some(0));
+    assert_eq!(activity(&mut other, &mut assigned, 104, &explicit), None);
+    ordinary.active_decode_targets = Some(3);
+    let resume = encode(&mut writer, &ordinary);
+    assert_eq!(activity(&mut other, &mut assigned, 107, &resume), Some(3));
+    assert_eq!(activity(&mut other, &mut assigned, 108, &explicit), Some(3));
+
+    ordinary.fields.set_custom_dtis(false);
+    ordinary.active_decode_targets = Some(0);
+    let compact_pause = encode(&mut writer, &ordinary);
+    assert_eq!(
+        activity(&mut other, &mut assigned, 110, &compact_pause),
+        Some(0)
+    );
+    ordinary.active_decode_targets = Some(1);
+    let delayed = encode(&mut writer, &ordinary);
+    assert_eq!(activity(&mut other, &mut assigned, 109, &delayed), Some(1));
+    assert_eq!(activity(&mut other, &mut assigned, 111, &explicit), Some(0));
+    assert_eq!(gap.structure_origin, 100);
+    assert_eq!(
+        gap.descriptor.frame_dependencies,
+        ordinary.frame_dependencies
+    );
+    assert!(matches!(
+        other.observe_normalized(99, Some(&explicit), 3, &mut assigned),
+        Err(DdReadError::NoStructure)
+    ));
+    let mut other = SourceContext::default();
+    let mut conflict = s.clone();
+    conflict.templates[2].frame_diffs[0] = 4;
+    let bad = encode(&mut writer, &keyframe(&conflict));
+    assert!(matches!(
+        other.observe_normalized(102, Some(&bad), 3, &mut assigned),
+        Err(DdReadError::ConflictingStructure)
+    ));
+    let recovered = encode(&mut writer, &keyframe(&s));
+    assert_eq!(
+        other
+            .observe_normalized(103, Some(&recovered), 3, &mut assigned)
+            .unwrap()
+            .unwrap()
+            .active_targets,
+        Some(7)
+    );
+    let qualified = full
+        .observe_normalized(101, Some(&simple), 3, &mut assigned)
+        .unwrap()
+        .unwrap();
+    assert_eq!(qualified.active_targets, Some(1));
+    assert_eq!(
+        qualified
+            .descriptor
+            .frame_dependencies
+            .frame_diffs
+            .as_slice(),
+        &[1]
+    );
+    assert!(matches!(
+        other.observe_normalized(102, Some(&bad), 3, &mut assigned),
+        Err(DdReadError::ConflictingStructure)
+    ));
+    assert_eq!(
+        other
+            .observe_normalized(104, Some(&simple), 3, &mut assigned)
+            .unwrap()
+            .unwrap()
+            .active_targets,
+        Some(7)
+    );
 }
 
 #[test]
@@ -173,7 +306,7 @@ fn late_packets_read_their_original_mask_without_rolling_back_current_context() 
             .unwrap()
             .unwrap()
             .active_targets,
-        7
+        Some(7)
     );
     assert_eq!(
         source
@@ -181,7 +314,7 @@ fn late_packets_read_their_original_mask_without_rolling_back_current_context() 
             .unwrap()
             .unwrap()
             .active_targets,
-        1
+        Some(1)
     );
     source.observe(4117, None).unwrap();
     assert!(source.observe(21, Some(&plain)).unwrap().is_none());
@@ -196,7 +329,7 @@ fn frame_conflict_is_sticky_and_history_is_bounded_across_wrap() {
     descriptor.end_of_frame = false;
     let mut evidence = Qualified {
         descriptor,
-        active_targets: 1,
+        active_targets: Some(1),
         structure_sequence: 0,
         structure_origin: 0,
         target_chains: structure.decode_target_protected_by,
@@ -241,7 +374,7 @@ fn filtered_entry_refusal_and_suspension_fence_are_transactional() {
     let structure = structure_l1t3();
     let mut evidence = Qualified {
         descriptor: delta(&structure, 0, 0),
-        active_targets: 7,
+        active_targets: Some(7),
         structure_sequence: 0,
         structure_origin: 0,
         target_chains: structure.decode_target_protected_by,
@@ -282,7 +415,7 @@ fn filtered_entry_refusal_and_suspension_fence_are_transactional() {
     evidence.descriptor.frame_number = 1;
     evidence.descriptor.frame_dependencies.dtis[0] = DecodeTargetIndication::NotPresent;
     assert_eq!(offer(&mut branch, 102, &evidence, never), Decision::Omitted);
-    evidence.active_targets = 6;
+    evidence.active_targets = Some(6);
     assert_eq!(
         offer(&mut branch, 103, &evidence, never),
         Decision::Suspended
@@ -290,7 +423,7 @@ fn filtered_entry_refusal_and_suspension_fence_are_transactional() {
     assert_eq!(offer(&mut branch, 102, &evidence, never), Decision::Fenced);
     evidence.descriptor.frame_number = 2;
     evidence.descriptor.frame_dependencies.dtis[0] = DecodeTargetIndication::Required;
-    evidence.active_targets = 7;
+    evidence.active_targets = Some(7);
     assert_eq!(
         offer(&mut branch, 104, &evidence, |_| true),
         Decision::Entered

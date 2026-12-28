@@ -14,7 +14,7 @@ use crate::entity::PublicationKey;
 use crate::entity::{TrackId, TrackKind};
 #[cfg(test)]
 use crate::media::Mid;
-use crate::media::{Rid, SimulcastLayer, Ssrc};
+use crate::media::{Rid, Ssrc};
 use crate::rtp::monitor::{StreamFacts, StreamMonitor, StreamStats};
 pub use pulsebeam_core::simulcast::LayerQuality;
 use pulsebeam_runtime::time::Instant;
@@ -55,7 +55,7 @@ pub type StreamId = (PublicationKey, SourceEncoding);
 
 /// Leading-edge debounce interval for keyframe requests forwarded upstream.
 pub const KEYFRAME_DEBOUNCE: Duration = Duration::from_millis(500);
-pub const MAX_SIMULCAST_LAYERS: usize = 3;
+pub const MAX_SIMULCAST_LAYERS: usize = LayerQuality::RANKS.len();
 
 #[derive(Eq, PartialEq, Hash, Clone)]
 pub struct TrackMeta {
@@ -81,7 +81,6 @@ impl std::fmt::Debug for TrackMeta {
 pub struct UpstreamTrackLayer {
     pub rid: Option<Rid>,
     pub encoding: SourceEncoding,
-    pub quality: LayerQuality,
     vla_index: Option<u8>,
     pub monitor: StreamMonitor,
 }
@@ -543,6 +542,23 @@ impl VideoStats {
         Self(Arc::new(ArcSwap::from_pointee(snapshot)))
     }
 
+    // A paused primary still owns its rank. Do not offer it to the
+    // allocator before the first measured snapshot replaces the seed.
+    pub(crate) fn seed_paused(&self, paused: impl Iterator<Item = SourceEncoding>) {
+        let mut snapshot = self.0.load_full();
+        for encoding in paused {
+            if let Some((_, stats)) = Arc::make_mut(&mut snapshot)
+                .layers
+                .iter_mut()
+                .find(|(layer, _)| *layer == encoding)
+            {
+                stats.inactive = true;
+                stats.healthy = false;
+            }
+        }
+        self.0.store(snapshot);
+    }
+
     fn update(&self, monitor: &TrackMonitor) {
         let previous = self.0.load_full();
         let mut snapshot = monitor.snapshot();
@@ -770,7 +786,6 @@ pub fn new_audio(meta: TrackMeta) -> (UpstreamTrack, Track) {
         monitor: TrackMonitor::new(vec![UpstreamTrackLayer {
             rid: None,
             encoding: SourceEncoding::Rid(None),
-            quality: LayerQuality::Low,
             vla_index: None,
             monitor,
         }]),
@@ -779,50 +794,65 @@ pub fn new_audio(meta: TrackMeta) -> (UpstreamTrack, Track) {
     (sender, Track::audio(meta))
 }
 
-/// Order layers by RID-derived quality, not declaration order.
-pub fn new_video(meta: TrackMeta, layers: Vec<SimulcastLayer>) -> (UpstreamTrack, Track) {
-    debug_assert_eq!(meta.id.kind(), TrackKind::Video);
-    let simulcast_rids: Vec<Option<Rid>> = if layers.is_empty() {
-        vec![None]
-    } else {
-        layers.iter().map(|l| Some(l.rid)).collect()
-    };
+/// Entries are in signaling order, including paused ranks.
+pub(crate) struct RankedEncodings(
+    arrayvec::ArrayVec<(SourceEncoding, Option<Rid>), MAX_SIMULCAST_LAYERS>,
+);
 
-    new_layered_encodings(
-        meta,
-        None,
-        simulcast_rids
-            .into_iter()
-            .map(|rid| (SourceEncoding::Rid(rid), rid))
-            .collect(),
-    )
+impl RankedEncodings {
+    fn single(encoding: SourceEncoding) -> Self {
+        Self([(encoding, None)].into_iter().collect())
+    }
+
+    pub(crate) fn single_ssrc(ssrc: Ssrc) -> Self {
+        Self::single(SourceEncoding::Ssrc(ssrc))
+    }
+
+    pub(crate) fn rids(rids: &[impl AsRef<str>]) -> Option<Self> {
+        if rids.is_empty() {
+            return Some(Self::single(SourceEncoding::Rid(None)));
+        }
+        let mut ranked = Self(Default::default());
+        for name in rids {
+            let rid = Rid::new(name.as_ref()).ok()?;
+            ranked.push(SourceEncoding::Rid(Some(rid)), Some(rid))?;
+        }
+        Some(ranked)
+    }
+
+    pub(crate) fn ssrcs<'a>(
+        sources: impl IntoIterator<Item = (Ssrc, Option<&'a str>)>,
+    ) -> Option<Self> {
+        let mut ranked = Self(Default::default());
+        for (ssrc, name) in sources {
+            let rid = name.map(Rid::new).transpose().ok()?;
+            ranked.push(SourceEncoding::Ssrc(ssrc), rid)?;
+        }
+        (!ranked.0.is_empty()).then_some(ranked)
+    }
+
+    fn push(&mut self, encoding: SourceEncoding, rid: Option<Rid>) -> Option<()> {
+        if self
+            .0
+            .iter()
+            .any(|&(other, name)| other == encoding || rid.is_some() && name == rid)
+        {
+            return None;
+        }
+        self.0.try_push((encoding, rid)).ok()
+    }
 }
 
-pub(crate) fn new_layered_ssrcs(
-    meta: TrackMeta,
-    encodings: Vec<(Ssrc, Option<Rid>)>,
-    opaque: Option<pulsebeam_proto::state::DataTrack>,
-) -> (UpstreamTrack, Track) {
-    new_layered_encodings(
-        meta,
-        opaque,
-        encodings
-            .into_iter()
-            .map(|(ssrc, rid)| (SourceEncoding::Ssrc(ssrc), rid))
-            .collect(),
-    )
-}
-
-fn new_layered_encodings(
+pub(crate) fn new_layered_encodings(
     meta: TrackMeta,
     opaque: Option<pulsebeam_proto::state::DataTrack>,
-    encodings: Vec<(SourceEncoding, Option<Rid>)>,
+    encodings: RankedEncodings,
 ) -> (UpstreamTrack, Track) {
-    let mut senders = Vec::new();
-    let mut layers = Vec::with_capacity(encodings.len());
+    let mut senders = Vec::with_capacity(encodings.0.len());
+    let mut layers = Vec::with_capacity(encodings.0.len());
 
-    for (encoding, rid) in encodings {
-        let quality = LayerQuality::from_rid(rid.as_deref());
+    // The allocator visits the highest configured quality first.
+    for ((encoding, rid), quality) in encodings.0.into_iter().zip(LayerQuality::RANKS).rev() {
         let bitrate = quality.seed_bitrate_bps();
         let fallback_height = quality.fallback_height();
         let stream_state = StreamStats::new(true, bitrate, fallback_height);
@@ -832,7 +862,6 @@ fn new_layered_encodings(
         senders.push(UpstreamTrackLayer {
             rid,
             encoding,
-            quality,
             vla_index: None,
             monitor,
         });
@@ -843,8 +872,6 @@ fn new_layered_encodings(
             quality,
         });
     }
-    senders.sort_by_key(|e| std::cmp::Reverse(e.quality));
-    layers.sort_by_key(|e| std::cmp::Reverse(e.quality));
 
     tracing::info!(publication_id = ?meta.id, layers = ?layers.len(), "discovered video layers mapping");
     let stats = VideoStats::new(&layers);
@@ -884,7 +911,7 @@ pub mod test_utils {
         participant_id: ParticipantId,
         connection_id: crate::entity::ConnectionId,
         mid: Mid,
-        layers: Vec<SimulcastLayer>,
+        layers: Vec<Rid>,
     ) -> (UpstreamTrack, Track) {
         let publication_id =
             crate::entity::fixture_publication(connection_id, TrackKind::Video, &mid);
@@ -897,7 +924,7 @@ pub mod test_utils {
             id: publication_id,
             origin: participant_id,
         };
-        crate::track::new_video(meta, layers)
+        new_layered_encodings(meta, None, RankedEncodings::rids(&layers).unwrap())
     }
 
     pub fn make_audio_track(
@@ -1024,7 +1051,6 @@ mod vla_tests {
 #[cfg(test)]
 mod simulcast_pause_tests {
     use super::*;
-    use crate::media::SimulcastLayer;
     use std::time::Duration;
 
     /// A three-encoding video track and a starting instant.
@@ -1035,13 +1061,44 @@ mod simulcast_pause_tests {
             participant,
             crate::entity::ConnectionId::new(),
             Mid::from("v"),
-            vec![
-                SimulcastLayer::new("q"),
-                SimulcastLayer::new("h"),
-                SimulcastLayer::new("f"),
-            ],
+            vec![Rid::from("q"), Rid::from("h"), Rid::from("f")],
         );
         (upstream, now)
+    }
+
+    #[test]
+    fn configured_rank_is_independent_of_rid_spelling_and_ssrc_order() {
+        let (upstream, _) = track();
+        for encodings in [
+            RankedEncodings::rids(&["f", "paused", "q"]).unwrap(),
+            RankedEncodings::ssrcs([
+                (90_u32.into(), Some("f")),
+                (7_u32.into(), Some("paused")),
+                (4_u32.into(), Some("q")),
+            ])
+            .unwrap(),
+        ] {
+            let (sender, track) = new_layered_encodings(upstream.meta.clone(), None, encodings);
+            for (quality, name) in LayerQuality::RANKS.into_iter().zip(["f", "paused", "q"]) {
+                let layer = track.by_quality(quality).unwrap();
+                assert_eq!(layer.rid, Some(Rid::from(name)));
+            }
+            assert!(
+                sender
+                    .monitor
+                    .encodings
+                    .iter()
+                    .map(|input| input.encoding)
+                    .eq(track.layers().iter().map(|layer| layer.encoding))
+            );
+        }
+        assert!(RankedEncodings::rids(&["f", "f"]).is_none());
+        assert!(RankedEncodings::rids(&["f", "", "q"]).is_none());
+        assert!(RankedEncodings::rids(&["q", "h", "f", "four"]).is_none());
+        assert!(
+            RankedEncodings::ssrcs([(9_u32.into(), Some("a")), (9_u32.into(), Some("b"))])
+                .is_none()
+        );
     }
 
     fn feed(upstream: &mut UpstreamTrack, rid: &str, at: Instant) {
@@ -1113,10 +1170,10 @@ mod simulcast_pause_tests {
     #[test]
     fn a_layer_dropped_while_siblings_send_is_paused() {
         let (upstream, start) = track();
-        let (mut upstream, _) = new_layered_ssrcs(
+        let (mut upstream, _) = new_layered_encodings(
             upstream.meta,
-            [1_u32, 2, 3].map(|ssrc| (ssrc.into(), None)).to_vec(),
             None,
+            RankedEncodings::ssrcs([1_u32, 2, 3].map(|ssrc| (ssrc.into(), None))).unwrap(),
         );
         for ssrc in [1_u32, 2, 3] {
             feed_source(&mut upstream, SourceEncoding::Ssrc(ssrc.into()), start);

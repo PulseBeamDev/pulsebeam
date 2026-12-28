@@ -19,14 +19,57 @@ use pulsebeam_runtime::time::Instant;
 const CAPTURE: [u8; 8] = 0xe8fe6f80_00000001u64.to_be_bytes();
 const TIMESTAMP: u32 = 0x87654321;
 
+// Each reply is sent only after receiving its predecessor. The admission
+// clock advances within the exchange window, not by the client's 1800 ticks.
+#[derive(Debug)]
+pub struct AdmissionClock {
+    start: Instant,
+    first: Option<u32>,
+    elapsed: u32,
+}
+
+impl AdmissionClock {
+    pub fn start() -> Self {
+        Self {
+            start: Instant::now(),
+            first: None,
+            elapsed: 0,
+        }
+    }
+
+    pub fn observe(&mut self, timestamp: u32) -> Result<()> {
+        let ticks = timestamp.wrapping_sub(*self.first.get_or_insert(timestamp));
+        let window = Instant::now()
+            .duration_since(self.start)
+            .as_nanos()
+            .strict_mul(90_000);
+        ensure!(
+            ticks >= self.elapsed && u128::from(ticks) <= window.div_ceil(1_000_000_000),
+            "opaque admission clock outside exchange: {} -> {ticks}",
+            self.elapsed
+        );
+        self.elapsed = ticks;
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct Exchange {
     source: LiteResource,
     sink: LiteResource,
     pending: bool,
+    first_refresh: Option<Instant>,
+    last_wait: Option<BindingWait>,
     requested: bool,
     sent: u8,
-    origin: Option<u32>,
+    clock: AdmissionClock,
+}
+
+#[derive(Debug)]
+enum BindingWait {
+    Publisher,
+    Subscriber,
+    Both,
 }
 
 impl Exchange {
@@ -57,10 +100,17 @@ impl Exchange {
             source: LiteResource::DataPublication(label),
             sink: LiteResource::DataSubscription(source),
             pending: false,
+            first_refresh: None,
+            last_wait: None,
             requested: false,
             sent: 0,
-            origin: None,
+            clock: AdmissionClock::start(),
         }
+    }
+
+    pub fn since_first_refresh(&self) -> Option<std::time::Duration> {
+        self.first_refresh
+            .map(|at| Instant::now().duration_since(at))
     }
 
     pub fn complete(&self) -> bool {
@@ -74,6 +124,7 @@ impl Exchange {
                 .live_target(&self.source)
                 .is_some_and(|(_, live)| live.scope == scope)
         {
+            self.first_refresh.get_or_insert_with(Instant::now);
             self.pending = true;
         }
         if let Some(primary) = bindings.primary(event)
@@ -83,9 +134,7 @@ impl Exchange {
         {
             let packet = primary.packet;
             ensure!((1..=2).contains(&self.sent) && packet.header.marker);
-            let origin = *self.origin.get_or_insert(packet.header.timestamp);
-            let delta = if self.sent == 1 { 0 } else { 1800 };
-            ensure!(packet.header.timestamp.wrapping_sub(origin) == delta);
+            self.clock.observe(packet.header.timestamp)?;
             ensure!(packet.payload.as_ref() == [0xfe, self.sent, 0x80, 7]);
             ensure!(packet.extensions.iter().any(
                 |ext| ext.uri.as_ref() == ABS_CAPTURE_TIME_URI && ext.value.as_ref() == CAPTURE
@@ -100,10 +149,15 @@ impl Exchange {
         if !self.pending {
             return Ok(());
         }
-        let (Some((_, tx)), Some((_, rx))) = (
-            bindings.live_target(&self.source),
-            bindings.live_target(&self.sink),
-        ) else {
+        let tx = bindings.live_target(&self.source);
+        let rx = bindings.live_target(&self.sink);
+        self.last_wait = match (&tx, &rx) {
+            (None, None) => Some(BindingWait::Both),
+            (None, _) => Some(BindingWait::Publisher),
+            (_, None) => Some(BindingWait::Subscriber),
+            _ => None,
+        };
+        let (Some((_, tx)), Some((_, rx))) = (tx, rx) else {
             return Ok(());
         };
         let (tx, rx) = (tx.scope, rx.scope);

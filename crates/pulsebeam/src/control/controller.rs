@@ -2375,37 +2375,6 @@ impl ControllerActor {
         Ok(bindings)
     }
 
-    fn whep_offer(
-        &self,
-        offer: pulsebeam_rtc::ValidatedOffer,
-        bindings: &super::sdp::MediaTracks<super::negotiator::WhepBinding>,
-    ) -> Result<pulsebeam_rtc::ValidatedOffer, ControllerError> {
-        let mut formats = super::sdp::MediaTracks::default();
-        for (kind, binding) in bindings.iter() {
-            let track = self
-                .lifecycle
-                .source_exact(binding.room, binding.publication)
-                .ok_or(ControllerError::SourceUnavailable)?;
-            let format = match track {
-                crate::track::Track::Audio(audio) => audio.format.as_ref(),
-                crate::track::Track::Video(video) => video.format.as_ref(),
-                crate::track::Track::Data(_) => None,
-            }
-            .ok_or(ControllerError::SourceIncompatible)?;
-            formats
-                .insert(kind, format.clone())
-                .map_err(|_| NegotiatorError::InvalidResources)?;
-        }
-        Ok(offer.with_single_codec(move |codec, fmtp| {
-            let Some(receiving) = super::sdp::offered_format(codec, fmtp) else {
-                return false;
-            };
-            formats
-                .get(codec.profile.kind())
-                .is_some_and(|format| super::sdp::codec_compatible(format, &receiving))
-        }))
-    }
-
     fn select_socket(&self) -> Result<SocketId, ControllerError> {
         let choose = |snapshot: Option<&pulsebeam_runtime::rt::ExecutionSnapshot>| {
             self.placement.admit(
@@ -2443,43 +2412,29 @@ impl ControllerActor {
             }
             _ => return Err(ControllerError::AuthorizationRejected),
         };
-        self.stage_rtc(state, bindings, |actor, _, bindings, creds, at| {
-            let whep = matches!(selection, Selection::Whep(_));
-            let offer = if whep {
-                actor.whep_offer(offer, bindings)?
-            } else {
-                offer
-            };
-            let (rtc, answer, mut resources) = match actor
-                .negotiator
-                .answer_validated(offer, creds, at, None)
-            {
-                Err(NegotiatorError::Rtc(pulsebeam_rtc::AcceptError::NoMatchingCodec)) if whep => {
-                    return Err(ControllerError::SourceIncompatible);
-                }
-                result => result?,
-            };
-            let answer = match selection {
+        self.stage_rtc(
+            state,
+            bindings,
+            |actor, _, bindings, creds, at| match selection {
                 Selection::Whip(names) => {
+                    let (rtc, answer, mut resources) =
+                        actor.negotiator.answer_validated(offer, creds, at, None)?;
                     resources.name_whip_tracks(&rtc.session, &names)?;
-                    StagedAnswer::Whip(answer)
+                    Ok((rtc.into(), StagedAnswer::Whip(answer), resources))
                 }
                 Selection::Whep(_) => {
-                    resources.bind_whep(bindings)?;
-                    if let Some(binding) = bindings.get(pulsebeam_rtc::MediaKind::Video) {
-                        resources.whep_video = Some(Box::new(
-                            actor
-                                .lifecycle
-                                .source_exact(binding.room, binding.publication)
-                                .ok_or(ControllerError::SourceUnavailable)?
-                                .clone(),
-                        ));
-                    }
-                    StagedAnswer::Whep(answer)
+                    let (rtc, answer, resources) =
+                        actor
+                            .negotiator
+                            .answer_whep(offer, creds, at, bindings, |binding| {
+                                actor
+                                    .lifecycle
+                                    .source_exact(binding.room, binding.publication)
+                            })?;
+                    Ok((rtc.into(), StagedAnswer::Whep(answer), resources))
                 }
-            };
-            Ok((rtc.into(), answer, resources))
-        })
+            },
+        )
     }
 
     fn begin_web_participant(

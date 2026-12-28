@@ -87,9 +87,9 @@ fn wire(payload: &[u8], is_repair: bool) -> Wire<'_> {
 
 impl RtpIngress {
     // The str0m test sender emits probes on RTX, not on the primary SSRC.
-    pub(crate) fn primary_padding(&self, sequence: u16, arrival: Instant) -> MediaIngress<'static> {
+    pub(crate) fn primary_padding(&self, sequence: u64, arrival: Instant) -> MediaIngress<'static> {
         let mut padding = wire(&[], false);
-        padding.header.sequence = sequence;
+        padding.header.sequence = u16::try_from(sequence & 0xffff).unwrap();
         padding.header.ssrc = self.binding.primary_ssrc;
         padding.header.payload_type = self.binding.codec.payload_type;
         padding.extension_profile = None;
@@ -97,7 +97,7 @@ impl RtpIngress {
         let (_, media) = self.normalize_test(padding, []).unwrap().unwrap();
         MediaIngress {
             arrival,
-            position: Position::AuthenticatedPrimary(sequence.into()),
+            position: Position::AuthenticatedPrimary(sequence),
             protected_bytes: None,
             media,
         }
@@ -180,17 +180,37 @@ fn dd_required_encoding_drops_missing_or_malformed_descriptors() {
         pulsebeam_core::fabric::PacketService::LowDelay
     );
     assert!(timed.refreshable());
-    let dd = &[0x80, 0, 1][..];
+    let dd = &[0xc0, 0, 1][..];
+    let mut datagram_codec = raw.clone();
+    datagram_codec.clock_rate = 90_000;
+    let mut datagram = RtpIngress::bind_opaque(
+        pulsebeam_rtc::RtpReceiveBinding {
+            primary_codec: &datagram_codec,
+            ..opaque
+        },
+        pulsebeam_proto::state::DataTrack {
+            clock_rate: 90_000,
+            require_descriptor: false,
+            ..facts
+        },
+    )
+    .unwrap();
+    for (bytes, repair) in [(&[3][..], false), (&[0, 90, 3][..], true)] {
+        let mut input = wire(bytes, repair);
+        input.header.marker = false;
+        let (position, media) = datagram
+            .normalize_test(input, [(10, &[0; 8][..])])
+            .unwrap()
+            .unwrap();
+        assert_eq!(position, 90);
+        assert!(media.marker);
+        assert_eq!(media.payload, &[3]);
+    }
+    check_optional_message_repair(&mut datagram);
     assert!(matches!(
         timed.normalize_test(wire(&[3], false), [(12, dd)]),
         Err(DropReason::MissingCaptureTime)
     ));
-    assert!(
-        timed
-            .normalize_test(wire(&[3], false), [(12, dd), (10, &[0; 8])])
-            .unwrap()
-            .is_some()
-    );
     let portable = RtpIngress::bind_opaque(
         opaque,
         pulsebeam_proto::state::DataTrack {
@@ -281,10 +301,94 @@ fn dd_required_encoding_drops_missing_or_malformed_descriptors() {
     }
 }
 
+fn check_optional_message_repair(ingress: &mut RtpIngress) {
+    let start = pulsebeam_runtime::time::Instant::now();
+    for (ms, sequence, bytes, descriptor, marker) in [
+        (0, 90, &[3][..], &[0x80, 0, 10, 0x80, 1, 0xfc, 0][..], false),
+        (2, 92, &[5], &[0x40, 0, 10], true),
+        (9, 91, &[0, 91, 4], &[0, 0, 10], false),
+    ] {
+        let repair = sequence == 91;
+        let mut packet = wire(bytes, repair);
+        packet.header.sequence = if repair { 777 } else { sequence };
+        packet.header.marker = marker;
+        let (osn, media) = ingress
+            .normalize_test(packet, [(12, descriptor)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(osn, sequence);
+        let now = start + Duration::from_millis(ms);
+        let input = MediaIngress {
+            arrival: now.into(),
+            position: if repair {
+                Position::LowSequence(osn)
+            } else {
+                Position::AuthenticatedPrimary(osn.into())
+            },
+            protected_bytes: None,
+            media,
+        };
+        let Admission::Media {
+            packet,
+            first: true,
+            ..
+        } = ingress
+            .admit(&input, now, |_, _| {
+                panic!("described fragments share the publisher sample")
+            })
+            .unwrap()
+        else {
+            panic!("missing original {sequence}");
+        };
+        let header = packet.image.header();
+        assert_eq!(
+            (packet.position, header.timestamp, header.marker),
+            (u64::from(sequence), 100, marker)
+        );
+        assert_eq!(
+            packet.image.payload(),
+            &[u8::try_from(sequence - 87).unwrap()]
+        );
+    }
+}
+
+#[test]
+fn direct_h264_checks_primary_and_repair_framing_without_waiting_for_a_picture() {
+    let ingress = RtpIngress::new(h264(), Anchors::default(), limits()).unwrap();
+    for (payload, marker, valid) in [
+        (&[0x7c, 0x85, 1][..], false, true),
+        (&[0x7c, 0x05, 2], false, true),
+        (&[0x7c, 0x45, 3], true, true),
+        (&[0x78, 0, 2, 0x67, 1, 0, 2, 0x68, 2], false, true),
+        (&[0x7c, 0x85, 1], true, false),
+        (&[0x7c, 0xc5, 1], false, false),
+        (&[0x7c, 0x85], false, false),
+        (&[0x78, 0, 2, 0x67], false, false),
+        (&[0x78, 0, 1, 0x78], false, false),
+        (&[0x79, 0, 1, 0x65], false, false),
+        (&[0xe5, 1], true, false),
+    ] {
+        let repair = [&[0, 90][..], payload].concat();
+        for mut input in [wire(payload, false), wire(&repair, true)] {
+            input.header.marker = marker;
+            let result = ingress.normalize_test(input, []);
+            if valid {
+                let (sequence, normalized) = result.unwrap().unwrap();
+                assert_eq!(
+                    (sequence, normalized.marker, normalized.payload),
+                    (90, marker, payload)
+                );
+            } else {
+                assert!(matches!(result, Err(DropReason::InvalidH264Packet)));
+            }
+        }
+    }
+}
+
 #[test]
 fn normalized_repair_binds_osn_and_only_qualified_capture_clock() {
     let ingress = RtpIngress::new(h264(), Anchors::default(), limits()).unwrap();
-    let incoming = [0x12, 0x34, 0xa1, 0xa2];
+    let incoming = [0x12, 0x34, 0x61, 0xa2];
     let hints = [
         (4, &[2, 3][..]),
         (10, &[0; 8][..]),
@@ -301,7 +405,7 @@ fn normalized_repair_binds_osn_and_only_qualified_capture_clock() {
         let Input::Media(media) = normalized.as_input() else {
             panic!("expected media");
         };
-        assert_eq!(media.payload, &[0xa1, 0xa2]);
+        assert_eq!(media.payload, &[0x61, 0xa2]);
         assert_eq!(media.timestamp, 100);
         assert!(media.marker && media.is_repair);
         assert_eq!(media.extensions.len(), if expect_act { 2 } else { 1 });
@@ -447,13 +551,16 @@ fn only_padded_primary_reserves_position() {
 fn negotiated_repair_changes_are_rejected_even_before_repair_arrives() {
     let mut binding = h264();
     assert!(binding.matches_repair(Some(120), Some(22)));
-    assert!(binding.matches_repair(Some(120), None));
+    assert!(!binding.matches_repair(Some(120), None));
+    assert!(!binding.matches_repair(None, Some(22)));
     assert!(!binding.matches_repair(Some(121), Some(22)));
     assert!(!binding.matches_repair(Some(120), Some(23)));
     assert!(!binding.matches_repair(None, None));
     binding.repair = None;
     assert!(binding.matches_repair(None, None));
     assert!(!binding.matches_repair(Some(120), None));
+    assert!(!binding.matches_repair(None, Some(22)));
+    assert!(!binding.matches_repair(Some(120), Some(22)));
 }
 
 #[test]
@@ -572,7 +679,7 @@ fn co_occurring_metadata_is_not_stripped_to_fit() {
     // 257 DD + 18 ACT + 3 CVO + 257 VLA + 3 content + 30 HDR.
     let budget = MAX_GCM_RTP_BYTES.checked_sub(16 + 568).unwrap();
     let now = Instant::now();
-    let oversized = [0; MAX_GCM_RTP_BYTES];
+    let oversized = [0x61; MAX_GCM_RTP_BYTES];
     let input = Wire {
         first_csrc: Some(42),
         ..wire(&oversized[..budget + 1], false)

@@ -706,6 +706,7 @@ rust_test(
     lint_config = ":lints",
     aliases = aliases(normal = True, normal_dev = True, proc_macro_dev = True),
     deps = _SIM_DEPS + all_crate_deps(normal_dev = True) + [
+        "//agents/pulsebeam-agent-core",
         "//crates/pulsebeam-sim-net",
         "//crates/pulsebeam-runtime:pulsebeam-runtime-sim",
         "//crates/pulsebeam-udp:pulsebeam-udp-sim",

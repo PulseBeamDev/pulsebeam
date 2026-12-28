@@ -27,7 +27,7 @@ pub(crate) fn is_stock_av1(codec: &RtpCodecParameters) -> bool {
         })
 }
 
-fn fabric_profile(codec: &RtpCodecParameters) -> Option<pulsebeam_core::fabric::Profile> {
+fn negotiated_profile(codec: &RtpCodecParameters) -> Option<pulsebeam_core::fabric::Profile> {
     let profile = codec.profile()?;
     if matches!(profile, pulsebeam_rtc::CodecProfile::Av1 { .. }) && !is_stock_av1(codec) {
         return None;
@@ -59,6 +59,10 @@ pub(crate) fn packet_profile(
 }
 
 pub(crate) fn capabilities() -> wire::RtpCapabilities {
+    capabilities_with_opus(wire::CodecFormat::stock_opus())
+}
+
+fn capabilities_with_opus(opus: wire::CodecFormat) -> wire::RtpCapabilities {
     use wire::RtpScalabilityMode::{L1t1, L1t3};
     let feedback = wire::RtcpFeedback::TransportCc.as_str();
     let mut h264 = video_capability("video/h264", feedback, [L1t1, L1t3]);
@@ -67,7 +71,7 @@ pub(crate) fn capabilities() -> wire::RtpCapabilities {
     wire::RtpCapabilities {
         codecs: vec![
             wire::RtpCodecCapability {
-                format: Some(wire::CodecFormat::stock_opus()),
+                format: Some(opus),
                 feedback: vec![wire::RtcpFeedback::TransportCc.as_str().into()],
                 rtx_supported: false,
                 scalability_modes: vec![],
@@ -75,6 +79,17 @@ pub(crate) fn capabilities() -> wire::RtpCapabilities {
             h264,
             stock_av1_capability(feedback),
             video_capability("video/vp9", feedback, spatial_dd_modes()),
+            // Level 4.0 is a separate directional opt-in. Do not raise the
+            // stock level 3.1 envelope or infer it from a publication.
+            wire::RtpCodecCapability {
+                format: Some(wire::CodecFormat::from(wire::codec_format::Codec::H264(
+                    wire::H264Parameters {
+                        profile_level_id: Some(0x42e028),
+                        level_asymmetry_allowed: Some(true),
+                    },
+                ))),
+                ..video_capability("video/h264", feedback, [L1t1])
+            },
         ],
         header_extensions: vec![
             wire::RtpHeaderExtensionType::RtpHeaderExtensionMid
@@ -116,6 +131,14 @@ pub(crate) fn bootstrap_capabilities(
     {
         av1
     } else {
+        // Select one exact Opus envelope for both Web directions. The
+        // stereo preference is not interchangeable with stock minptime.
+        if let Some(fmtp) = offer.audio_template_fmtp() {
+            let stereo = wire::CodecFormat::stereo_opus();
+            if fmtp == stereo.parameter_map() {
+                return capabilities_with_opus(stereo);
+            }
+        }
         capabilities()
     }
 }

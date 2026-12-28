@@ -188,6 +188,17 @@ impl TcpFlow {
         self.enqueue(packet, None, None)
     }
 
+    // The endpoint is the only producer. Once a slot opens it remains available
+    // until that endpoint resumes, so no frame or permit needs to cross a move.
+    pub(crate) fn wait_if_full(&self) -> Option<impl Future<Output = ()> + Send + 'static + use<>> {
+        (self.outbound.capacity() == 0).then(|| {
+            let outbound = self.outbound.clone();
+            async move {
+                drop(outbound.reserve_owned().await);
+            }
+        })
+    }
+
     pub(crate) fn try_send_tracked(
         &self,
         packet: Vec<u8>,

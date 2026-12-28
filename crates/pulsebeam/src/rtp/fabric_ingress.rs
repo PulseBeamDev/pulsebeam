@@ -45,10 +45,23 @@ pub struct EndpointBinding {
     pub allow_csrc_stripping: bool,
 }
 
+impl RepairBinding {
+    fn negotiated(
+        payload_type: Option<u8>,
+        declared_ssrc: Option<u32>,
+    ) -> Result<Option<Self>, BindError> {
+        match (payload_type, declared_ssrc) {
+            (Some(payload_type), Some(ssrc)) => Ok(Some(Self { ssrc, payload_type })),
+            (None, None) => Ok(None),
+            // The negotiated FID is a binding fact, not an optional packet extension.
+            _ => Err(BindError::Encoding),
+        }
+    }
+}
+
 impl EndpointBinding {
     fn matches_repair(&self, payload_type: Option<u8>, declared_ssrc: Option<u32>) -> bool {
-        payload_type == self.repair.map(|repair| repair.payload_type)
-            && declared_ssrc.is_none_or(|ssrc| Some(ssrc) == self.repair.map(|repair| repair.ssrc))
+        RepairBinding::negotiated(payload_type, declared_ssrc) == Ok(self.repair)
     }
 }
 
@@ -73,6 +86,7 @@ pub enum DropReason {
     EmptyMedia,
     PaddingWithDependencyDescriptor,
     RepairPayload,
+    InvalidH264Packet,
     Admission(Rejected),
 }
 
@@ -82,6 +96,7 @@ pub struct RtpIngress {
     profile: Profile,
     identity: MediaIdentity<crate::fabric::SharedPacket>,
     requires_descriptor: bool,
+    pub(crate) datagram: bool,
     read_sps_height: bool,
     refreshable: bool,
     emission: crate::fabric::Emission,
@@ -92,27 +107,25 @@ impl RtpIngress {
         profile: Profile,
         binding: pulsebeam_rtc::RtpReceiveBinding<'_>,
     ) -> Option<Self> {
+        let mut extensions = ArrayVec::<_, 2>::new();
+        if ExtensionKind::AudioLevel.is_permitted_on(profile)
+            && binding.receive_extensions.iter().any(|mapping| {
+                mapping.uri.as_ref() == AUDIO_LEVEL_URI
+                    && matches!(mapping.attributes.as_deref(), None | Some("vad=on"))
+            })
+        {
+            extensions.push(ExtensionKind::AudioLevel);
+        }
+        if binding.receive_extensions.iter().any(|mapping| {
+            pulsebeam_core::dd::URIS.contains(&mapping.uri.as_ref()) && mapping.attributes.is_none()
+        }) {
+            extensions.push(ExtensionKind::DependencyDescriptor);
+        }
         Self::bind_whole(
             profile,
             binding,
             binding.extension_form(),
-            if ExtensionKind::AudioLevel.is_permitted_on(profile)
-                && binding.receive_extensions.iter().any(|mapping| {
-                    mapping.uri.as_ref() == AUDIO_LEVEL_URI
-                        && matches!(mapping.attributes.as_deref(), None | Some("vad=on"))
-                })
-            {
-                &[ExtensionKind::AudioLevel]
-            } else if matches!(profile, Profile::H264 | Profile::Av1)
-                && binding.receive_extensions.iter().any(|mapping| {
-                    pulsebeam_core::dd::URIS.contains(&mapping.uri.as_ref())
-                        && mapping.attributes.is_none()
-                })
-            {
-                &[ExtensionKind::DependencyDescriptor]
-            } else {
-                &[]
-            },
+            &extensions,
             Anchors::default(),
             Self::local_limits()?,
         )
@@ -151,6 +164,7 @@ impl RtpIngress {
         ingress.binding.capture_clock_ssrc = Some(binding.primary_ssrc);
         ingress.refreshable = facts.refreshable;
         ingress.requires_descriptor = facts.require_descriptor;
+        ingress.datagram = super::publisher_clock::DatagramClock::applies(facts);
         ingress.emission = emission;
         Some(ingress)
     }
@@ -188,7 +202,7 @@ impl RtpIngress {
         true
     }
 
-    fn local_limits() -> Option<Limits> {
+    pub(crate) fn local_limits() -> Option<Limits> {
         Some(Limits {
             positions: std::num::NonZeroU16::new(crate::fabric::LOCAL_POSITIONS)?,
             max_age: crate::fabric::MAX_AGE,
@@ -207,12 +221,8 @@ impl RtpIngress {
         anchors: Anchors,
         limits: Limits,
     ) -> Result<Self, BindError> {
-        let repair = match (binding.repair_payload_type, binding.declared_repair_ssrc) {
-            (Some(payload_type), Some(ssrc)) => Some(RepairBinding { ssrc, payload_type }),
-            (None, None) => None,
-            // An RTX PT alone cannot identify the physical repair stream.
-            _ => return Err(BindError::Encoding),
-        };
+        let repair =
+            RepairBinding::negotiated(binding.repair_payload_type, binding.declared_repair_ssrc)?;
         let mut selected = ArrayVec::new();
         for &kind in qualified_extensions {
             selected.try_push(kind).map_err(|_| BindError::Extensions)?;
@@ -321,6 +331,7 @@ impl RtpIngress {
             profile,
             identity,
             requires_descriptor: false,
+            datagram: false,
             emission,
         })
     }
@@ -333,6 +344,25 @@ impl RtpIngress {
 
     pub(crate) fn emission(&self) -> crate::fabric::Emission {
         self.emission
+    }
+
+    pub(crate) fn shares_ssrc(&self, other: &Self) -> bool {
+        let owns = |ssrc| {
+            other.binding.primary_ssrc == ssrc
+                || other
+                    .binding
+                    .repair
+                    .is_some_and(|repair| repair.ssrc == ssrc)
+        };
+        owns(self.binding.primary_ssrc)
+            || self.binding.repair.is_some_and(|repair| owns(repair.ssrc))
+    }
+
+    pub(crate) fn compatible_sibling(&self, other: &Self) -> bool {
+        self.binding.mid == other.binding.mid
+            && self.binding.codec == other.binding.codec
+            && !self.shares_ssrc(other)
+            && !matches!((&self.binding.rid, &other.binding.rid), (Some(a), Some(b)) if a == b)
     }
 
     pub(crate) fn source_encoding(&self) -> Option<crate::fabric::RtpSourceEncoding> {
@@ -361,8 +391,16 @@ impl RtpIngress {
         self.refreshable
     }
 
+    pub(crate) fn permits_fir(&self) -> bool {
+        self.profile.is_video() && self.binding.codec.feedback.fir
+    }
+
     pub(crate) const fn primary_ssrc(&self) -> u32 {
         self.binding.primary_ssrc
+    }
+
+    pub(crate) fn is_fenced(&self) -> bool {
+        self.identity.is_fenced()
     }
 
     pub(crate) fn can_replay(&self, position: u64, now: Instant) -> bool {
@@ -378,7 +416,15 @@ impl RtpIngress {
         pulsebeam_core::fabric::media_source::Admission<crate::fabric::SharedPacket>,
         Rejected,
     > {
-        input.admit(&mut self.identity, now, assign_timestamp)
+        input.admit(&mut self.identity, now, |arrival, sample| {
+            // Optional DD frames carry one publisher sample, even when
+            // fragments are admitted in different turns or recovered by RTX.
+            if self.datagram && input.media.has_descriptor() {
+                sample
+            } else {
+                assign_timestamp(arrival, sample)
+            }
+        })
     }
 
     pub(crate) fn prepare<'a>(
@@ -391,7 +437,15 @@ impl RtpIngress {
             return Err(DropReason::Binding);
         }
         let arrival = packet.arrival;
-        let primary_index = packet.authenticated_primary_index();
+        let primary_index = if packet.is_repair {
+            None
+        } else {
+            Some(
+                packet
+                    .authenticated_primary_index()
+                    .ok_or(DropReason::Binding)?,
+            )
+        };
         let protected_bytes = (!packet.is_repair)
             .then(|| packet.protected_bytes())
             .flatten()
@@ -446,7 +500,7 @@ impl RtpIngress {
         wire: Wire<'a>,
         extensions: impl Iterator<Item = (u8, &'a [u8])>,
     ) -> Result<Option<(u16, Normalized<'a>)>, DropReason> {
-        let packet = normalize(
+        let mut packet = normalize(
             PacketBinding {
                 primary: RepairBinding {
                     ssrc: self.binding.primary_ssrc,
@@ -462,11 +516,11 @@ impl RtpIngress {
             wire,
             extensions,
         )?;
-        if let Some((_, media)) = &packet {
-            let dd = media
-                .extensions
-                .iter()
-                .any(|ext| ext.kind == ExtensionKind::DependencyDescriptor);
+        if let Some((_, media)) = &mut packet {
+            let dd = media.has_descriptor();
+            if self.datagram && !dd {
+                media.marker = true;
+            }
             let capture = media
                 .extensions
                 .iter()
@@ -574,6 +628,12 @@ struct Normalized<'a> {
 }
 
 impl Normalized<'_> {
+    fn has_descriptor(&self) -> bool {
+        self.extensions
+            .iter()
+            .any(|ext| ext.kind == ExtensionKind::DependencyDescriptor)
+    }
+
     fn as_input(&self) -> Input<'_> {
         if self.payload.is_empty() {
             Input::PrimaryPadding
@@ -690,6 +750,11 @@ fn normalize<'a>(
     } else {
         (wire.header.sequence, wire.payload)
     };
+    if profile == Profile::H264
+        && !pulsebeam_core::h264::valid_mode_one_packet(payload, wire.header.marker)
+    {
+        return Err(DropReason::InvalidH264Packet);
+    }
     Ok(Some((
         sequence,
         Normalized {

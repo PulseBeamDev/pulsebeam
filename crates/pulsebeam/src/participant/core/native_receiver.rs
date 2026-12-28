@@ -4,6 +4,7 @@ use crate::control::native::Preparation;
 use crate::control::native::{
     ReceiveTransport as ReceivePlan, ReceiverPolicy, ReceiverPreparation, ResourceExecution,
 };
+use crate::participant::direct_rtp::Admission;
 use crate::participant::policy::{ExecutionFailureContext, ExecutionFailureKind};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,6 +26,7 @@ pub(super) struct Receiver {
     source: PublicationKey,
     source_room: crate::entity::ProjectRoomKey,
     lifetime: PublicationLifetime,
+    admission: Box<Admission>,
     direct: BTreeMap<std::num::NonZeroU64, crate::fabric::Match>,
     enabled: bool,
     pub(super) opened: bool,
@@ -223,6 +225,7 @@ impl Connection {
     ) -> usize {
         execution_bytes(label)
             .saturating_add(source_id.len())
+            .saturating_add(std::mem::size_of::<Admission>())
             .saturating_add(
                 std::mem::size_of::<Receiver>()
                     .saturating_add(std::mem::size_of::<rtp::RtpReceiver>())
@@ -409,6 +412,7 @@ impl Connection {
                 source,
                 source_room,
                 lifetime,
+                admission: Box::default(),
                 direct: BTreeMap::new(),
                 enabled: false,
                 transport,
@@ -539,11 +543,23 @@ impl Connection {
         }
     }
 
+    pub(in crate::participant) fn native_admission(
+        &mut self,
+        grant: &crate::fabric::subscriber::Subscriber,
+    ) -> Option<&mut Admission> {
+        let receiver = self
+            .native_receivers
+            .receivers
+            .get_mut(&grant.target().receiver?)?;
+        (receiver.source == grant.publication() && !receiver.retiring)
+            .then_some(receiver.admission.as_mut())
+    }
+
     pub(super) fn direct_native_rtp_output(
         &self,
         grant: &crate::fabric::subscriber::Subscriber,
         profile: pulsebeam_core::fabric::Profile,
-    ) -> Option<(Mid, u32)> {
+    ) -> Option<(Mid, u32, pulsebeam_rtc::CodecProfile)> {
         let reference = grant.target().receiver?;
         let receiver = self.native_receivers.receivers.get(&reference)?;
         if self.native_callback_fenced(reference)
@@ -551,13 +567,15 @@ impl Connection {
             || !receiver.opened
             || !receiver.enabled
             || receiver.retiring
+            || receiver.admission.stopped()
         {
             return None;
         }
         let ReceiveTransport::Rtp(rtp) = &receiver.transport else {
             return None;
         };
-        (rtp.fabric_profile == profile).then(|| (rtp.mid(), rtp.ssrc().into()))
+        self.transport
+            .direct_rtp_output(rtp.mid(), rtp.ssrc().into(), profile)
     }
 
     pub(super) fn receive_channel_feedback(

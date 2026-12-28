@@ -59,11 +59,11 @@ impl Ancestry {
             end: None,
             initialized: false,
             structure_origin: evidence.structure_origin,
-            active_targets: evidence.active_targets,
+            active_targets: evidence.active_targets.unwrap_or(0),
             dependencies: descriptor.frame_dependencies.clone(),
             chains: evidence.target_chains.clone(),
         });
-        frame.active_targets &= evidence.active_targets;
+        frame.active_targets &= evidence.active_targets.unwrap_or(0);
         if descriptor.start_of_frame {
             frame.start.get_or_insert(sequence);
             frame.initialized |= initialized;

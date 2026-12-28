@@ -141,7 +141,7 @@ fn run(history: History) {
         let received = receiver.observe(seq, raw).unwrap();
         assert_eq!(received.1, FrameStatus::Resolved(0));
         assert_eq!(received.0.structure_sequence, 100);
-        assert_eq!(received.0.active_targets, 0b111);
+        assert_eq!(received.0.active_targets, Some(0b111));
         assert_eq!(
             branch.offer(seq, received.1, Some(&received.0), |stage| {
                 assert_eq!(stage, enqueue);

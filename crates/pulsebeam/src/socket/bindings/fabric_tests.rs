@@ -11,10 +11,13 @@ pub(crate) struct DirectRtpOrigin {
 
 impl DirectRtpOrigin {
     pub(crate) fn new(sender: ConnectionConfig) -> Self {
-        let socket = SocketId::new(1);
+        Self::at(sender, SocketId::new(1), 1)
+    }
+
+    pub(crate) fn at(sender: ConnectionConfig, socket: SocketId, serial: u64) -> Self {
         let mut execution = Bindings::fixture(socket, 2);
         let id = sender.connection_id;
-        let address = SocketBinding::new(socket, 1);
+        let address = SocketBinding::new(socket, serial);
         assert!(execution.add_participant(
             address,
             sender,
@@ -157,14 +160,14 @@ impl DirectRtpFixture {
         import
     }
 
-    pub(crate) fn reinstall_import(&mut self, reference: u64) {
+    pub(crate) fn reinstall_import(&mut self, receiver: Option<u64>) {
         let grant = self
             .grants
             .get(
                 self.publication,
                 crate::fabric::subscriber::Target {
                     connection: self.receiver,
-                    receiver: Some(reference),
+                    receiver,
                 },
             )
             .unwrap();
@@ -202,6 +205,15 @@ impl DirectRtpFixture {
 
     pub(crate) fn apply_changes(&mut self, changes: &mut crate::socket::endpoint::Inbox) -> usize {
         self.execution.apply_changes(self.receiver, changes)
+    }
+
+    #[cfg(not(feature = "sim"))]
+    pub(crate) fn apply_change(&mut self, change: EndpointChange) {
+        assert!(
+            self.execution
+                .registry
+                .change(self.receiver, change, &mut self.execution.events)
+        );
     }
 
     pub(crate) fn set_receivers(&mut self, references: &[Option<u64>]) {
@@ -281,6 +293,22 @@ impl DirectRtpFixture {
         assert!(owner.handoff_pending(handoff.id));
         assert!(owner.poll_udp_receipt());
         assert!(!owner.handoff_pending(handoff.id));
+    }
+
+    pub(crate) fn refuse_udp(&mut self, handoff: Handoff) {
+        self.stage_udp(handoff);
+        let mut offered = false;
+        assert_eq!(
+            self.udp.submit(|packets| {
+                assert_eq!(packets.len(), 1);
+                offered = true;
+                0
+            }),
+            0
+        );
+        assert!(offered);
+        assert!(self.receiver().poll_udp_receipt());
+        assert!(!self.receiver().handoff_pending(handoff.id));
     }
 
     pub(crate) fn assert_udp_refused(&mut self, handoff: Handoff) {
@@ -425,6 +453,7 @@ impl DirectRtpFixture {
 }
 
 pub(crate) struct FabricRtpFixture {
+    interests: crate::fabric::subscriber::Interests,
     udp: crate::participant::batcher::UdpBatch,
     execution: Bindings,
     remote_publisher: Option<Bindings>,
@@ -479,30 +508,33 @@ impl FabricRtpFixture {
         receiver: ConnectionConfig,
         split: bool,
     ) -> Self {
-        let origin_id = SocketId::new(1);
+        let socket = SocketId::new(if split { 1 } else { 0 });
+        Self::from_origin(DirectRtpOrigin::at(publisher, socket, 2), receiver)
+    }
+
+    pub(crate) fn from_origin(origin: DirectRtpOrigin, receiver: ConnectionConfig) -> Self {
         let receiver_socket = SocketId::new(0);
-        let mut origin = Bindings::fixture(origin_id, 2);
-        let mut execution = Bindings::fixture(receiver_socket, 2);
-        let publisher_id = publisher.connection_id;
+        let DirectRtpOrigin {
+            execution: sender,
+            handle: publisher,
+        } = origin;
+        let (mut execution, remote_publisher) = if sender.socket_id == receiver_socket {
+            (sender, None)
+        } else {
+            (Bindings::fixture(receiver_socket, 2), Some(sender))
+        };
         let receiver_id = receiver.connection_id;
-        let sender = if split { &mut origin } else { &mut execution };
-        assert!(sender.add_participant(
-            SocketBinding::new(sender.socket_id, 2),
-            publisher,
-            crate::socket::endpoint::Control::pair().1,
-        ));
         assert!(execution.add_participant(
             SocketBinding::new(receiver_socket, 1),
             receiver,
             crate::socket::endpoint::Control::pair().1,
         ));
         let receiver = receiver_id;
-        let publisher = publisher_id;
-        let remote_publisher = split.then_some(origin);
         Self {
             udp: crate::participant::batcher::UdpBatch::new(8),
             execution,
             remote_publisher,
+            interests: Default::default(),
             publisher,
             receiver,
         }
@@ -552,11 +584,13 @@ impl FabricRtpFixture {
         publication: PublicationKey,
         source: crate::fabric::Source,
     ) {
-        use crate::fabric::subscriber::Subscriber as Grant;
         let receiver = self.receiver().connection_id;
+        let target = receiver.into();
+        self.interests.replace(publication, &[target].into());
+        let grant = self.interests.get(publication, target).unwrap();
         self.execution.registry.change(
             receiver,
-            EndpointChange::install(Grant::new(receiver, publication), source, None),
+            EndpointChange::install(grant, source, None),
             &mut self.execution.events,
         );
         assert!(self.receiver().has_direct_whep_rtp(publication));
@@ -574,11 +608,6 @@ impl FabricRtpFixture {
             return cross;
         }
         &mut self.execution
-    }
-
-    #[cfg(feature = "transport-conformance")]
-    pub(crate) fn publisher_socket(&mut self) -> SocketId {
-        self.publisher_execution().socket_id
     }
 
     pub(crate) fn publisher(&mut self) -> &mut crate::participant::Connection {

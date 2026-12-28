@@ -1,7 +1,7 @@
 //! In-process Fabric. Each publication service owns its history and match graph.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     future::Future,
     io,
     num::{NonZeroU64, NonZeroUsize},
@@ -28,6 +28,7 @@ use pulsebeam_core::{
     },
 };
 use pulsebeam_queue::{Receiver, Sender, TrySendError};
+use pulsebeam_rtc::PictureRequest;
 use pulsebeam_runtime::{
     rt::{ManagedIo, Service},
     time::Instant,
@@ -43,7 +44,9 @@ use crate::{
 };
 use pulsebeam_transport::dtls_srtp::wan::fabric::Need;
 use subscriber::Subscriber as Grant;
-use target_demand::Projection;
+use target_demand::{PictureChain, Viewer};
+mod picture;
+pub(crate) use picture::PicturePublisher;
 pub(crate) mod subscriber;
 pub(crate) mod target_demand;
 
@@ -67,25 +70,32 @@ pub(crate) use history::{
 use history::{History, Measurement};
 pub(crate) use repair::{Request as RepairRequest, Waiters as RepairWaiters};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Rejection {
-    Binding,
-    Stale,
-    Conflict,
-}
-
 // Queue, prefetch and reordering share slots. Reserve one for fanout and
 // keep the final ingress slot available to the packet that fills a hole.
-const PUBLICATION_RING: NonZeroUsize = ring_for(32, 1);
+const MEDIA_RING: NonZeroUsize = ring_for(32, 1);
+// Unordered SCTP can deliver an entire record before its starting DD.
+const DATA_RING: NonZeroUsize = ring_for(pulsebeam_rtc::RtcConnection::MAX_RTP_ADMISSION_BATCH, 0);
+
+fn publication_ring(publication: PublicationKey) -> NonZeroUsize {
+    match publication {
+        PublicationKey::Data(_) => DATA_RING,
+        PublicationKey::Audio(_) | PublicationKey::Video(_) => MEDIA_RING,
+    }
+}
+
 pub(crate) const MAX_BRANCHES: usize = 64;
 pub(crate) const LOCAL_POSITIONS: u16 = 64;
 pub(crate) use crate::cluster::fabric::provision::MAX_AGE;
 pub(crate) const MAX_REPAIR_LIFETIME: std::time::Duration = std::time::Duration::from_secs(2);
 pub(crate) const REORDER_WAIT: std::time::Duration = std::time::Duration::from_millis(40);
-const REORDER_PACKETS: usize = PUBLICATION_RING.get() - 1;
+// Reserve most of the SDK record lifetime for downstream delivery and
+// continuity reporting. A multi-hop repair can outlast the ingress queue.
+const ORDERED_REORDER_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 const LIFECYCLE_RING: NonZeroUsize = ring_for(128, 1);
-// The RTC edge can hold one packet outside the inbox for deferred admission.
-const SINK_RING: NonZeroUsize = ring_for(32, 2);
+// Independent publishers can release two complete records in one turn
+// alongside a media burst. Budget that overlap both here and while an
+// import crosses the control queue, without scaling by the match count.
+const SINK_RING: NonZeroUsize = ring_for(2 * DATA_RING.get() + MEDIA_RING.get(), 0);
 
 #[allow(
     clippy::unwrap_used,
@@ -97,7 +107,7 @@ const fn ring_for(budget: usize, reserved: usize) -> NonZeroUsize {
 
 const LIFECYCLE_BATCH: usize = 32;
 pub(crate) const INGRESS_BATCH: usize = 8;
-const FANOUT_BATCH: usize = 16;
+pub(crate) const FANOUT_BATCH: usize = 16;
 const SWEEP_BATCH: usize = 8;
 
 type SourceKey = NonZeroU64;
@@ -241,17 +251,18 @@ impl Control {
     ) -> Option<PublicationActor> {
         // The member is the sole producer of both installs and originals for
         // its supply. Reserve their budgets independently in the same FIFO.
+        let ring = publication_ring(publication);
         let capacity = if imported {
-            PUBLICATION_RING.saturating_add(MAX_BRANCHES)
+            ring.saturating_add(MAX_BRANCHES)
         } else {
-            PUBLICATION_RING
+            ring
         };
         let (ingress, packets) = pulsebeam_queue::bounded(capacity);
         let (queue, changes) = pulsebeam_queue::bounded(LIFECYCLE_RING);
         let scope = Arc::new(PublicationScope {
             publisher,
             gate: Gate::new(self.fabric.clone()),
-            available: AtomicUsize::new(PUBLICATION_RING.get()),
+            available: AtomicUsize::new(ring.get()),
             import_slots: imported.then(|| AtomicUsize::new(MAX_BRANCHES)),
         });
         let lifecycle = Arc::new(LifecycleSender {
@@ -274,6 +285,7 @@ impl Control {
             branches: 0,
             frontier: 0,
             prefetched: None,
+            picture: None,
             held: BTreeMap::new(),
             sweep: None,
             fanout: None,
@@ -311,7 +323,14 @@ impl Control {
             }),
             out,
         };
-        Some((sink.clone(), Subscriber { sink, inbox }))
+        Some((
+            sink.clone(),
+            Subscriber {
+                sink,
+                inbox,
+                pending: VecDeque::new(),
+            },
+        ))
     }
 
     /// Control resolves the grant to these exact capabilities. `None` refuses
@@ -361,6 +380,7 @@ impl Control {
         }
         let lifecycle = source.0.lifecycle.upgrade()?;
         let authority = Match(Arc::new(Authority {
+            viewer: ArcSwapOption::empty(),
             id: fabric.allocate()?,
             source: source.clone(),
             sink: sink.state.clone(),
@@ -422,6 +442,7 @@ struct Origin {
     upstream: Option<NonZeroU64>,
     initial_sequence: Option<u16>,
     packet_budget: usize,
+    picture_clock_offset: std::sync::OnceLock<u32>,
     refresh: Option<RefreshSignal>,
     gate: Gate,
     #[allow(
@@ -430,6 +451,12 @@ struct Origin {
     )]
     scope: Arc<PublicationScope>,
     lifecycle: Weak<LifecycleSender>,
+}
+
+impl Origin {
+    fn reorder_packets(&self) -> usize {
+        publication_ring(self.publication).get().saturating_sub(1)
+    }
 }
 
 impl std::fmt::Debug for Source {
@@ -520,7 +547,13 @@ impl PublishingEdge for Source {
         self.publication().publication_id() == command.publication()
             && self.emission().peer_refresh
             && self.authorized()
-            && signal.request(RefreshDemand::Publisher(self.clone(), command))
+            && signal.request(
+                match command.need() {
+                    Need::Loss => PictureRequest::Pli,
+                    Need::Refresh => PictureRequest::Fir,
+                },
+                RefreshDemand::Publisher(self.clone(), command),
+            )
     }
 }
 
@@ -700,6 +733,7 @@ impl PublicationActor {
                 upstream,
                 initial_sequence,
                 packet_budget,
+                picture_clock_offset: std::sync::OnceLock::new(),
                 refresh,
                 gate: Gate::new(scope.gate.fabric.clone()),
                 scope: scope.clone(),
@@ -802,13 +836,77 @@ impl Drop for Publisher {
 pub(crate) enum RefreshDemand {
     Publisher(Source, PublisherPicture),
     Viewer(Match),
+    Acquisition(Match),
+    Picture {
+        viewer: Match,
+        chain: PictureChain,
+        expires: Instant,
+    },
+}
+
+#[derive(PartialEq, Eq)]
+enum Requester {
+    Viewer(NonZeroU64),
+    Publisher(bool),
 }
 
 impl RefreshDemand {
-    fn live_at(&self, unix_now: u64) -> bool {
+    fn requester(&self) -> Requester {
         match self {
-            Self::Publisher(source, command) => command.is_live() && source.authorized(),
-            Self::Viewer(viewer) => viewer.is_live_at(unix_now),
+            Self::Publisher(_, command) => Requester::Publisher(command.need() == Need::Loss),
+            Self::Viewer(viewer) | Self::Acquisition(viewer) | Self::Picture { viewer, .. } => {
+                Requester::Viewer(viewer.id())
+            }
+        }
+    }
+
+    fn live_at(&self, rank: u8, now: Instant, unix_now: u64) -> bool {
+        match self {
+            Self::Publisher(source, command) => {
+                // Direct targets share one primary. Only the independent
+                // binding assigns a separate publisher stream to each bit.
+                let eligible = if source.emission().independent_pictures() {
+                    command.requested() & (1 << rank) != 0
+                } else {
+                    command.additional().is_none() && command.is_live()
+                };
+                eligible && source.authorized()
+            }
+            Self::Viewer(viewer) | Self::Acquisition(viewer) => viewer.is_live_at(unix_now),
+            Self::Picture {
+                viewer,
+                chain,
+                expires,
+            } => {
+                now < *expires
+                    && viewer.is_live_at(unix_now)
+                    && viewer.0.viewer.load().as_ref().is_some_and(|state| {
+                        state.chain == Some(*chain)
+                            && state.projection.mask() & (1 << chain.rank) != 0
+                    })
+            }
+        }
+    }
+}
+
+// The publisher drains one indication, but each branch can withdraw independently.
+#[allow(
+    clippy::disallowed_types,
+    reason = "immutable bounded contributor snapshots shared only on feedback"
+)]
+type Contributions = Vec<Arc<RefreshDemand>>;
+
+#[derive(Default)]
+struct RefreshSlot {
+    pli: ArcSwapOption<Contributions>,
+    fir: ArcSwapOption<Contributions>,
+}
+
+impl RefreshSlot {
+    fn pending(&self, kind: PictureRequest) -> &ArcSwapOption<Contributions> {
+        match kind {
+            PictureRequest::Pli => &self.pli,
+            PictureRequest::Fir => &self.fir,
         }
     }
 }
@@ -823,7 +921,8 @@ pub(crate) enum RefreshSignal {
     reason = "the signal must not own its inbox through the pending match"
 )]
 pub(crate) struct EndpointSignal {
-    pending: Option<Weak<PictureSlots>>,
+    refresh_kind: PictureRequest,
+    pending: Option<Weak<[RefreshSlot]>>,
     measurements: Option<Sender<Measurement>>,
     repairs: Option<Weak<Sender<RepairRequest>>>,
     wake: Waker,
@@ -834,41 +933,42 @@ pub(crate) struct EndpointSignal {
     reason = "the endpoint is the sole consumer of its feedback slots"
 )]
 pub(crate) struct RefreshInbox {
-    inbox: Option<Arc<PictureSlots>>,
+    inbox: Option<Arc<[RefreshSlot]>>,
     measurements: Option<Receiver<Measurement>>,
     repairs: Option<(Arc<Sender<RepairRequest>>, Receiver<RepairRequest>)>,
 }
 
-#[derive(Default)]
-struct PictureSlots {
-    loss: ArcSwapOption<RefreshDemand>,
-    refresh: ArcSwapOption<RefreshDemand>,
-}
-
 pub(crate) struct FabricRefresh {
     primary_ssrc: std::num::NonZeroU32,
-    last_requested: Option<Instant>,
+    next_allowed: Option<Instant>,
 }
 
 impl FabricRefresh {
     pub(crate) fn new(primary_ssrc: std::num::NonZeroU32) -> Self {
         Self {
             primary_ssrc,
-            last_requested: None,
+            next_allowed: None,
         }
     }
 
     pub(crate) fn blocked_until(&self, now: Instant) -> Option<Instant> {
-        self.last_requested?
-            .checked_add(crate::track::KEYFRAME_DEBOUNCE)
-            .filter(|until| *until > now)
+        self.next_allowed.filter(|until| *until > now)
     }
 
     pub(crate) fn request(&mut self, now: Instant, send: impl FnOnce(u32) -> bool) -> bool {
+        self.request_with_interval(now, crate::track::KEYFRAME_DEBOUNCE, send)
+    }
+
+    pub(crate) fn request_with_interval(
+        &mut self,
+        now: Instant,
+        suppression: std::time::Duration,
+        send: impl FnOnce(u32) -> bool,
+    ) -> bool {
         if self.blocked_until(now).is_some() || !send(self.primary_ssrc.get()) {
             return false;
         }
-        self.last_requested = Some(now);
+        self.next_allowed = now.checked_add(suppression);
         true
     }
 }
@@ -876,38 +976,92 @@ impl FabricRefresh {
 impl EndpointSignal {
     #[allow(
         clippy::disallowed_types,
-        reason = "one coalesced request per command kind and encoding"
+        reason = "one coalesced request per kind and encoding"
     )]
-    fn request(&self, demand: RefreshDemand) -> bool {
+    fn request(&self, kind: PictureRequest, demand: RefreshDemand) -> bool {
+        // Terminate the command here, after routing. Only the publishing
+        // edge knows if this client leg can use FIR or just PLI.
+        let kind = match kind {
+            PictureRequest::Fir => self.refresh_kind,
+            PictureRequest::Pli => PictureRequest::Pli,
+        };
         let Some(slots) = self.pending.as_ref().and_then(Weak::upgrade) else {
             return false;
         };
-        let slot = match &demand {
-            RefreshDemand::Publisher(_, command) if command.need() == Need::Loss => &slots.loss,
-            _ => &slots.refresh,
+        let ranks = match &demand {
+            RefreshDemand::Picture { chain, .. } => chain.rank..=chain.rank,
+            RefreshDemand::Publisher(source, _) if source.emission().independent_pictures() => {
+                0..=2
+            }
+            _ => 0..=0,
         };
-        let now = crate::clock::unix_now();
-        if !demand.live_at(now) {
+        let request = Arc::new(demand);
+        let mut accepted = false;
+        for rank in ranks {
+            if let Some(slot) = slots.get(usize::from(rank)) {
+                accepted |= self.request_at(slot.pending(kind), rank, &request);
+            }
+        }
+        accepted
+    }
+
+    #[allow(
+        clippy::disallowed_types,
+        reason = "share the same routed indication across the demanded publisher slots"
+    )]
+    fn request_at(
+        &self,
+        slot: &ArcSwapOption<Contributions>,
+        rank: u8,
+        request: &Arc<RefreshDemand>,
+    ) -> bool {
+        let demand = request.as_ref();
+        let now = Instant::now();
+        let unix_now = crate::clock::unix_now();
+        if !demand.live_at(rank, now, unix_now) {
             return false;
         }
-        if slot
-            .load()
-            .as_ref()
-            .is_none_or(|queued| !queued.live_at(now))
-        {
-            let request = Arc::new(demand);
-            slot.rcu(|current| {
-                if !request.live_at(now)
-                    || current.as_ref().is_some_and(|queued| queued.live_at(now))
-                {
-                    current.clone()
-                } else {
-                    Some(request.clone())
-                }
-            });
+        let requester = demand.requester();
+        // A loss report supersedes a pending acquisition, never the reverse.
+        let acquisition = matches!(demand, RefreshDemand::Acquisition(_));
+        let queued = |batch: &Contributions| {
+            batch.iter().any(|item| {
+                item.requester() == requester
+                    && (acquisition || !matches!(item.as_ref(), RefreshDemand::Acquisition(_)))
+                    && item.live_at(rank, now, unix_now)
+            })
+        };
+        if slot.load().as_deref().is_some_and(queued) {
+            return true;
+        }
+        let mut added = false;
+        let previous = slot.rcu(|current| {
+            added = false;
+            if current.as_deref().is_some_and(queued) || !request.live_at(rank, now, unix_now) {
+                return current.clone();
+            }
+            let contributions = current.as_deref().map_or(&[][..], Vec::as_slice);
+            let mut next =
+                Vec::with_capacity(contributions.len().saturating_add(1).min(MAX_BRANCHES));
+            next.extend(
+                contributions
+                    .iter()
+                    .filter(|item| {
+                        item.requester() != requester && item.live_at(rank, now, unix_now)
+                    })
+                    .cloned(),
+            );
+            if next.len() == MAX_BRANCHES {
+                return current.clone();
+            }
+            next.push(request.clone());
+            added = true;
+            Some(Arc::new(next))
+        });
+        if added {
             self.wake.wake_by_ref();
         }
-        true
+        added || previous.as_deref().is_some_and(queued)
     }
 }
 
@@ -918,7 +1072,27 @@ impl RefreshInbox {
     )]
     pub(crate) fn channel(
         wake: Waker,
-        refresh: bool,
+        refresh: Option<PictureRequest>,
+        measure: bool,
+        repair: bool,
+    ) -> (RefreshSignal, Self) {
+        Self::channels(
+            wake,
+            usize::from(refresh.is_some()),
+            refresh.unwrap_or(PictureRequest::Pli),
+            measure,
+            repair,
+        )
+    }
+
+    #[allow(
+        clippy::disallowed_types,
+        reason = "the source owns bounded refresh slots, matches hold only a weak sender"
+    )]
+    fn channels(
+        wake: Waker,
+        ranks: usize,
+        refresh_kind: PictureRequest,
         measure: bool,
         repair: bool,
     ) -> (RefreshSignal, Self) {
@@ -930,9 +1104,14 @@ impl RefreshInbox {
         let (measurements, reports) = measure
             .then(|| pulsebeam_queue::bounded(NonZeroUsize::MIN))
             .unzip();
-        let inbox = refresh.then(|| Arc::new(PictureSlots::default()));
+        let inbox = (ranks != 0).then(|| {
+            (0..ranks)
+                .map(|_| RefreshSlot::default())
+                .collect::<Arc<[_]>>()
+        });
         (
             RefreshSignal::Endpoint(EndpointSignal {
+                refresh_kind,
                 pending: inbox.as_ref().map(Arc::downgrade),
                 repairs: repairs.as_ref().map(|(tx, _)| Arc::downgrade(tx)),
                 wake,
@@ -954,27 +1133,49 @@ impl RefreshInbox {
         self.measurements.as_mut()?.try_recv().ok()
     }
 
+    fn clear_requests(&mut self) {
+        if let Some(slots) = &self.inbox {
+            for slot in slots.iter() {
+                slot.pli.store(None);
+                slot.fir.store(None);
+            }
+        }
+    }
+
     pub(crate) fn take(&mut self, unix_now: u64, defer: impl FnOnce() -> bool) -> bool {
-        // The client edge has one refresh action. Keep both authorities
-        // independent until dispatch, since either may have retired.
-        let Some(inbox) = &self.inbox else {
+        self.take_at(0, PictureRequest::Pli, unix_now, defer)
+    }
+
+    pub(crate) fn take_at(
+        &mut self,
+        rank: u8,
+        kind: PictureRequest,
+        unix_now: u64,
+        defer: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(slot) = self
+            .inbox
+            .as_ref()
+            .and_then(|slots| slots.get(usize::from(rank)))
+        else {
             return false;
         };
-        let mut dispatch = false;
-        let mut defer = Some(defer);
-        for slot in [&inbox.loss, &inbox.refresh] {
-            let current = slot.load();
-            let Some(request) = current.as_ref() else {
-                continue;
-            };
-            let live = request.live_at(unix_now);
-            if live && defer.take().is_some_and(|blocked| blocked()) {
-                return false;
-            }
-            slot.compare_and_swap(&current, None);
-            dispatch |= live;
+        let inbox = slot.pending(kind);
+        let current = inbox.load();
+        let Some(batch) = current.as_ref() else {
+            return false;
+        };
+        let now = Instant::now();
+        let live = batch.iter().any(|item| item.live_at(rank, now, unix_now));
+        if live && defer() {
+            return false;
         }
-        dispatch
+        // A new contributor also wakes the publisher. Never issue the old
+        // snapshot if a concurrent update kept its requests in the inbox.
+        let previous = inbox.compare_and_swap(&current, None);
+        live && previous
+            .as_ref()
+            .is_some_and(|old| std::ptr::eq(old.as_ref(), batch.as_ref()))
     }
 }
 
@@ -1029,6 +1230,32 @@ impl Packet {
 
     pub(crate) fn live_deadline(&self) -> Option<Instant> {
         self.deadline(MAX_AGE)
+    }
+
+    // Queue residence ends at admission. An admitted message can span many
+    // pacing turns, but cannot outlive its first fragment's repair window.
+    pub(crate) fn assembly_deadline(&self) -> Option<Instant> {
+        self.deadline(self.assembly_budget())
+    }
+
+    pub(crate) fn assembly_budget(&self) -> std::time::Duration {
+        if self.image.header().profile == Profile::Opaque
+            && self
+                .image
+                .extensions()
+                .any(|ext| ext.kind == pulsebeam_core::fabric::ExtensionKind::DependencyDescriptor)
+        {
+            MAX_REPAIR_LIFETIME
+        } else {
+            MAX_AGE
+        }
+    }
+
+    pub(crate) fn usable(&self, now: Instant) -> bool {
+        now >= self.arrival
+            && self
+                .assembly_deadline()
+                .is_some_and(|expires| now < expires)
     }
 
     pub(crate) fn live(&self, now: Instant) -> bool {
@@ -1095,9 +1322,53 @@ impl Sink {
 pub(crate) struct Subscriber {
     sink: Sink,
     inbox: Receiver<Delivery>,
+    // Not yet admitted. A delayed binding or blocked record can span several turns.
+    pending: VecDeque<Delivery>,
 }
 
 impl Subscriber {
+    pub(crate) fn defer_delivery(&mut self, delivery: Delivery) {
+        if self.pending.len() < SINK_RING.get() {
+            self.pending.push_back(delivery);
+        }
+    }
+
+    pub(crate) fn discard_pending(&mut self, id: NonZeroU64) {
+        self.pending.retain(|d| d.authority.id() != id);
+    }
+
+    pub(crate) fn resume_delivery(
+        &mut self,
+        ready: impl Fn(&Delivery) -> bool,
+    ) -> Option<Delivery> {
+        let at = self.pending.iter().position(ready)?;
+        self.pending.remove(at)
+    }
+
+    pub(crate) fn expire_pending(&mut self, now: Instant, unix_now: u64) {
+        self.pending.retain(|d| {
+            d.packet.assembly_deadline().is_some_and(|at| now < at)
+                && d.authority.is_live_at(unix_now)
+        });
+    }
+
+    pub(crate) fn pending_deadline(
+        &self,
+        now: Instant,
+        ready: impl Fn(&Delivery) -> bool,
+    ) -> Option<Instant> {
+        self.pending
+            .iter()
+            .filter_map(|d| {
+                if ready(d) {
+                    Some(now)
+                } else {
+                    d.packet.assembly_deadline()
+                }
+            })
+            .min()
+    }
+
     /// The consumer must still check the exact authority at admission.
     pub(crate) fn try_receive(&mut self) -> Option<Delivery> {
         self.inbox.try_recv().ok()
@@ -1127,6 +1398,7 @@ pub(crate) struct Match(Arc<Authority>);
     reason = "one atomic install/cutoff state and exact lifetime references"
 )]
 struct Authority {
+    viewer: ArcSwapOption<Viewer>,
     id: NonZeroU64,
     source: Source,
     sink: Arc<SinkState>,
@@ -1197,11 +1469,20 @@ impl std::fmt::Debug for Match {
 
 impl Match {
     pub(crate) fn samples_viewer(&self) -> bool {
-        self.grant().cutoff().demand().is_some() && self.source().emission().selects_dd_encoding()
+        self.grant().cutoff().demand().is_some() && self.source().emission().projects_targets()
     }
-    pub(crate) fn publish_viewer(&self, projection: Option<Projection>) {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "publish only changed allocator snapshots across workers"
+    )]
+    pub(crate) fn publish_viewer(&self, projection: Option<Viewer>) {
+        if self.source().emission().independent_pictures()
+            && self.0.viewer.load().as_deref() != projection.as_ref()
+        {
+            self.0.viewer.store(projection.map(Arc::new));
+        }
         if let Some(viewer) = projection
-            && let Some(mask) = std::num::NonZeroU32::new(viewer.mask())
+            && let Some(mask) = std::num::NonZeroU32::new(viewer.projection.mask())
         {
             self.grant().cutoff().project(mask);
         }
@@ -1212,29 +1493,123 @@ impl Match {
         self.grant().cutoff().demand().is_none() && self.request_refresh()
     }
 
+    pub(crate) fn picture_demand(&self) -> u32 {
+        self.0
+            .viewer
+            .load()
+            .as_deref()
+            .map_or(0, |viewer| viewer.projection.mask())
+    }
+
+    pub(crate) fn request_acquisition(&self) -> bool {
+        if self.source().emission().independent_pictures() {
+            return false;
+        }
+        // A selected direct decoder may require a remote entry even if
+        // its publisher sends no periodic IDR. The route owns that command.
+        if self.grant().cutoff().demand().is_some() || !self.profile().is_video() {
+            return self.request_refresh();
+        }
+        match &self.0.source.0.refresh {
+            Some(RefreshSignal::Endpoint(endpoint)) => endpoint.request(
+                PictureRequest::Pli,
+                RefreshDemand::Acquisition(self.clone()),
+            ),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn settle_acquisition(&self) {
+        let Some(RefreshSignal::Endpoint(endpoint)) = &self.0.source.0.refresh else {
+            return;
+        };
+        let Some(slots) = endpoint.pending.as_ref().and_then(Weak::upgrade) else {
+            return;
+        };
+        let Some(slot) = slots.first() else {
+            return;
+        };
+        let mine = |demand: &RefreshDemand| matches!(demand, RefreshDemand::Acquisition(viewer) if viewer.id() == self.id());
+        if slot.pli.load().is_none() {
+            return;
+        }
+        let mut wake = false;
+        slot.pli.rcu(|current| {
+            wake = false;
+            let batch = current.as_ref()?;
+            if !batch.iter().any(|item| mine(item)) {
+                return current.clone();
+            }
+            if batch.len() == 1 {
+                return None;
+            }
+            // Replacing the snapshot can defeat an in-flight publisher drain.
+            wake = true;
+            #[expect(
+                clippy::disallowed_types,
+                reason = "publish the same immutable contributor snapshot as EndpointSignal::request, without the settled viewer"
+            )]
+            let remaining = Arc::new(batch.iter().filter(|item| !mine(item)).cloned().collect());
+            Some(remaining)
+        });
+        if wake {
+            endpoint.wake.wake_by_ref();
+        }
+    }
+
     pub(crate) fn request_refresh(&self) -> bool {
-        self.request_picture(Need::Refresh)
+        // Local decoder acquisition uses the endpoint's refresh signal.
+        // On a Fabric binding it is a refresh command, not picture loss.
+        let kind = if self.grant().cutoff().demand().is_some() {
+            PictureRequest::Fir
+        } else {
+            PictureRequest::Pli
+        };
+        self.request_picture(kind, None)
     }
 
     pub(crate) fn request_loss(&self) -> bool {
-        self.request_picture(Need::Loss)
+        self.request_picture(PictureRequest::Pli, None)
     }
 
-    fn request_picture(&self, need: Need) -> bool {
+    pub(crate) fn request_picture(
+        &self,
+        kind: PictureRequest,
+        chain: Option<PictureChain>,
+    ) -> bool {
+        // A generic join or route callback cannot identify a damaged rank.
+        if self.source().emission().independent_pictures() != chain.is_some() {
+            return false;
+        }
         let cutoff = self.grant().cutoff();
-        if cutoff.demand().is_some() {
+        if chain.is_none() && cutoff.demand().is_some() {
             if !self.profile().is_video() || !self.is_live_at(crate::clock::unix_now()) {
                 return false;
             }
+            let need = match kind {
+                PictureRequest::Pli => Need::Loss,
+                PictureRequest::Fir => Need::Refresh,
+            };
             let authority = self.clone();
             return cutoff
                 .request_picture(need, move || authority.is_live_at(crate::clock::unix_now()));
         }
-        let refresh = match &self.0.source.0.refresh {
-            Some(RefreshSignal::Endpoint(endpoint)) => endpoint,
-            Some(RefreshSignal::Import(_)) | None => return false,
+        let demand = if let Some(chain) = chain {
+            let Some(expires) = Instant::now().checked_add(MAX_AGE) else {
+                return false;
+            };
+            RefreshDemand::Picture {
+                viewer: self.clone(),
+                chain,
+                expires,
+            }
+        } else {
+            RefreshDemand::Viewer(self.clone())
         };
-        refresh.request(RefreshDemand::Viewer(self.clone()))
+        match &self.0.source.0.refresh {
+            Some(RefreshSignal::Endpoint(endpoint)) => endpoint.request(kind, demand),
+            _ => false,
+        }
     }
 
     pub(crate) fn is_live_at(&self, unix_now: u64) -> bool {
@@ -1337,7 +1712,6 @@ pub(crate) struct Delivery {
     pub publication_worker: Option<usize>,
     pub authority: Match,
     pub packet: SharedPacket,
-    pub projected: u64,
     pub fills_hole: bool,
     pub repair: Option<Box<pulsebeam_rtc::RepairMiss>>,
     pub dd: Option<Arc<Dd>>,
@@ -1360,7 +1734,6 @@ impl ViewerRepair {
                 publication_worker: None,
                 authority: self.authority.clone(),
                 packet: packet.clone(),
-                projected: packet.position,
                 fills_hole: false,
                 repair: Some(Box::new(self.miss)),
                 dd: None,
@@ -1404,10 +1777,14 @@ struct IngressSlot {
     member: Option<u64>,
     source: Source,
     issued: u64,
+    count: usize,
 }
 
 impl IngressSlot {
     fn acquire(source: &Source) -> Option<Self> {
+        Self::reserve(source, 1)
+    }
+    fn reserve(source: &Source, count: usize) -> Option<Self> {
         if !source.authorized() {
             return None;
         }
@@ -1415,11 +1792,14 @@ impl IngressSlot {
             .0
             .scope
             .available
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_sub(count)
+            })
             .ok()?;
         Some(Self {
             member: None,
             issued: source.0.gate.fabric.next.load(Ordering::Relaxed),
+            count,
             source: source.clone(),
         })
     }
@@ -1431,7 +1811,7 @@ impl Drop for IngressSlot {
             .0
             .scope
             .available
-            .fetch_add(1, Ordering::Relaxed);
+            .fetch_add(self.count, Ordering::Relaxed);
     }
 }
 
@@ -1439,6 +1819,7 @@ enum Ingress {
     Install(Installed),
     Media(Media),
     Admitted(IngressSlot, Box<Fanout>),
+    Picture(picture::Batch),
     Padding {
         slot: IngressSlot,
         position: u64,
@@ -1532,7 +1913,9 @@ impl Installed {
         {
             return false;
         }
-        self.authority.request_direct_entry();
+        if self.authority.grant().cutoff().demand().is_none() {
+            self.authority.request_acquisition();
+        }
         true
     }
 }
@@ -1566,7 +1949,6 @@ struct Fanout {
     source: SourceKey,
     selection: Option<Selection>,
     packet: SharedPacket,
-    projected: u64,
     fills_hole: bool,
     dd: Option<Arc<Dd>>,
     frontier: Frontier,
@@ -1624,6 +2006,13 @@ impl Fanout {
                 || authority.id().get() > self.frontier.issued
                 || !authority.is_live_at(unix_now)
                 || !authority.grant().allows(self.selection)
+                || (publication.source.emission().independent_pictures()
+                    && self
+                        .selection
+                        .and_then(|s| s.select(authority.picture_demand()))
+                        .is_none_or(|decision| {
+                            decision.priority == pulsebeam_core::fabric::canonical::Priority::Prune
+                        }))
             {
                 continue;
             }
@@ -1635,7 +2024,6 @@ impl Fanout {
                 publication_worker: Some(worker),
                 authority: authority.clone(),
                 packet: self.packet.clone(),
-                projected: self.projected,
                 fills_hole: self.fills_hole,
                 repair: None,
                 dd: self.dd.clone(),
@@ -1648,6 +2036,9 @@ impl Fanout {
 struct Publication {
     source: Source,
     history: History,
+    normalizer: pulsebeam_core::dd::publication::Normalizer,
+    last_dd_refresh: Option<Instant>,
+    admitted: pulsebeam_core::rtp_window::Receipts<64>,
     // The lifecycle index names an exact install, never a second delivery path.
     receivers: BTreeMap<ReceiverKey, u64>,
     matches: BTreeMap<u64, Installed>,
@@ -1658,14 +2049,46 @@ impl Publication {
         Self {
             source,
             history: History::default(),
+            normalizer: Default::default(),
+            last_dd_refresh: None,
+            admitted: Default::default(),
             receivers: BTreeMap::new(),
             matches: BTreeMap::new(),
         }
     }
 
+    fn normalize(&mut self, packet: &mut SharedPacket, proof: &mut Dd) -> Result<(), ()> {
+        use pulsebeam_core::dd::{MAX_DD_LEN, publication::Failure};
+        let mut raw = [0; MAX_DD_LEN];
+        let len = match self.normalizer.encode(&mut proof.qualified, &mut raw) {
+            Ok(len) => len,
+            Err(Failure::Invalid) => return Err(()),
+            Err(Failure::Retire) => {
+                self.source.0.scope.gate.close();
+                return Err(());
+            }
+        };
+        let count = u8::try_from(proof.qualified.descriptor.frame_dependencies.dtis.len())
+            .map_err(|_| ())?;
+        let bytes = raw.get(..len).ok_or(())?;
+        if packet
+            .image
+            .dependencies()
+            .is_ok_and(|d| d.count() == count && d.bytes() == bytes)
+        {
+            return Ok(());
+        }
+        let image = packet.image.normalized_dd(count, bytes).map_err(|_| ())?;
+        if image.rtp_plaintext_len() > self.source.0.packet_budget {
+            return Err(());
+        }
+        SharedPacket::make_mut(packet).image = image;
+        Ok(())
+    }
+
     fn has_gap_before(&self, packet: &Packet, now: Instant) -> bool {
         self.history
-            .gap_before(packet, self.source.0.initial_sequence, now)
+            .gap_before(packet, &self.source.0, now)
             .is_some()
     }
 
@@ -1685,6 +2108,7 @@ struct Sweep {
 
 struct Held {
     ingress: Media,
+    selection: Option<Selection>,
     frontier: Frontier,
     deadline: Instant,
 }
@@ -1700,6 +2124,7 @@ pub(crate) struct Driver {
     branches: usize,
     frontier: u64,
     prefetched: Option<u64>,
+    picture: Option<(picture::Batch, Frontier)>,
     sweep: Option<Sweep>,
     fanout: Option<Fanout>,
     #[allow(
@@ -1851,7 +2276,7 @@ impl Driver {
         self.held.remove(&first)
     }
 
-    fn forward(&mut self, media: Media, now: Instant, observed: Frontier, released: bool) {
+    fn forward(&mut self, mut media: Media, now: Instant, observed: Frontier) {
         let source = &media.slot.source;
         let packet = &media.packet;
         if !source.authorized()
@@ -1863,12 +2288,26 @@ impl Driver {
         {
             return;
         }
+        if source.emission().independent_pictures() {
+            if packet.image.dependencies().is_ok() {
+                self.forward_fixed(source, media.packet, observed, media.audience);
+            }
+            return;
+        }
         let key = source.0.key;
         self.sources
             .entry(key)
             .or_insert_with(|| Publication::new(source.clone()));
+        // The inner RTP descriptor may be optional; only the outer
+        // selection was authenticated for the routed subscription.
         let selection = packet.selection();
-        self.edge(media, selection, now, observed, released);
+        if packet.remote() && source.emission().datagram_limit().is_some() {
+            let Some(client) = source.emission().client_image(&packet.image) else {
+                return;
+            };
+            SharedPacket::make_mut(&mut media.packet).image = client;
+        }
+        self.edge(media, selection, now, observed, false);
     }
 
     fn edge(
@@ -1908,12 +2347,24 @@ impl Driver {
             // Give reordered primaries a chance before advancing DD context.
             // Only continuous whole-stream matches can fill a settled hole.
             if publication.has_gap_before(&packet, now) {
-                let Some(deadline) = packet.deadline(REORDER_WAIT) else {
+                // An admitted record can straddle a hop repair. Keep compact
+                // suffixes in source order until their descriptor is provable.
+                let wait = if packet.remote()
+                    && source.emission().ordered
+                    && packet.image.extensions().any(|ext| {
+                        ext.kind == pulsebeam_core::fabric::ExtensionKind::DependencyDescriptor
+                    }) {
+                    ORDERED_REORDER_WAIT
+                } else {
+                    REORDER_WAIT
+                };
+                let Some(deadline) = packet.deadline(wait) else {
                     return;
                 };
                 // A full window can still accept its missing head. Only
                 // displace a held packet if another slot is actually needed.
-                let displaced = if self.held.len() == REORDER_PACKETS {
+                let limit = source.0.reorder_packets();
+                let displaced = if self.held.len() == limit {
                     self.held
                         .range((key, 0)..coordinate)
                         .next()
@@ -1922,7 +2373,7 @@ impl Driver {
                 } else {
                     None
                 };
-                if self.held.len() < REORDER_PACKETS {
+                if self.held.len() < limit {
                     self.held.insert(
                         coordinate,
                         Held {
@@ -1932,6 +2383,7 @@ impl Driver {
                                 audience,
                             },
                             frontier,
+                            selection,
                             deadline,
                         },
                     );
@@ -1939,9 +2391,9 @@ impl Driver {
                         return;
                     };
                     packet = first.ingress.packet;
-                    selection = packet.selection();
+                    selection = first.selection;
                     audience = first.ingress.audience;
-                    if !packet.live(now) {
+                    if !packet.usable(now) {
                         return;
                     }
                     first.frontier
@@ -1957,7 +2409,7 @@ impl Driver {
         let emission = publication.source.emission();
         let needs_proof = !packet.remote() && selection.is_none();
         let mut datagram = None;
-        if emission.datagram_limit().is_some() {
+        if !packet.remote() && emission.datagram_limit().is_some() {
             let Some(client) = emission.client_image(&packet.image) else {
                 return;
             };
@@ -1967,16 +2419,46 @@ impl Driver {
                 datagram = Some(original);
             }
         }
-        let export_proof = frontier.member.is_some() || !publication.matches.is_empty();
-        let Ok((projected, dd, fills_hole)) = publication.history.observe(
+        let described = !packet.remote()
+            && packet
+                .image
+                .extensions()
+                .any(|e| e.kind == pulsebeam_core::fabric::ExtensionKind::DependencyDescriptor);
+        let export_proof =
+            described || frontier.member.is_some() || !publication.matches.is_empty();
+        let observed = publication.history.observe(
             &mut packet,
             &mut frontier,
             export_proof,
             &publication.source.0,
             now,
-        ) else {
+        );
+        if described && (matches!(observed, Ok((None, false))) || gap && observed.is_err()) {
+            if publication.last_dd_refresh.is_none_or(|last| {
+                now.saturating_duration_since(last) >= crate::track::KEYFRAME_DEBOUNCE
+            }) {
+                publication.last_dd_refresh = Some(now);
+                publication
+                    .matches
+                    .values()
+                    .any(|route| route.authority.request_direct_entry());
+            }
+            return;
+        }
+        let Ok((mut dd, fills_hole)) = observed else {
             return;
         };
+        if described && let Some(proof) = &mut dd {
+            // An attachment can already expose a selection, but its template
+            // IDs are still in the publisher's namespace.
+            if emission.datagram_limit().is_none() {
+                if publication.normalize(&mut packet, proof).is_err() {
+                    return;
+                }
+                selection = packet.selection();
+            }
+            publication.last_dd_refresh = None;
+        }
         // A reordered client fragment can arrive before its structure. Only
         // the publishing edge may qualify it from the ordered source evidence.
         // An imported original never depends on this pass.
@@ -2020,7 +2502,6 @@ impl Driver {
             selection,
             source: publication.source.0.key,
             packet,
-            projected,
             fills_hole,
             dd: dd.map(Into::into),
             frontier,
@@ -2041,7 +2522,7 @@ impl Driver {
                 .get_mut(&fanout.source)
                 .is_some_and(|publication| {
                     publication.source.is_live()
-                        && fanout.packet.live(Instant::now())
+                        && fanout.packet.usable(Instant::now())
                         && !fanout.advance(
                             publication,
                             budget,
@@ -2088,20 +2569,32 @@ impl Service for Driver {
             }
             let now = Instant::now();
             if let Some(held) = self.release(now) {
-                self.forward(held.ingress, now, held.frontier, true);
+                if held.ingress.slot.source.authorized() && held.ingress.packet.usable(now) {
+                    self.edge(held.ingress, held.selection, now, held.frontier, true);
+                }
+            } else if let Some((batch, frontier)) = self.picture.take() {
+                self.forward_picture(batch, frontier);
             } else if let Ok(ingress) = self.packets.try_recv() {
                 // Another worker may have enqueued this packet during this turn.
                 let observed = self.prefetched.take().unwrap_or(self.frontier);
                 let now = Instant::now();
                 match ingress {
                     Ingress::Install(route) => self.install(route),
+                    Ingress::Picture(batch) => {
+                        let frontier = Frontier {
+                            issued: batch.slot.issued,
+                            member: None,
+                            applied: observed,
+                        };
+                        self.forward_picture(batch, frontier);
+                    }
                     Ingress::Media(media) => {
                         let frontier = Frontier {
                             member: media.slot.member,
                             issued: media.slot.issued,
                             applied: observed,
                         };
-                        self.forward(media, now, frontier, false);
+                        self.forward(media, now, frontier);
                     }
                     Ingress::Admitted(slot, fanout) => {
                         if slot.source.authorized() && fanout.packet.live(now) {
@@ -2141,6 +2634,7 @@ impl Service for Driver {
         let deadline = self.next_held(Instant::now()).map(|(due, _)| due);
         if io.poll_deadline(cx, deadline).is_ready()
             || self.fanout.is_some()
+            || self.picture.is_some()
             || self.sweep.is_some()
             || self.dirty.load(Ordering::Acquire)
             || lifecycle == Poll::Ready(true)

@@ -1757,7 +1757,12 @@ mod tests {
         let id = key.publication_id();
         let (_control, actor, _driver) = Control::fixture(key);
         let endpoint = || {
-            let (signal, inbox) = RefreshInbox::channel(Waker::noop().clone(), true, false, false);
+            let (signal, inbox) = RefreshInbox::channel(
+                Waker::noop().clone(),
+                Some(pulsebeam_rtc::PictureRequest::Pli),
+                false,
+                false,
+            );
             (
                 actor
                     .publisher(

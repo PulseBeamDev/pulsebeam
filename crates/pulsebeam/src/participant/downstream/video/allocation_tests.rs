@@ -1,12 +1,11 @@
 use super::alloc_test_support::{state_of_mut, video_track_with_states};
 use super::*;
-use crate::media::SimulcastLayer;
 
 fn camera() -> (Track, LayerStates) {
     let (tx, built, mut states) = video_track_with_states(
         crate::entity::fixture_participant_id(),
         Mid::from("v0"),
-        ["q", "h", "f"].map(SimulcastLayer::new).to_vec(),
+        ["q", "h", "f"].map(Rid::from).to_vec(),
     );
     let track = Track::video(tx.meta, built.layers().to_vec());
     for (quality, bitrate) in [
@@ -26,12 +25,12 @@ fn scalable_camera() -> (Track, LayerStates) {
     let (tx, built, mut states) = video_track_with_states(
         crate::entity::fixture_participant_id(),
         Mid::from("v0"),
-        vec![SimulcastLayer::new("f")],
+        vec![Rid::from("f")],
     );
     let track = Track::video(tx.meta, built.layers().to_vec());
-    let layer = track.by_quality(LayerQuality::High).unwrap();
+    let layer = track.lowest_quality().unwrap();
     let state = state_of_mut(&mut states, layer);
-    state.update_for_test().bitrate(300_000);
+    state.update_for_test().bitrate(300_000).set_height(720);
     state.set_decode_target_count(3);
     state.set_temporal_ladder(&[50, 150, 300], 30);
     state.decode_target_heights = [720; 3];
@@ -39,6 +38,11 @@ fn scalable_camera() -> (Track, LayerStates) {
 }
 
 fn view<'a>(track: &'a Track, key: DownstreamSlotKey, mid: &str, priority: u32) -> SlotView<'a> {
+    let current = track
+        .layers()
+        .iter()
+        .max_by_key(|layer| layer.quality)
+        .unwrap();
     SlotView {
         key,
         output: Mid::from(mid).into(),
@@ -49,10 +53,8 @@ fn view<'a>(track: &'a Track, key: DownstreamSlotKey, mid: &str, priority: u32) 
         min_fps: 0,
         priority,
         track,
-        current_stream: track
-            .by_quality(LayerQuality::High)
-            .map(TrackLayer::stream_id),
-        current_quality: LayerQuality::High,
+        current_stream: Some(current.stream_id()),
+        current_quality: current.quality,
         current_decode_target: DecodeTargetSelection::Full,
         forwarding: true,
     }
@@ -425,7 +427,7 @@ fn temporal_only_minimums_are_reserved_before_full_frame_rate_upgrades() {
 #[test]
 fn unknown_fps_protection_prefers_full_temporal_service_when_affordable() {
     let (track, mut states) = scalable_camera();
-    let layer = track.by_quality(LayerQuality::High).unwrap();
+    let layer = track.lowest_quality().unwrap();
     state_of_mut(&mut states, layer).full_fps = 0;
     let mut keys = SlotMap::<DownstreamSlotKey, ()>::with_key();
     let key = keys.insert(());
@@ -447,7 +449,7 @@ fn unknown_fps_protection_prefers_full_temporal_service_when_affordable() {
 #[test]
 fn frame_rate_only_demand_keeps_full_rate_with_unknown_spatial_targets() {
     let (track, mut states) = scalable_camera();
-    let layer = track.by_quality(LayerQuality::High).unwrap();
+    let layer = track.lowest_quality().unwrap();
     state_of_mut(&mut states, layer).decode_target_heights = [0; 3];
     let mut keys = SlotMap::<DownstreamSlotKey, ()>::with_key();
     let key = keys.insert(());
@@ -528,7 +530,7 @@ fn unavailable_fps_and_height_minimums_get_the_best_available_source() {
 #[test]
 fn spatial_decode_target_minimum_is_joint_with_the_temporal_minimum() {
     let (track, mut states) = scalable_camera();
-    let layer = track.by_quality(LayerQuality::High).unwrap();
+    let layer = track.lowest_quality().unwrap();
     state_of_mut(&mut states, layer).decode_target_heights = [180, 360, 720];
     let mut keys = SlotMap::<DownstreamSlotKey, ()>::with_key();
     let key = keys.insert(());

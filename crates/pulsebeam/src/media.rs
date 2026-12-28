@@ -154,20 +154,7 @@ media_number!(Pt, u8);
 
 #[derive(Clone, Copy, Debug)]
 pub struct KeyframeRequest {
+    pub kind: pulsebeam_rtc::PictureRequest,
     pub mid: Mid,
     pub rid: Option<Rid>,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct SimulcastLayer {
-    pub rid: Rid,
-}
-
-impl SimulcastLayer {
-    #[cfg(test)]
-    pub fn new(rid: &str) -> Self {
-        Self {
-            rid: Rid::from(rid),
-        }
-    }
 }

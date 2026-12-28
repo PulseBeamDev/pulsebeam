@@ -8,11 +8,13 @@ use crate::participant::policy::{ExecutionFailureKind, PublicationExecution};
 use pulsebeam_proto::state as wire;
 use pulsebeam_rtc::{CompiledRtpBinding, CompiledRtpConfigurationPatch};
 
+mod pictures;
 #[cfg(test)]
 mod tests;
 
 struct RtpPublication {
-    profile: pulsebeam_core::fabric::Profile,
+    profile: crate::control::native::PublicationProfile,
+    pictures: Option<Box<pictures::Group>>,
     track: Track,
     slot: Option<UpstreamSlotKey>,
     binding: CompiledRtpBinding,
@@ -33,6 +35,15 @@ pub(super) struct NativeRtp {
 }
 
 impl NativeRtp {
+    fn register(&mut self, reference: u64, mid: Mid, source: RtpPublication) {
+        self.tracks.insert(*source.track.id().as_bytes(), reference);
+        self.mids.insert(mid, reference);
+        for encoding in &source.binding.description().encodings {
+            self.ssrcs.insert(encoding.primary, reference);
+        }
+        self.publications.insert(reference, source);
+    }
+
     pub(super) fn owns_reference(&self, reference: u64) -> bool {
         self.publications.contains_key(&reference)
     }
@@ -118,6 +129,13 @@ impl NativeRtp {
         if source.track.id() != track {
             return false;
         }
+        if matches!(
+            source.profile,
+            crate::control::native::PublicationProfile::Pictures(_)
+        ) && source.lifetime.is_some_and(|current| current != handle)
+        {
+            return false;
+        }
         source.lifetime = Some(handle);
         true
     }
@@ -156,6 +174,7 @@ impl NativeRtp {
             }
         }
         source.lifetime = None;
+        source.pictures = None;
     }
 }
 
@@ -186,16 +205,16 @@ impl Connection {
         lifetime: PublicationLifetime,
     ) -> Option<(crate::track::TrackMeta, RtpIngress)> {
         let source = self.fabric_publication(publication, lifetime)?;
-        if source.described {
-            return None;
-        }
-        let [encoding] = source.binding.description().encodings.as_slice() else {
+        let crate::control::native::PublicationProfile::Packets(profile) = source.profile else {
             return None;
         };
-        let binding = self.fabric_encoding_binding(source, encoding)?;
+        if source.described || source.binding.description().encodings.len() != 1 {
+            return None;
+        }
+        let binding = self.fabric_encoding_binding(source, 0)?;
         let ingress = match &source.track {
             Track::Data(data) => RtpIngress::bind_opaque(binding, data.facts)?,
-            _ => RtpIngress::bind_local_endpoint(source.profile, binding)?,
+            _ => RtpIngress::bind_local_endpoint(profile, binding)?,
         };
         Some((source.track.meta().clone(), ingress))
     }
@@ -210,12 +229,17 @@ impl Connection {
     )> {
         let source = self.fabric_publication(publication, lifetime)?;
         let description = source.binding.description();
-        if !source.described {
+        if !source.described
+            || !matches!(
+                source.profile,
+                crate::control::native::PublicationProfile::Packets(_)
+            )
+        {
             return None;
         }
         let mut ingresses = arrayvec::ArrayVec::new();
-        for encoding in &description.encodings {
-            let binding = self.fabric_encoding_binding(source, encoding)?;
+        for rank in 0..description.encodings.len() {
+            let binding = self.fabric_encoding_binding(source, rank)?;
             ingresses
                 .try_push(match &source.track {
                     Track::Data(data) => RtpIngress::bind_opaque(binding, data.facts)?,
@@ -245,20 +269,12 @@ impl Connection {
     fn fabric_encoding_binding<'a>(
         &'a self,
         source: &RtpPublication,
-        encoding: &pulsebeam_rtc::RtpEncoding,
+        rank: usize,
     ) -> Option<pulsebeam_rtc::RtpReceiveBinding<'a>> {
-        if self.media_ingress.contains_key(&encoding.primary) {
-            return None;
-        }
-        let description = source.binding.description();
-        let binding = self.transport.rtp_receive_binding(encoding.primary)?;
-        (binding.mid == description.mid
-            && binding.rid == encoding.rid.as_deref()
-            && binding.primary_ssrc == encoding.primary
-            && binding.primary_codec.payload_type == description.codec.payload_type
-            && binding.repair_payload_type == description.codec.repair_payload_type
-            && binding.declared_repair_ssrc == encoding.repair)
-            .then_some(binding)
+        let binding = self
+            .transport
+            .rtp_receive_binding_at(&source.binding, rank)?;
+        (!self.media_ingress.contains_key(&binding.primary_ssrc)).then_some(binding)
     }
 
     pub(crate) fn native_rtp_execution_bytes(spec_bytes: usize, encodings: usize) -> usize {
@@ -325,6 +341,9 @@ impl Connection {
                 if let Some(source) = self.native_rtp.publications.get_mut(&reference) {
                     source.enabled = enabled;
                     source.binding = binding;
+                    if !active && let Some(group) = &mut source.pictures {
+                        group.pause();
+                    }
                 }
                 if active && monitored {
                     self.native_rtp.active.insert(reference);
@@ -366,20 +385,13 @@ impl Connection {
             TrackKind::Audio => None,
             TrackKind::Data if !described => None,
             TrackKind::Video | TrackKind::Data => {
-                let encodings = binding
-                    .description()
-                    .encodings
-                    .iter()
-                    .map(|encoding| {
-                        encoding
-                            .rid
-                            .as_deref()
-                            .map(crate::media::Rid::new)
-                            .transpose()
-                            .map(|rid| (encoding.primary.into(), rid))
-                    })
-                    .collect::<Result<Vec<_>, _>>();
-                let Ok(encodings) = encodings else {
+                let Some(encodings) = track::RankedEncodings::ssrcs(
+                    binding
+                        .description()
+                        .encodings
+                        .iter()
+                        .map(|encoding| (encoding.primary.into(), encoding.rid.as_deref())),
+                ) else {
                     self.complete_native_preparation(
                         work,
                         Err(ExecutionFailureKind::Unsupported.into()),
@@ -432,7 +444,7 @@ impl Connection {
             self.upstream
                 .insert_managed_track(|| {
                     let (mut upstream, mut track) = match monitored {
-                        Some(encodings) => track::new_layered_ssrcs(meta, encodings, opaque),
+                        Some(encodings) => track::new_layered_encodings(meta, opaque, encodings),
                         None => track::new_audio(meta),
                     };
                     match &mut track {
@@ -472,15 +484,12 @@ impl Connection {
         };
         self.native_execution.finish(work.scope());
         let id = track.id();
-        self.native_rtp.tracks.insert(*id.as_bytes(), reference);
-        self.native_rtp.mids.insert(mid, reference);
-        for encoding in &binding.description().encodings {
-            self.native_rtp.ssrcs.insert(encoding.primary, reference);
-        }
-        self.native_rtp.publications.insert(
+        self.native_rtp.register(
             reference,
+            mid,
             RtpPublication {
                 profile,
+                pictures: None,
                 track: track.clone(),
                 slot,
                 binding,
@@ -524,6 +533,9 @@ impl Connection {
         }
         source.demanded = demanded;
         let active = source.enabled && demanded;
+        if !active && let Some(group) = &mut source.pictures {
+            group.pause();
+        }
         if active && source.slot.is_some() {
             for encoding in &source.binding.description().encodings {
                 if let Some(binding) = self.media_ingress.get_mut(&encoding.primary) {

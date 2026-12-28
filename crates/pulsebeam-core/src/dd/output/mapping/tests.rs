@@ -21,16 +21,45 @@ fn packet(source: u8, sequence: u64, mode: Mode, entry: bool, q: &Qualified) -> 
 }
 
 #[test]
+fn late_message_join_preserves_frame_number_and_gap_across_wrap() {
+    let mut context = SourceContext::default();
+    let mut output = OutputMapper::preserve_first_frame();
+    let mut receiver = DependencyDescriptorReader::new();
+    let now = Instant::now();
+    for (sequence, frame) in [(100, 65_535_u64), (101, 65_537)] {
+        let [.., hi, lo] = frame.to_be_bytes();
+        let raw = [0xc0, hi, lo, 0x80, 0, 0xe0];
+        let q = context.observe(sequence, Some(&raw)).unwrap().unwrap();
+        let mut input = packet(1, sequence, Mode::Whole, false, &q);
+        input.dd.as_mut().unwrap().frame = frame;
+        output
+            .offer(now, now + Duration::from_secs(1), input, |bytes| {
+                let dd = receiver.read(bytes.unwrap()).unwrap();
+                assert_eq!(dd.frame_number, q.descriptor.frame_number);
+                true
+            })
+            .unwrap();
+    }
+}
+
+#[test]
 fn appendix_filtered_h264_and_av1_rewrite_masks_without_changing_dependencies() {
     for pair in [HF, AF] {
         let mut context = SourceContext::default();
         let mut receiver = DependencyDescriptorReader::new();
+        let mut normalizer = crate::dd::publication::Normalizer::default();
         let mut output = OutputMapper::new(77);
         let now = Instant::now();
         let until = now + Duration::from_millis(120);
         for (sequence, raw) in (100..).zip(pair) {
-            let q = context.observe(sequence, Some(raw)).unwrap().unwrap();
-            let target = u8::try_from(q.active_targets.trailing_zeros()).unwrap();
+            let mut q = context.observe(sequence, Some(raw)).unwrap().unwrap();
+            let mut wire = [0; MAX_DD_LEN];
+            let len = normalizer.encode(&mut q, &mut wire).unwrap();
+            if sequence != 100 {
+                assert!(len > raw.len());
+                assert!(q.descriptor.fields.custom_dtis());
+            }
+            let target = u8::try_from(q.active_targets.unwrap().trailing_zeros()).unwrap();
             output
                 .offer(
                     now,
@@ -55,6 +84,40 @@ fn appendix_filtered_h264_and_av1_rewrite_masks_without_changing_dependencies() 
                 )
                 .unwrap();
         }
+    }
+}
+
+#[test]
+fn client_keeps_an_explicit_dti_when_the_committed_row_differs() {
+    use crate::dd::DecodeTargetIndication::{Required, Switch};
+    let mut context = SourceContext::default();
+    let mut output = OutputMapper::new(77);
+    let mut receiver = DependencyDescriptorReader::new();
+    let now = Instant::now();
+    let mut entry = AF[0].to_vec();
+    entry[0] |= 0x40;
+    for (sequence, raw) in (100..).zip([entry.as_slice(), &[0xc0, 0, 43]]) {
+        let mut q = context.observe(sequence, Some(raw)).unwrap().unwrap();
+        if sequence == 101 {
+            let dti = &mut q.descriptor.frame_dependencies.dtis[0];
+            *dti = if *dti == Required { Switch } else { Required };
+            q.descriptor.fields.set_custom_dtis(true);
+        }
+        output
+            .offer(
+                now,
+                now + Duration::from_millis(120),
+                packet(1, sequence, Mode::Whole, sequence == 100, &q),
+                |bytes| {
+                    let dd = receiver.read(bytes.unwrap()).unwrap();
+                    assert_eq!(dd.frame_dependencies, q.descriptor.frame_dependencies);
+                    if sequence == 101 {
+                        assert!(dd.fields.custom_dtis());
+                    }
+                    true
+                },
+            )
+            .unwrap();
     }
 }
 
@@ -272,6 +335,22 @@ fn refused_bootstrap_and_context_loss_do_not_publish_references() {
             now,
             until,
             packet(1, 102, Mode::Whole, false, &delta),
+            |_| unreachable!()
+        ),
+        Err(Rejected::Bootstrap)
+    );
+    // A genuinely undescribed original may still use the whole-stream path.
+    assert_eq!(
+        output.offer(
+            now,
+            until,
+            Packet {
+                source: 1,
+                output_sequence: 102,
+                mode: Mode::Whole,
+                entry: false,
+                dd: None
+            },
             |bytes| bytes.is_none()
         ),
         Ok(())

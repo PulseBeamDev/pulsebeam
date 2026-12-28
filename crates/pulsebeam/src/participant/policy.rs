@@ -122,7 +122,6 @@ pub(crate) struct ReceiverExecution {
 }
 
 pub(crate) struct ReceiverRtpConfiguration {
-    pub profile: pulsebeam_core::fabric::Profile,
     pub binding: CompiledRtpBinding,
     pub require_exact_fid: bool,
     pub mid: Mid,

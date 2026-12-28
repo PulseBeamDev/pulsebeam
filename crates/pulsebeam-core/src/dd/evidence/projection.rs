@@ -65,11 +65,11 @@ impl ProjectionEvidence {
                         mask
                     }
                 })
-                & qualified.active_targets;
+                & qualified.active_targets?;
         (absent != 0).then_some(Self {
             origin: qualified.structure_origin,
             attachment: qualified.structure_sequence,
-            active: qualified.active_targets,
+            active: qualified.active_targets?,
             absent,
         })
     }
@@ -128,7 +128,7 @@ mod tests {
                 },
                 ..Default::default()
             },
-            active_targets: 0b111,
+            active_targets: Some(0b111),
             structure_origin: 12,
             structure_sequence: 20,
             target_chains: Default::default(),

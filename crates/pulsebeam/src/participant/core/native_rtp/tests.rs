@@ -204,6 +204,13 @@ fn whole_opus_ingress_uses_the_committed_owner_and_lifetime_before_first_packet(
                 .as_str()
                 .into(),
         });
+    rtp.header_extensions
+        .push(wire::RtpHeaderExtensionParameters {
+            id: 4,
+            uri: wire::RtpHeaderExtensionType::RtpHeaderExtensionDependencyDescriptor
+                .as_str()
+                .into(),
+        });
     participant.change(1, 1, Some(declaration), &mut sink);
     let published = sink.published()[0];
     let lifetime = PublicationLifetime(1);
@@ -228,7 +235,10 @@ fn whole_opus_ingress_uses_the_committed_owner_and_lifetime_before_first_packet(
         Some(ingress.emission()),
         crate::fabric::Emission::new(
             pulsebeam_core::fabric::Profile::Opus,
-            &[pulsebeam_core::fabric::ExtensionKind::AudioLevel],
+            &[
+                pulsebeam_core::fabric::ExtensionKind::AudioLevel,
+                pulsebeam_core::fabric::ExtensionKind::DependencyDescriptor,
+            ],
         ),
     );
     assert!(

@@ -33,7 +33,11 @@ impl Emission {
         // The authenticated publication and installed match select the output.
         let bytes = image.shared_payload();
         let ssrc = RtpPacket::parse(&bytes).ok()?.ssrc();
-        let inner = self.channel(ssrc)?.parse(&bytes).ok()?;
+        let mut inner = self.channel(ssrc)?.parse(&bytes).ok()?;
+        if self.admission_clock && inner.descriptor.is_none() {
+            inner.marker = true;
+            inner.timestamp = image.header().timestamp;
+        }
         let position = image.header().position;
         if inner.sequence != low16(position) || inner.payload.is_empty() {
             return None;
@@ -41,7 +45,12 @@ impl Emission {
         if self.selects_dd_encoding() && image.extensions().next()?.value != inner.descriptor? {
             return None;
         }
-        let packet = channel_image(position, inner, bytes.slice_ref(inner.payload))?;
+        let mut packet = channel_image(position, inner, bytes.slice_ref(inner.payload))?;
+        if self.selects_dd_encoding()
+            && let Ok(dd) = image.dependencies()
+        {
+            packet = packet.with_target_count(dd.count()).ok()?;
+        }
         self.accepts(&packet).then_some(packet)
     }
 }

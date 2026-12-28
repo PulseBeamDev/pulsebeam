@@ -18,20 +18,7 @@ impl std::fmt::Debug for LayerQuality {
 }
 
 impl LayerQuality {
-    pub fn from_rid(rid: Option<&str>) -> Self {
-        match rid {
-            Some("f") => LayerQuality::High,
-            Some("h") => LayerQuality::Medium,
-            Some("q") => LayerQuality::Low,
-            other => {
-                debug_assert!(
-                    other.is_none(),
-                    "unrecognized simulcast rid {other:?}, defaulting to Low"
-                );
-                LayerQuality::Low
-            }
-        }
-    }
+    pub const RANKS: [Self; 3] = [Self::Low, Self::Medium, Self::High];
 
     pub fn seed_bitrate_bps(self) -> u64 {
         match self {
@@ -47,22 +34,5 @@ impl LayerQuality {
             LayerQuality::Medium => 360,
             LayerQuality::Low => 180,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn from_rid_is_order_independent() {
-        assert_eq!(LayerQuality::from_rid(Some("f")), LayerQuality::High);
-        assert_eq!(LayerQuality::from_rid(Some("h")), LayerQuality::Medium);
-        assert_eq!(LayerQuality::from_rid(Some("q")), LayerQuality::Low);
-    }
-
-    #[test]
-    fn from_rid_none_defaults_to_low() {
-        assert_eq!(LayerQuality::from_rid(None), LayerQuality::Low);
     }
 }

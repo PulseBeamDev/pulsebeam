@@ -45,6 +45,8 @@ pub enum NegotiatorError {
     SlotsLimit(MediaType, Direction, usize),
     #[error("SendRecv or inactive direction is not supported for {0}")]
     DirectionNotSupported(MediaType),
+    #[error("WHIP requires a single primary encoding; offer one RID and at most one primary SSRC")]
+    MultipleWhipEncodings,
     #[error("negotiated media resources are inconsistent")]
     InvalidResources,
 }
@@ -131,7 +133,7 @@ impl NegotiatedResources {
                 .inbound_for_sender_index(media.media_index)
                 .ok_or(NegotiatorError::InvalidResources)?;
             if inbound.rids.len() > 1 || inbound.primary_ssrcs.len() > 1 {
-                return Err(NegotiatorError::InvalidResources);
+                return Err(NegotiatorError::MultipleWhipEncodings);
             }
 
             media.publish_name = Some(match overrides.get(media.kind) {
@@ -253,6 +255,82 @@ impl Negotiator {
         rtp_capabilities: Option<pulsebeam_rtc::RtpCapabilities>,
     ) -> Result<(AcceptedConnection, String, NegotiatedResources), NegotiatorError> {
         self.answer_validated(Self::parse_offer(offer)?, creds, at, rtp_capabilities)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn create_whep_answer(
+        &mut self,
+        offer: String,
+        creds: IceCredentials,
+        at: Instant,
+        track: &crate::track::Track,
+    ) -> Result<(AcceptedConnection, String, NegotiatedResources), super::controller::ControllerError>
+    {
+        let kind = match track {
+            crate::track::Track::Audio(_) => MediaKind::Audio,
+            crate::track::Track::Video(_) => MediaKind::Video,
+            crate::track::Track::Data(_) => return Err(NegotiatorError::InvalidResources.into()),
+        };
+        let mut bindings = super::sdp::MediaTracks::default();
+        bindings
+            .insert(
+                kind,
+                WhepBinding {
+                    room: track.meta().room,
+                    publication: track.id(),
+                    lifetime: crate::keys::PublicationLifetime(1),
+                },
+            )
+            .map_err(|_| NegotiatorError::InvalidResources)?;
+        self.answer_whep(Self::parse_offer(offer)?, creds, at, &bindings, |_| {
+            Some(track)
+        })
+    }
+
+    pub(super) fn answer_whep<'a>(
+        &mut self,
+        offer: ValidatedOffer,
+        creds: IceCredentials,
+        at: Instant,
+        bindings: &super::sdp::MediaTracks<WhepBinding>,
+        resolve: impl Fn(&WhepBinding) -> Option<&'a crate::track::Track>,
+    ) -> Result<(AcceptedConnection, String, NegotiatedResources), super::controller::ControllerError>
+    {
+        use super::controller::ControllerError;
+        let mut formats = super::sdp::MediaTracks::default();
+        let mut video = None;
+        for (kind, binding) in bindings.iter() {
+            let track = resolve(binding).ok_or(ControllerError::SourceUnavailable)?;
+            if kind == MediaKind::Video {
+                video = Some(track);
+            }
+            let format = match track {
+                crate::track::Track::Audio(audio) => audio.format.as_ref(),
+                crate::track::Track::Video(video) => video.format.as_ref(),
+                crate::track::Track::Data(_) => None,
+            }
+            .ok_or(ControllerError::SourceIncompatible)?;
+            formats
+                .insert(kind, format.clone())
+                .map_err(|_| NegotiatorError::InvalidResources)?;
+        }
+        let offer = offer.with_single_codec(move |codec, fmtp| {
+            let Some(receiving) = super::sdp::offered_format(codec, fmtp) else {
+                return false;
+            };
+            formats
+                .get(codec.profile.kind())
+                .is_some_and(|format| super::sdp::codec_compatible(format, &receiving))
+        });
+        let (rtc, answer, mut resources) = match self.answer_validated(offer, creds, at, None) {
+            Err(NegotiatorError::Rtc(AcceptError::NoMatchingCodec)) => {
+                return Err(ControllerError::SourceIncompatible);
+            }
+            result => result?,
+        };
+        resources.bind_whep(bindings)?;
+        resources.whep_video = video.cloned().map(Box::new);
+        Ok((rtc, answer, resources))
     }
 
     pub(super) fn answer_validated(
@@ -714,23 +792,20 @@ mod tests {
         assert!(!audio.contains("a=ssrc:"));
     }
 
-    #[test]
-    fn native_bootstrap_keeps_mixed_video_payloads_and_transport_feedback() {
+    fn bootstrap_transport(bundle: &str) -> (String, String) {
         let base = chrome_like_offer(Direction::SendOnly);
-        let (session, _) = base.split_once("m=video ").expect("video offer");
+        let (session, _) = base.split_once("m=video ").unwrap();
         let session = session
             .lines()
             .map(|line| {
                 if line.starts_with("a=group:BUNDLE") {
-                    "a=group:BUNDLE h264 av1"
+                    bundle
                 } else {
                     line
                 }
             })
             .collect::<Vec<_>>()
             .join("\r\n");
-        // Retain the actual transport fields generated by the fixture. Supply
-        // distinct video PT/RTX pairs to detect cross-section remapping.
         let transport = base
             .lines()
             .filter(|line| {
@@ -740,6 +815,141 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\r\n");
+        (session, transport)
+    }
+
+    #[test]
+    fn web_opus_template_selects_one_exact_format_in_both_directions() {
+        use crate::control::rtp;
+        use pulsebeam_rtc::{MID_EXTENSION, MediaDirection, TWCC_EXTENSION};
+        let (session, transport) = bootstrap_transport("a=group:BUNDLE v a");
+        let shared = format!(
+            "c=IN IP4 0.0.0.0\r\n{transport}\r\na=rtcp-mux\r\na=extmap:1 {MID_EXTENSION}\r\na=extmap:3 {TWCC_EXTENSION}\r\n"
+        );
+        let video = format!(
+            "m=video 9 UDP/TLS/RTP/SAVPF 102\r\n{shared}a=mid:v\r\na=sendonly\r\na=rtpmap:102 H264/90000\r\na=fmtp:102 profile-level-id=42e01f;packetization-mode=1;level-asymmetry-allowed=1\r\na=rtcp-fb:102 transport-cc\r\na=ssrc:20 cname:video\r\n"
+        );
+        let offer = |fmtp, source| {
+            format!(
+                "{session}\r\n{video}m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n{shared}a=mid:a\r\na=inactive\r\na=rtpmap:111 opus/48000/2\r\na=rtcp-fb:111 transport-cc\r\na=fmtp:111 {fmtp}\r\n{source}"
+            )
+        };
+        let accept = |sdp| {
+            let validated = Negotiator::parse_native_web_offer(sdp)?;
+            let capabilities = rtp::bootstrap_capabilities(&validated);
+            let transport = rtp::transport_capabilities(&capabilities).unwrap();
+            negotiator().answer_validated(
+                validated,
+                test_credentials(),
+                Instant::now(),
+                Some(transport),
+            )
+        };
+        let stock = "minptime=10;useinbandfec=1";
+        let stereo = "maxplaybackrate=48000;stereo=1;useinbandfec=1";
+        let cname = "a=ssrc:42 cname:voice\r\n";
+        let native = offer(stock, "a=rtpmap:63 red/48000/2\r\na=fmtp:63 111/111\r\n")
+            .replace("SAVPF 111", "SAVPF 111 63");
+        for (fmtp, sdp) in [
+            (stock, native),
+            (stock, offer(stock, "")),
+            (stereo, offer(stereo, cname)),
+        ] {
+            let (accepted, answer, resources) = accept(sdp).unwrap();
+            assert_eq!(resources.media.len(), 1);
+            let audio = answer.split_once("m=audio ").unwrap().1;
+            assert!(!audio.contains("a=ssrc:"));
+            assert!(!audio.contains("red/48000"));
+            assert!(audio.contains("a=inactive\r\n"));
+            let expected = fmtp
+                .split(';')
+                .map(|field| {
+                    let (name, value) = field.split_once('=').unwrap();
+                    assert!(audio.contains(field));
+                    (name.to_owned(), value.to_owned())
+                })
+                .collect::<std::collections::BTreeMap<_, _>>();
+            for direction in [MediaDirection::SendOnly, MediaDirection::ReceiveOnly] {
+                let template = accepted
+                    .rtp_templates
+                    .iter()
+                    .find(|t| t.direction == direction && t.codec.payload_type == 111)
+                    .unwrap();
+                assert_eq!(template.codec.parameters.fmtp, expected);
+                assert_eq!(template.codec.repair_payload_type, None);
+            }
+        }
+        for bad in [
+            offer(stereo, "a=ssrc:20 cname:voice\r\n"),
+            offer(stereo, "a=ssrc:0 cname:voice\r\n"),
+            offer(stereo, "a=ssrc:42 msid:stream track\r\n"),
+            offer(stereo, "a=ssrc:42 cname:two words\r\n"),
+            offer(stereo, "a=ssrc:42 cname:x\r\na=ssrc:42 cname:x\r\n"),
+            offer(stereo, "a=ssrc:42 cname:x\r\na=ssrc:43 cname:x\r\n"),
+            offer(stereo, "a=ssrc-group:FID 42 43\r\n"),
+            offer(stereo, "a=rid:q send\r\n"),
+            offer(stereo, cname).replace("stereo=1", "stereo=0"),
+            offer(stereo, cname).replace("a=rtcp-fb:111 transport-cc\r\n", ""),
+            offer(stock, "a=rtpmap:112 rtx/48000\r\na=fmtp:112 apt=111\r\n")
+                .replace("SAVPF 111", "SAVPF 111 112"),
+        ] {
+            assert!(accept(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn web_av1_without_fmtp_binds_stock_parameters_and_exact_repair() {
+        use crate::control::rtp;
+        use pulsebeam_rtc::{MID_EXTENSION, TWCC_EXTENSION};
+        let (session, transport) = bootstrap_transport("a=group:BUNDLE v");
+        let offer = |direction, source| {
+            format!(
+                "{session}\r\nm=video 9 UDP/TLS/RTP/SAVPF 99 100\r\nc=IN IP4 0.0.0.0\r\n{transport}\r\n\
+             a=mid:v\r\na={direction}\r\na=rtcp-mux\r\na=extmap:3 {MID_EXTENSION}\r\na=extmap:7 {TWCC_EXTENSION}\r\n\
+             a=rtpmap:99 AV1/90000\r\na=rtpmap:100 rtx/90000\r\na=fmtp:100 apt=99\r\n\
+             a=rtcp-fb:99 transport-cc\r\na=rtcp-fb:99 nack\r\na=rtcp-fb:99 nack pli\r\n{source}"
+            )
+        };
+        let accept = |sdp| {
+            let validated = Negotiator::parse_native_web_offer(sdp)?;
+            let caps =
+                rtp::transport_capabilities(&rtp::bootstrap_capabilities(&validated)).unwrap();
+            negotiator().answer_validated(validated, test_credentials(), Instant::now(), Some(caps))
+        };
+        for sdp in [
+            offer(
+                "sendonly",
+                "a=ssrc:20 cname:sender\r\na=ssrc:21 cname:sender\r\na=ssrc-group:FID 20 21\r\n",
+            ),
+            offer("recvonly", ""),
+        ] {
+            let (accepted, answer, _) = accept(sdp).unwrap();
+            assert!(!answer.contains("a=fmtp:99"));
+            assert!(answer.contains("a=fmtp:100 apt=99"));
+            let [template] = accepted.rtp_templates.as_slice() else {
+                panic!("expected one AV1 template")
+            };
+            assert_eq!(template.codec.payload_type, 99);
+            assert_eq!(template.codec.repair_payload_type, Some(100));
+            assert!(rtp::is_stock_av1(&template.codec.parameters));
+            assert!(template.codec.parameters.feedback.contains("transport-cc"));
+        }
+        for bad in [
+            "a=fmtp:99",
+            "a=fmtp:99 profile=5;tier=0",
+            "a=fmtp:99 profile=0",
+            "a=fmtp:99 profile=0;level-idx=6;tier=0",
+        ] {
+            assert!(
+                accept(format!("{}{bad}\r\n", offer("recvonly", ""))).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_bootstrap_keeps_mixed_video_payloads_and_transport_feedback() {
+        let (session, transport) = bootstrap_transport("a=group:BUNDLE h264 av1 screen");
         let section = |mid, direction, pt, repair, codec, fmtp| {
             format!(
                 concat!(
@@ -763,7 +973,7 @@ mod tests {
             )
         };
         let offer = format!(
-            "{session}\r\n{}{}",
+            "{session}\r\n{}{}{}",
             section(
                 "h264",
                 "sendonly",
@@ -779,6 +989,14 @@ mod tests {
                 111,
                 "AV1",
                 "profile=0;level-idx=5;tier=0"
+            ),
+            section(
+                "screen",
+                "recvonly",
+                114,
+                115,
+                "H264",
+                "profile-level-id=42e028;packetization-mode=1;level-asymmetry-allowed=1",
             )
         );
         let validated = Negotiator::parse_offer(offer.clone()).unwrap();
@@ -791,7 +1009,7 @@ mod tests {
         let (accepted, answer, resources) = negotiator()
             .create_answer(offer, test_credentials(), Instant::now(), Some(transport))
             .unwrap();
-        assert_eq!(resources.as_slice().len(), 2);
+        assert_eq!(resources.as_slice().len(), 3);
         assert_eq!(
             accepted.session.feedback,
             Some(pulsebeam_rtc::PacketFeedbackKind::TransportWide)
@@ -800,6 +1018,18 @@ mod tests {
         assert!(answer.contains("a=rtpmap:110 AV1/90000"));
         assert!(answer.contains("a=fmtp:103 apt=102"));
         assert!(answer.contains("a=fmtp:111 apt=110"));
+        assert!(answer.contains("a=fmtp:115 apt=114"));
+        for (pt, profile) in [(102, "42e01f"), (114, "42e028")] {
+            let prefix = format!("a=fmtp:{pt} ");
+            let parameters = answer
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .unwrap();
+            assert!(
+                parameters.contains(&format!("profile-level-id={profile}")),
+                "{parameters}"
+            );
+        }
         assert!(answer.contains("a=rtcp-fb:102 transport-cc"));
         assert!(answer.contains("a=rtcp-fb:110 transport-cc"));
     }
@@ -847,6 +1077,33 @@ mod tests {
     }
 
     #[test]
+    fn whep_rejects_an_otherwise_valid_offer_for_a_different_source_codec() {
+        use crate::control::controller::ControllerError;
+        use pulsebeam_proto::state::{Vp8Parameters, codec_format::Codec};
+
+        let (_, mut track) = crate::track::test_utils::make_video_track(
+            crate::entity::ParticipantId::new("publisher").unwrap(),
+            crate::entity::ConnectionId::new(),
+            Mid::new("video").unwrap(),
+            Vec::new(),
+        );
+        let crate::track::Track::Video(video) = &mut track else {
+            unreachable!()
+        };
+        video.format = Some(Codec::Vp8(Vp8Parameters {}).into());
+        let offer = chrome_like_offer(Direction::RecvOnly);
+        let mut negotiator = negotiator();
+        let now = Instant::now();
+        negotiator
+            .create_answer(offer.clone(), test_credentials(), now, None)
+            .unwrap();
+        assert!(matches!(
+            negotiator.create_whep_answer(offer, test_credentials(), now, &track),
+            Err(ControllerError::SourceIncompatible)
+        ));
+    }
+
+    #[test]
     fn whip_requires_a_forwardable_codec_before_publication() {
         let offer = chrome_like_offer(Direction::SendOnly);
         for parameters in [
@@ -890,7 +1147,7 @@ mod tests {
             assert_eq!(video.receives_dependency_descriptor, dd);
             assert!(matches!(
                 resources.name_whip_tracks(&rtc.session, &Default::default()),
-                Err(NegotiatorError::InvalidResources)
+                Err(NegotiatorError::MultipleWhipEncodings)
             ));
         }
     }

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use pulsebeam_clock::{
     ntp::{LeapTransition, UtcRules, UtcSecond},
-    time::{GlobalDuration, GlobalInstant},
+    time::{ClockRate, GlobalDuration, GlobalInstant},
 };
 use pulsebeam_runtime::{
     sync::CancellationToken,
@@ -261,24 +261,30 @@ impl MediaClock {
         }
     }
 
+    fn correspondence(&mut self, at: Instant) -> Option<GlobalInstant> {
+        // A held coordinate maintains the floor, not a fresh correlation.
+        let (estimate, clamped) = self.observe(at)?;
+        (!clamped).then_some(estimate.global)
+    }
+
+    pub(crate) fn video_rtp(&mut self, at: Instant) -> Option<u32> {
+        let global = self.correspondence(at)?;
+        Some(ClockRate::VIDEO.timestamp(global).ok()?.0)
+    }
+
     pub(crate) fn sender_report_time(
-        &self,
+        &mut self,
         at: Instant,
     ) -> Option<pulsebeam_rtc::SenderReportTime> {
-        let estimate = self.snapshot.at(at)?;
-        use pulsebeam_clock::{ntp::OutgoingRtp, time::ClockRate};
+        let global = self.correspondence(at)?;
+        use pulsebeam_clock::ntp::OutgoingRtp;
         let opus = OutgoingRtp {
             rate: ClockRate::OPUS,
             modular_offset: 0,
         }
-        .sender_report_pair(estimate.global, self.snapshot.policy.rules()?)
+        .sender_report_pair(global, self.snapshot.policy.rules()?)
         .ok()?;
-        let video = OutgoingRtp {
-            rate: ClockRate::VIDEO,
-            modular_offset: 0,
-        }
-        .timestamp(estimate.global)
-        .ok()?;
+        let video = ClockRate::VIDEO.timestamp(global).ok()?;
         Some(pulsebeam_rtc::SenderReportTime {
             opus_rtp: opus.rtp.0,
             video_rtp: video.0,
@@ -288,12 +294,18 @@ impl MediaClock {
     }
 
     pub(crate) fn now(&mut self, now: Instant) -> Option<Estimate> {
+        self.observe(now).map(|(estimate, _)| estimate)
+    }
+
+    fn observe(&mut self, now: Instant) -> Option<(Estimate, bool)> {
         let mut estimate = self.snapshot.at(now)?;
+        let mut clamped = false;
         if let Some((previous, floor)) = self.last {
             if now < previous {
                 return None;
             }
             if estimate.global < floor {
+                clamped = true;
                 estimate.global = floor;
                 estimate.uncertainty_ns = None;
                 if estimate.discipline == Discipline::Locked {
@@ -302,7 +314,7 @@ impl MediaClock {
             }
         }
         self.last = Some((now, estimate.global));
-        Some(estimate)
+        Some((estimate, clamped))
     }
 }
 

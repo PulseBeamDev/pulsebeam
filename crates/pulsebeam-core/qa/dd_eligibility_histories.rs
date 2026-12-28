@@ -156,7 +156,7 @@ impl History {
         }
         Qualified {
             descriptor,
-            active_targets,
+            active_targets: Some(active_targets),
             structure_sequence: 100,
             structure_origin: 100,
             target_chains,

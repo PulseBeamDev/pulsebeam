@@ -1,15 +1,10 @@
 //! PRODUCTION WIRE CONTRACT — EDIT WITH EXTREME CARE. Changes can break deployed clients, mixed-version nodes, and production traffic. Require compatibility review and wire-vector tests.
 //!
-//! [FabricPacket v1 §3.2, §6 and Appendix A][rfc]: map only optional canonical
-//! hints into the negotiated endpoint RFC 8285 IDs. Never project Fabric ID 1.
+//! Fabric §12: project negotiated endpoint extensions, never Fabric ID 1.
 //! The RTP writer owns MID, RID, feedback, protection and actual wire size.
-//! Until a DD mapping bootstraps, whole-source RTP does not emit DD. Codec
-//! bytes remain opaque. ACT preserves capture Q32.32 and uses big-endian signed
-//! Q32.32 for a qualified capture-to-output sender offset.
-//!
-//! [rfc]: https://github.com/PulseBeamDev/pulsebeam/issues/275
-
-use std::num::NonZeroU64;
+//! A failed DD mapping or write cannot be retried as an undescribed packet.
+//! ACT preserves capture Q32.32 and uses big-endian signed Q32.32 for a
+//! qualified capture-to-output sender offset.
 
 use arrayvec::ArrayVec;
 use pulsebeam_core::dd::{
@@ -119,6 +114,7 @@ pub(crate) struct Projection {
 }
 
 /// Projection selected for this carrier's output, not a source packet property.
+#[derive(Clone)]
 pub struct OutputEvidence {
     pub mode: Mode,
     pub entry: bool,
@@ -126,12 +122,11 @@ pub struct OutputEvidence {
     pub dd: Option<(u64, Qualified)>,
     pub(crate) output_position: u64,
     pub(crate) marker: bool,
-    pub(crate) ingress: Option<(NonZeroU64, std::time::Instant)>,
 }
 
 pub(crate) type CandidatePacket<'a> = (u64, &'a OwnedPacket, OutputEvidence);
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdmissionError {
     Timeline(timeline::Rejected),
     DependencyDescriptor(output::Rejected),
@@ -177,7 +172,7 @@ impl SenderLeg {
         match self.sender {
             Some(id) if id != progress.sender => return None,
             Some(_) => (),
-            None if progress.primary.is_some() || progress.sender_report.is_some() => return None,
+            None if progress.issued.is_some() || progress.sender_report.is_some() => return None,
             None => self.sender = Some(progress.sender),
         }
         Some(progress)
@@ -193,7 +188,11 @@ impl SenderLeg {
 
     pub fn with_dependency_descriptors(mut self, initial_frame: u16) -> Self {
         if self.hints.dependency.is_some() {
-            self.projection.enable_descriptors(initial_frame);
+            if self.hints.profile == Profile::Opaque && !self.projection.strict_dd {
+                self.projection.enable_message_descriptors();
+            } else {
+                self.projection.enable_descriptors(initial_frame);
+            }
         }
         self
     }
@@ -206,39 +205,35 @@ impl SenderLeg {
         source: SourceMetadata,
         packet: CandidatePacket<'_>,
     ) -> Result<(), AdmissionError> {
+        if self.hints.profile == Profile::Av1 {
+            return self.admit_batch(rtc, at, scope, source, std::iter::once(packet));
+        }
         let OutputLeg { mid, primary, .. } = self.output;
         let answer_fid = self.answer_fid;
-        #[cfg(feature = "sim")]
-        let av1 = packet.1.header().profile == Profile::Av1;
-        #[cfg(feature = "sim")]
-        let wan_av1 = av1 && packet.1.wan_received_bytes().is_some();
-        self.project_write(rtc, at, scope, source, packet, |rtc, write, policy| {
-            #[cfg(feature = "sim")]
-            let av1_dd = av1
-                && write
-                    .extensions
-                    .iter()
-                    .any(|ext| pulsebeam_core::dd::URIS.contains(&ext.uri.as_ref()));
+        let result = self.project_write(rtc, at, scope, source, &packet, |rtc, write, policy| {
             match answer_fid {
                 Some(pair) => {
                     rtc.write_fabric_rtp_bounded(at, mid.as_str(), primary, write, policy, pair)
                 }
                 None => rtc.write_rtp_bounded(at, mid.as_str(), primary, write, policy),
             }
-            .map_err(|rejected| rejected.reason)?;
-            #[cfg(feature = "sim")]
-            if av1_dd {
-                crate::sim_metrics::record_routing_counter("fabric_rtp_av1_dd_enqueued");
-            }
-            #[cfg(feature = "sim")]
-            if wan_av1 {
-                crate::sim_metrics::record_routing_counter("fabric_rtp_av1_wan_enqueued");
-            }
-            Ok(())
-        })
+            .map_err(|rejected| rejected.reason)
+        });
+        if result != Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::RtpTooLarge))
+            || self.hints.profile != Profile::H264
+        {
+            return result;
+        }
+        let mut staged = self.clone();
+        let mut writes = Vec::new();
+        staged.stage_fragments(rtc, at, scope, source, packet, &mut writes)?;
+        rtc.write_fabric_rtp_batch(at, mid.as_str(), primary, writes, answer_fid)
+            .map_err(AdmissionError::Rtc)?;
+        *self = staged;
+        Ok(())
     }
 
-    pub(crate) fn admit_entry<'p>(
+    pub(crate) fn admit_batch<'p>(
         &mut self,
         rtc: &mut pulsebeam_rtc::RtcConnection,
         at: std::time::Instant,
@@ -246,7 +241,9 @@ impl SenderLeg {
         source: SourceMetadata,
         packets: impl ExactSizeIterator<Item = CandidatePacket<'p>>,
     ) -> Result<(), AdmissionError> {
-        if !self.projection.strict_dd
+        if !(self.projection.strict_dd
+            || self.hints.profile == Profile::Av1
+            || self.hints.profile == Profile::Opaque && self.has_dependency_descriptors())
             || packets.len() == 0
             || packets.len() > pulsebeam_rtc::RtcConnection::MAX_RTP_ADMISSION_BATCH
         {
@@ -254,37 +251,49 @@ impl SenderLeg {
         }
         let mut staged = self.clone();
         let mut writes = Vec::with_capacity(packets.len());
+        let can_split = matches!(self.hints.profile, Profile::H264 | Profile::Av1);
         #[cfg(feature = "sim")]
-        let av1 = if self.hints.profile == Profile::Av1 {
-            packets.len()
-        } else {
-            0
-        };
-        #[cfg(feature = "sim")]
-        let mut wan_av1 = 0_usize;
+        let (mut av1_dd, mut av1_wan) = (0_usize, 0_usize);
         for (position, image, evidence) in packets {
+            let candidate = (position, image, evidence);
             #[cfg(feature = "sim")]
-            if av1 != 0 && image.wan_received_bytes().is_some() {
-                wan_av1 = wan_av1.strict_add(1);
-            }
-            staged.project_write(
-                rtc,
-                at,
-                scope,
-                source,
-                (position, image, evidence),
-                |_, write, policy| {
+            let before = writes.len();
+            let result =
+                staged.project_write(rtc, at, scope, source, &candidate, |rtc, write, policy| {
+                    if can_split {
+                        rtc.check_fabric_rtp(
+                            self.output.mid.as_str(),
+                            self.output.primary,
+                            &write,
+                            policy,
+                            self.answer_fid,
+                        )?;
+                    }
                     writes.push((write, policy));
                     Ok(())
-                },
-            )?;
-        }
-        // Even on the same encoding a selected entry replaces the previous
-        // target's queued suffix. Keep its sequence space, not its backlog.
-        if self.projected_epoch().is_some()
-            && let Some((_, first)) = writes.first_mut()
-        {
-            first.replace_queued = true;
+                });
+            if result == Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::RtpTooLarge))
+                && can_split
+            {
+                staged.stage_fragments(rtc, at, scope, source, candidate, &mut writes)?;
+            } else {
+                result?;
+            }
+            #[cfg(feature = "sim")]
+            if self.hints.profile == Profile::Av1 {
+                for (write, _) in writes.iter().skip(before) {
+                    if write
+                        .extensions
+                        .iter()
+                        .any(|ext| pulsebeam_core::dd::URIS.contains(&ext.uri.as_ref()))
+                    {
+                        av1_dd = av1_dd.saturating_add(1);
+                    }
+                    if image.wan_received_bytes().is_some() {
+                        av1_wan = av1_wan.saturating_add(1);
+                    }
+                }
+            }
         }
         rtc.write_fabric_rtp_batch(
             at,
@@ -296,12 +305,12 @@ impl SenderLeg {
         .map_err(AdmissionError::Rtc)?;
         *self = staged;
         #[cfg(feature = "sim")]
-        for _ in 0..wan_av1 {
-            crate::sim_metrics::record_routing_counter("fabric_rtp_av1_wan_enqueued");
+        for _ in 0..av1_dd {
+            crate::sim_metrics::record_routing_counter("fabric_rtp_av1_dd_enqueued");
         }
         #[cfg(feature = "sim")]
-        for _ in 0..av1 {
-            crate::sim_metrics::record_routing_counter("fabric_rtp_av1_dd_enqueued");
+        for _ in 0..av1_wan {
+            crate::sim_metrics::record_routing_counter("fabric_rtp_av1_wan_enqueued");
         }
         Ok(())
     }
@@ -316,7 +325,7 @@ impl SenderLeg {
         at: std::time::Instant,
         scope: MediaScope,
         source: SourceMetadata,
-        (position, packet, evidence): CandidatePacket<'_>,
+        (position, packet, evidence): &CandidatePacket<'_>,
         mut offer_write: impl FnMut(
             &mut pulsebeam_rtc::RtcConnection,
             pulsebeam_rtc::RtpWrite,
@@ -325,6 +334,7 @@ impl SenderLeg {
     ) -> Result<(), AdmissionError> {
         let pulsebeam_rtc::RtpEgressProgress {
             primary,
+            issued,
             sender_report,
             ..
         } = self.bind_sender(rtc).ok_or(AdmissionError::Rtc(
@@ -339,12 +349,12 @@ impl SenderLeg {
                 output::Rejected::Bootstrap,
             ));
         }
-        let ingress = evidence.ingress;
         self.projection.admit(
             at,
             scope,
             timeline::Progress::Srtp {
                 primary,
+                issued,
                 sender_report,
             },
             packet.header().timestamp,
@@ -353,7 +363,7 @@ impl SenderLeg {
                 let (write, policy) = self.hints.materialize_rtp(
                     rtc,
                     layout,
-                    scope.with_source(position, ingress),
+                    scope.with_source(*position, None),
                     source,
                     leg,
                     packet,
@@ -362,6 +372,81 @@ impl SenderLeg {
                 offer_write(rtc, write, policy)
             },
         )
+    }
+
+    // Only the receiver splits payloads. Both the timeline and the DD
+    // mapper are private to this staged sender until RTC accepts the batch.
+    fn stage_fragments(
+        &mut self,
+        rtc: &mut pulsebeam_rtc::RtcConnection,
+        at: std::time::Instant,
+        scope: MediaScope,
+        source: SourceMetadata,
+        mut packet: CandidatePacket<'_>,
+        writes: &mut Vec<(pulsebeam_rtc::RtpWrite, pulsebeam_rtc::BoundedRtp)>,
+    ) -> Result<(), AdmissionError> {
+        use pulsebeam_rtc::{RtcConnection, WriteError};
+        let oversized = AdmissionError::Rtc(WriteError::RtpTooLarge);
+        let leg = self.output;
+        let fid = self.answer_fid;
+        let mut pending = Vec::new();
+        let mut payload = packet.1.shared_payload();
+        let split = match self.hints.profile {
+            Profile::H264 => pulsebeam_core::h264::split_payload,
+            Profile::Av1 => pulsebeam_core::media::av1::split_payload,
+            _ => return Err(oversized),
+        };
+        loop {
+            let [first, last] = split(&payload).ok_or(oversized)?;
+            pending.push(last);
+            payload = first.into();
+            loop {
+                if writes.len().saturating_add(pending.len())
+                    >= RtcConnection::MAX_RTP_ADMISSION_BATCH
+                {
+                    return Err(oversized);
+                }
+                let mut fragment = packet.clone();
+                if !pending.is_empty() {
+                    fragment.2.marker = false;
+                    if let Some((_, dd)) = &mut fragment.2.dd {
+                        dd.descriptor.end_of_frame = false;
+                    }
+                }
+                let result = self.project_write(
+                    rtc,
+                    at,
+                    scope,
+                    source,
+                    &fragment,
+                    |rtc, mut write, mut policy| {
+                        write.payload = payload.clone();
+                        policy.scope = policy.scope.map(MediaScope::repacketized);
+                        rtc.check_fabric_rtp(leg.mid.as_str(), leg.primary, &write, policy, fid)?;
+                        writes.push((write, policy));
+                        Ok(())
+                    },
+                );
+                if result == Err(oversized) {
+                    break;
+                }
+                result?;
+                let Some(next) = pending.pop() else {
+                    return Ok(());
+                };
+                payload = next.into();
+                self.projection
+                    .timeline
+                    .extend_packet(packet.2.output_position)
+                    .map_err(AdmissionError::Timeline)?;
+                packet.2.entry = false;
+                if let Some((_, dd)) = &mut packet.2.dd {
+                    dd.descriptor.start_of_frame = false;
+                    dd.descriptor.attached_structure = None;
+                    dd.descriptor.active_decode_targets = None;
+                }
+            }
+        }
     }
 
     pub(crate) fn projected_epoch(&self) -> Option<MediaScope> {
@@ -386,6 +471,11 @@ impl Projection {
             dd_reset: None,
             strict_dd: false,
         }
+    }
+
+    pub(crate) fn enable_message_descriptors(&mut self) {
+        self.dd
+            .get_or_insert_with(OutputMapper::preserve_first_frame);
     }
 
     fn enable_descriptors(&mut self, initial_frame: u16) {
@@ -414,10 +504,13 @@ impl Projection {
         scope: MediaScope,
         progress: timeline::Progress,
         timestamp: u32,
-        evidence: OutputEvidence,
-        mut write: impl FnMut(WriteLayout<'_>) -> Result<(), pulsebeam_rtc::WriteError>,
+        evidence: &OutputEvidence,
+        write: impl FnOnce(WriteLayout<'_>) -> Result<(), pulsebeam_rtc::WriteError>,
     ) -> Result<(), AdmissionError> {
-        let replace_queued = self.changes_epoch(scope);
+        let replace_queued = self.changes_epoch(scope)
+            || (matches!(progress, timeline::Progress::Srtp { .. })
+                && evidence.entry
+                && self.timeline.committed_source().is_some());
         let (output, next) = self
             .timeline
             .prepare(
@@ -431,7 +524,7 @@ impl Projection {
                 replace_queued,
             )
             .map_err(AdmissionError::Timeline)?;
-        let mut enqueue = |dd: Option<&[u8]>| {
+        let enqueue = |dd: Option<&[u8]>| {
             write(WriteLayout {
                 output,
                 replace_queued,
@@ -446,7 +539,7 @@ impl Projection {
                 .filter(|reset| self.dd_reset != Some(*reset));
             let input = output::Packet {
                 source: scope,
-                output_sequence: output.sequence,
+                output_sequence: output.descriptor_sequence,
                 mode: evidence.mode,
                 entry: evidence.entry,
                 dd: evidence
@@ -457,57 +550,24 @@ impl Projection {
                         qualified,
                     }),
             };
-            let mut offer = |input| {
-                let mut write = Ok(());
-                // RTC pending and repair lifetimes do not share a definitive expiry.
-                let retention = Retention::SenderLifetime;
-                let result = (|| {
-                    let proposal = if reset.is_some() {
-                        mapper.prepare_after_context_loss(at, retention, input)?
-                    } else {
-                        mapper.prepare(at, retention, input)?
-                    };
-                    let dd = proposal.descriptor();
-                    if self.strict_dd && dd.is_none() {
-                        return Err(output::Rejected::Bootstrap);
-                    }
-                    write = enqueue(dd);
-                    if write.is_err() {
-                        return Err(output::Rejected::Admission);
-                    }
-                    mapper.commit(proposal)
-                })();
-                (result, write)
-            };
-            let may_omit = match offer(input) {
-                (Ok(()), _) => false,
-                (
-                    Err(output::Rejected::Admission),
-                    Err(
-                        pulsebeam_rtc::WriteError::InvalidRtp
-                        | pulsebeam_rtc::WriteError::RtpTooLarge,
-                    ),
-                ) if !self.strict_dd && evidence.mode == Mode::Whole && evidence.dd.is_some() => {
-                    true
-                }
-                (_, Err(e)) => return Err(AdmissionError::Rtc(e)),
-                (Err(_), Ok(())) if !self.strict_dd && evidence.mode == Mode::Whole => true,
-                (Err(e), Ok(())) => return Err(AdmissionError::DependencyDescriptor(e)),
-            };
-            if may_omit {
-                let (result, write) = offer(output::Packet {
-                    source: scope,
-                    output_sequence: output.sequence,
-                    mode: Mode::Whole,
-                    entry: false,
-                    dd: None,
-                });
-                result.map_err(|e| {
-                    write
-                        .err()
-                        .map_or(AdmissionError::DependencyDescriptor(e), AdmissionError::Rtc)
-                })?;
+            // RTC pending and repair lifetimes do not share a definitive expiry.
+            let retention = Retention::SenderLifetime;
+            let proposal = if reset.is_some() {
+                mapper.prepare_after_context_loss(at, retention, input)
+            } else {
+                mapper.prepare(at, retention, input)
             }
+            .map_err(AdmissionError::DependencyDescriptor)?;
+            let dd = proposal.descriptor();
+            if self.strict_dd && dd.is_none() {
+                return Err(AdmissionError::DependencyDescriptor(
+                    output::Rejected::Bootstrap,
+                ));
+            }
+            enqueue(dd).map_err(AdmissionError::Rtc)?;
+            mapper
+                .commit(proposal)
+                .map_err(AdmissionError::DependencyDescriptor)?;
             if reset.is_some() {
                 self.dd_reset = reset;
             }
@@ -626,7 +686,7 @@ impl EndpointHints {
         packet: &OwnedPacket,
     ) -> Result<(pulsebeam_rtc::RtpWrite, pulsebeam_rtc::BoundedRtp), pulsebeam_rtc::WriteError>
     {
-        use pulsebeam_rtc::{BoundedRtp, RtpClockAnchor, RtpExtension, RtpWrite, WriteError};
+        use pulsebeam_rtc::{BoundedRtp, RtpExtension, RtpWrite, WriteError};
         let mid = leg.mid.as_str();
         if packet.header().profile != self.profile
             || rtc.rtp_egress_extension_form(mid, leg.primary) != Some(self.form)
@@ -666,10 +726,6 @@ impl EndpointHints {
                 value: bytes::Bytes::copy_from_slice(value),
             });
         }
-        let clock = RtpClockAnchor {
-            timestamp: output.anchor_timestamp,
-            canonical_offset: output.canonical_offset,
-        };
         let write = RtpWrite {
             sequence: output.sequence,
             timestamp: output.timestamp,
@@ -678,9 +734,11 @@ impl EndpointHints {
             extensions,
         };
         let policy = BoundedRtp {
-            max_wire_bytes: leg.max_wire_bytes,
+            max_wire_bytes: leg
+                .max_wire_bytes
+                .min(pulsebeam_core::fabric::MAX_CLIENT_RTP_BYTES),
             max_primary_wire_bytes: None,
-            clock: Some(clock),
+            clock: Some(output.clock),
             scope: Some(scope),
             replace_queued,
         };

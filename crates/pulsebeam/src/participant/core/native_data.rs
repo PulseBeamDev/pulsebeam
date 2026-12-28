@@ -71,10 +71,12 @@ impl NativeExecution {
     }
 }
 
+type DatagramReceipts = pulsebeam_core::rtp_window::Receipts<64>;
+
 struct DirectDataSource {
     publisher: crate::fabric::Publisher,
     binding: pulsebeam_rtc::RtpDataChannel,
-    high: Option<u64>,
+    receipts: Box<DatagramReceipts>,
     feedback: Option<crate::fabric::RefreshInbox>,
     layered: Option<Box<(track::UpstreamTrack, Track)>>,
     refresh: Option<crate::fabric::FabricRefresh>,
@@ -82,16 +84,30 @@ struct DirectDataSource {
 
 impl DirectDataSource {
     fn publish(&mut self, packet: pulsebeam_rtc::ChannelPacket<'_>, message: &[u8], at: Instant) {
-        let Some(position) = self.high.map_or_else(
-            || Some(u64::from(packet.sequence)),
-            |high| pulsebeam_core::rtp_serial::extend_u16(packet.sequence, high).ok(),
-        ) else {
+        let Some(position) = self.receipts.position(packet.sequence) else {
             return;
         };
         let Some(original) = pulsebeam_core::fabric::canonical::Position::new(position) else {
             return;
         };
-        self.high = Some(self.high.map_or(position, |high| high.max(position)));
+        if tracing::enabled!(tracing::Level::DEBUG)
+            && let Some(dd) = packet
+                .descriptor
+                .and_then(|bytes| pulsebeam_core::dd::read_mandatory(bytes).ok())
+        {
+            let previous = self.receipts.highest();
+            if dd.start_of_frame != dd.end_of_frame
+                || previous.is_some_and(|last| last.checked_add(1) != Some(position))
+            {
+                tracing::debug!(
+                    publication = ?self.publisher.origin().publication(),
+                    frame = dd.frame_number, position, previous,
+                    start = dd.start_of_frame, end = dd.end_of_frame,
+                    "DATA fragment at publisher edge"
+                );
+            }
+        }
+        self.receipts.record(position);
         if let Some(layer) = self
             .layered
             .as_mut()
@@ -217,7 +233,9 @@ impl Connection {
         } else {
             0
         };
-        execution_bytes(label).saturating_add(monitor)
+        execution_bytes(label)
+            .saturating_add(monitor)
+            .saturating_add(std::mem::size_of::<DatagramReceipts>())
     }
 
     pub(super) fn observe_native_authority(&mut self) {
@@ -618,7 +636,9 @@ impl Connection {
             .then(|| {
                 crate::fabric::RefreshInbox::channel(
                     self.wake.clone(),
-                    facts.refreshable,
+                    facts
+                        .refreshable
+                        .then_some(pulsebeam_rtc::PictureRequest::Pli),
                     facts.require_descriptor,
                     false,
                 )
@@ -640,10 +660,10 @@ impl Connection {
             return;
         };
         let layered = facts.require_descriptor.then(|| {
-            let (mut upstream, mut descriptor) = track::new_layered_ssrcs(
+            let (mut upstream, mut descriptor) = track::new_layered_encodings(
                 publication.meta.clone(),
-                vec![(publication.parameters.ssrc.get().into(), None)],
                 Some(facts),
+                track::RankedEncodings::single_ssrc(publication.parameters.ssrc.get().into()),
             );
             upstream.monitor.measure_spatial_dd();
             if let Track::Data(track) = &mut descriptor {
@@ -660,7 +680,7 @@ impl Connection {
                 .then(|| crate::fabric::FabricRefresh::new(publication.parameters.ssrc)),
             publisher,
             binding,
-            high: None,
+            receipts: Box::default(),
         });
         let enabled = publication.enabled;
         if !self.commit_native_data(work, enabled, events) {

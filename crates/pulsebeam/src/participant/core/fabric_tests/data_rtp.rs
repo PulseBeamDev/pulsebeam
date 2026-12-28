@@ -1,9 +1,3 @@
-use std::{
-    future::Future,
-    pin::pin,
-    task::{Context, Waker},
-};
-
 use pulsebeam_core::{
     fabric::{FabricPacket, Header, Profile},
     identity::PublicationId,
@@ -142,22 +136,41 @@ impl Endpoint {
     }
 }
 
-#[test]
-fn described_opaque_entry_reaches_only_its_installed_channel_after_the_final_fragment() {
-    exercise_channel_pressure(true);
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn described_opaque_datagrams_reach_only_their_installed_channel() {
+    exercise_channel_pressure(true, true, Route::Local).await;
 }
 
-#[test]
-fn whole_opaque_packet_retries_after_sctp_capacity_returns() {
-    exercise_channel_pressure(false);
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn optional_descriptor_survives_whole_sctp_delivery() {
+    exercise_channel_pressure(true, false, Route::Local).await;
 }
 
-fn exercise_channel_pressure(described: bool) {
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn whole_opaque_packet_retries_after_sctp_capacity_returns() {
+    exercise_channel_pressure(false, false, Route::Local).await;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Route {
+    Local,
+    Overlap,
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn sctp_snapshot_uses_member_repair_without_readmitting_duplicates() {
+    for described in [true, false] {
+        exercise_channel_pressure(true, described, Route::Overlap).await;
+    }
+}
+
+async fn exercise_channel_pressure(descriptor: bool, described: bool, route: Route) {
     use crate::fabric::Emission;
     use crate::fabric::{
         RtpSourceEncoding,
         subscriber::{Interests, Target},
     };
+    use crate::participant::direct_rtp::DELIVERY_BATCH;
     use pulsebeam_core::fabric::{Extension, ExtensionKind};
     use pulsebeam_proto::{data_endpoint as channel, state as wire};
     let sid = NonZeroU16::new(2).unwrap();
@@ -168,11 +181,11 @@ fn exercise_channel_pressure(described: bool) {
         Some(sid),
         true,
     );
-    let mut control = fabric_native_control(&mut config, native_data::unix_now());
+    let mut control = fabric_native_control(&mut config);
     let publication = PublicationKey::Data(PublicationId::mint());
     let facts = wire::DataTrack {
         clock_rate: 90_000,
-        dependency_descriptor: described,
+        dependency_descriptor: descriptor,
         require_descriptor: described,
         portable_bytes: Some(channel::SCTP_RTP_PLAINTEXT_BYTES.into()),
         ..Default::default()
@@ -189,8 +202,17 @@ fn exercise_channel_pressure(described: bool) {
         connection_id: entity::ConnectionId::new(),
         track_id: Some(entity::TrackId::new("layers").unwrap()),
     };
-    let (_upstream, track) =
-        crate::track::new_layered_ssrcs(meta, vec![(encoding.primary, None)], Some(facts));
+    let upstream = (route != Route::Local).then_some(NonZeroU64::MIN);
+    let track = if upstream.is_some() {
+        crate::track::Track::opaque(meta, facts, upstream)
+    } else {
+        crate::track::new_layered_encodings(
+            meta,
+            Some(facts),
+            crate::track::RankedEncodings::single_ssrc(encoding.primary),
+        )
+        .1
+    };
     let (mut ready, wake) = pulsebeam_runtime::rt::EndpointWake::pair();
     let mut owner = Connection::new(config, wake).0;
     peer.connect(&mut owner);
@@ -212,15 +234,16 @@ fn exercise_channel_pressure(described: bool) {
     );
     let (fabric, actor, driver) = fabric::Control::fixture(publication);
     let emission = Emission::opaque(facts).unwrap();
-    let publisher = actor.publisher(emission, None).unwrap();
+    let publisher = actor
+        .create_publisher(
+            emission,
+            upstream,
+            None,
+            pulsebeam_core::fabric::MAX_GCM_RTP_BYTES,
+            None,
+        )
+        .unwrap();
     let mut service = ManagedService::without_socket(driver);
-    let mut turn = || {
-        assert!(
-            pin!(&mut service)
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-    };
     let target = Target {
         connection: owner.connection_id,
         receiver: Some(FIRST_RESOURCE),
@@ -234,15 +257,21 @@ fn exercise_channel_pressure(described: bool) {
     owner.fabric = Some(fabric);
     assert!(owner.install_direct_rtp(
         &publisher.source(),
-        crate::participant::DirectInput::Local(described.then_some(encoding)),
+        if upstream.is_some() {
+            crate::participant::DirectInput::Link
+        } else {
+            crate::participant::DirectInput::Local(described.then_some(encoding))
+        },
         grant,
     ));
-    turn();
+    fabric::turn(&mut service);
     assert_eq!(owner.settle_direct_installs().count(), 1);
     assert!(fabric_confirmation(&mut control, &mut owner, Some(&track)).is_some());
     owner.update_downstream_allocations(peer.clock.monotonic);
     let output = VideoOutput::Sctp(DataChannelId::from_value(sid.get()));
-    let mut publish = |sequence: u32, timestamp, marker: bool, descriptor: Option<&[u8]>| {
+    let mut context = pulsebeam_core::dd::evidence::SourceContext::default();
+    let mut normalizer = pulsebeam_core::dd::publication::Normalizer::default();
+    let mut image = |sequence: u32, timestamp, marker: bool, descriptor: Option<&[u8]>| {
         let extension = descriptor.map(|value| Extension {
             kind: ExtensionKind::DependencyDescriptor,
             value,
@@ -255,34 +284,107 @@ fn exercise_channel_pressure(described: bool) {
                 timestamp,
             },
             extension.as_slice(),
-            bytes::Bytes::copy_from_slice(&[u8::from(marker), 77, 78]),
+            bytes::Bytes::copy_from_slice(&[u8::from(marker), 77, u8::try_from(sequence).unwrap()]),
         )
         .unwrap();
-        publisher.publish_rtp(
-            fabric::Packet::local(image, sequence.into(), Instant::now()).into(),
+        if upstream.is_none() {
+            return image;
+        }
+        let mut dd = context
+            .observe(sequence.into(), descriptor)
+            .unwrap()
+            .unwrap();
+        let mut buf = [0; pulsebeam_core::dd::MAX_DD_LEN];
+        let len = normalizer.encode(&mut dd, &mut buf).unwrap();
+        image.normalized_dd(2, &buf[..len]).unwrap()
+    };
+    let publish = |image: pulsebeam_core::fabric::OwnedPacket| {
+        let header = image.header();
+        let position = header.position.get();
+        let now = Instant::now();
+        if upstream.is_none() {
+            publisher.publish_rtp(fabric::Packet::local(image, position, now).into(), 501);
+            return;
+        }
+        let wire = PrimaryRtp::new(
             501,
-        );
-        turn();
+            channel::SCTP_RTP_PAYLOAD_TYPE,
+            channel::SCTP_RTP_PLAINTEXT_BYTES,
+        )
+        .unwrap()
+        .with_metadata(channel::SCTP_DD_ID, channel::SCTP_ACT_ID)
+        .unwrap();
+        let descriptor = image.dependencies().unwrap().bytes();
+        let mut bytes = Vec::with_capacity(wire.wire_budget());
+        assert!(wire.write(
+            pulsebeam_core::rtp_wire::ChannelPacket {
+                sequence: u16::try_from(position).unwrap(),
+                timestamp: header.timestamp,
+                marker: header.marker,
+                descriptor: Some(descriptor),
+                payload: image.payload(),
+                ..Default::default()
+            },
+            &mut bytes
+        ));
+        let outer = FabricPacket::new(
+            Header {
+                marker: true,
+                ..header
+            },
+            if described {
+                image.extensions().collect::<Vec<_>>()
+            } else {
+                vec![]
+            }
+            .as_slice(),
+            bytes::Bytes::from(bytes),
+        )
+        .unwrap();
+        let outer = if described {
+            outer.with_target_count(2).unwrap()
+        } else {
+            outer
+        };
+        publisher.publish(fabric::Packet::member(outer, position, now).into());
     };
     if described {
         assert_eq!(
-            owner.direct_selected_target(output, publication, Some(encoding)),
+            owner.direct_selected_target(
+                output,
+                publication,
+                upstream.is_none().then_some(encoding)
+            ),
             Some(0)
         );
-        publish(
-            101,
-            3000,
-            false,
-            Some(&[0x80, 0, 10, 0x80, 0, 0x3b, 0x40, 0]),
-        );
-        peer.clock.monotonic = peer.clock.monotonic.max(Instant::now());
-        assert!(owner.drain_direct_rtp(peer.clock.monotonic).is_some());
-        for _ in 0..16 {
-            peer.step(&mut owner, None);
-        }
-        assert!(peer.data_received.is_empty());
     }
-    publish(102, 3000, true, described.then_some(&[0x40, 0, 10]));
+    let first_arrival = Instant::now();
+    let repair = if upstream.is_some() {
+        let head = image(100, 3000, false, Some(&[0x80, 0, 10, 0x80, 1, 0xfc, 0]));
+        // The only activity change (both targets to just target 0)
+        // arrives in the repair, after the next frame has been queued.
+        let middle = image(101, 3000, false, Some(&[0, 0, 10, 0x42]));
+        let tail = image(102, 3000, true, Some(&[0x40, 0, 10]));
+        publish(head);
+        publish(tail);
+        // Optional inner metadata has no Fabric target count. Its missing
+        // interval must close before the reorder deadline to prove the row.
+        if !described {
+            publish(middle.clone());
+        }
+        fabric::turn(&mut service);
+        pulsebeam_runtime::time::sleep(fabric::REORDER_WAIT).await;
+        Some(middle)
+    } else {
+        publish(image(
+            102,
+            3000,
+            true,
+            descriptor.then_some(&[0xc0, 0, 10, 0x80, 1, 0xfc, 0]),
+        ));
+        None
+    };
+    fabric::turn(&mut service);
     peer.clock.monotonic = peer.clock.monotonic.max(Instant::now());
     let installation = owner
         .native_receivers
@@ -314,13 +416,102 @@ fn exercise_channel_pressure(described: bool) {
     let expires = owner
         .drain_direct_rtp(peer.clock.monotonic)
         .expect("blocked by SCTP capacity");
-    if described {
-        publish(103, 6000, true, Some(&[0xc0, 0, 11]));
+    if descriptor {
+        assert_eq!(expires, first_arrival + fabric::MAX_REPAIR_LIFETIME);
+        pulsebeam_runtime::time::sleep_until(first_arrival + fabric::MAX_AGE).await;
         peer.clock.monotonic = peer.clock.monotonic.max(Instant::now());
+        assert_eq!(owner.drain_direct_rtp(peer.clock.monotonic), Some(expires));
+    }
+    if !descriptor {
+        // Exhaust the retry budget, including one more original than fits.
+        for offset in 1..=u32::try_from(DELIVERY_BATCH).unwrap() {
+            publish(image(102 + offset, 3000 * (offset + 1), true, None));
+            fabric::turn(&mut service);
+            peer.clock.monotonic = peer.clock.monotonic.max(Instant::now());
+            assert_eq!(owner.drain_direct_rtp(peer.clock.monotonic), Some(expires));
+        }
         assert_eq!(
-            owner.drain_direct_rtp(peer.clock.monotonic),
-            Some(expires),
-            "following frame displaced the complete entry"
+            owner
+                .direct_rtp
+                .as_ref()
+                .unwrap()
+                .deferred_outputs()
+                .count(),
+            DELIVERY_BATCH
+        );
+    }
+    let fragmented = descriptor && !described && route == Route::Local;
+    let repair_successor = described && route == Route::Overlap;
+    let extra = if fragmented {
+        u32::try_from(DELIVERY_BATCH + 1).unwrap()
+    } else {
+        0
+    };
+    if descriptor {
+        // The next frame needs the snapshot that is still blocked on SCTP.
+        let single = !fragmented && !repair_successor;
+        let flags = if single { 0xc0 } else { 0x80 };
+        publish(image(103, 6000, single, Some(&[flags, 0, 11, 0x12, 0])));
+        fabric::turn(&mut service);
+        peer.clock.monotonic = peer.clock.monotonic.max(Instant::now());
+        let retry = owner
+            .drain_direct_rtp(peer.clock.monotonic)
+            .expect("pending snapshot");
+        assert!(retry <= expires, "successor extended the snapshot deadline");
+        assert_eq!(
+            owner
+                .direct_rtp
+                .as_ref()
+                .unwrap()
+                .deferred_outputs()
+                .collect::<Vec<_>>(),
+            [output]
+        );
+    }
+    for i in 1..=extra {
+        let end = i == extra;
+        publish(image(
+            103 + i,
+            6000,
+            end,
+            Some(&[if end { 0x40 } else { 0 }, 0, 11, 0x12, 0]),
+        ));
+        fabric::turn(&mut service);
+        assert_eq!(owner.drain_direct_rtp(peer.clock.monotonic), Some(expires));
+    }
+    if repair_successor {
+        let middle = image(104, 6000, false, Some(&[0, 0, 11, 0x12, 0]));
+        publish(image(105, 6000, true, Some(&[0x40, 0, 11, 0x12, 0])));
+        fabric::turn(&mut service);
+        pulsebeam_runtime::time::sleep(fabric::REORDER_WAIT).await;
+        fabric::turn(&mut service);
+        peer.clock.monotonic = peer.clock.monotonic.max(Instant::now());
+        owner.drain_direct_rtp(peer.clock.monotonic);
+        publish(middle);
+        fabric::turn(&mut service);
+        owner.drain_direct_rtp(peer.clock.monotonic);
+    }
+    if let Some(middle) = repair {
+        publish(middle.clone());
+        publish(middle);
+        fabric::turn(&mut service);
+        peer.clock.monotonic = peer.clock.monotonic.max(Instant::now());
+        assert!(
+            owner
+                .drain_direct_rtp(peer.clock.monotonic)
+                .is_some_and(|deadline| deadline <= expires)
+        );
+    }
+    if upstream.is_some() {
+        assert_eq!(
+            owner
+                .direct_rtp
+                .as_ref()
+                .unwrap()
+                .deferred_outputs()
+                .collect::<Vec<_>>(),
+            [output],
+            "only the successor can remain queued, never the repair"
         );
     }
     assert_eq!(owner.transport.connection_stats().buffered_data_bytes, 1044);
@@ -330,9 +521,33 @@ fn exercise_channel_pressure(described: bool) {
     let turn = owner.turn(peer.clock.monotonic, &mut sink);
     assert!(turn.deadline.is_none_or(|at| at > peer.clock.monotonic));
     assert!(owner.transport.connection_stats().buffered_data_bytes <= 522);
-    assert!(ready.take(), "ACK released capacity without a retry wake");
+    assert!(
+        ready.take(),
+        "ACK released capacity without a retry wake: {route:?} selected={described}"
+    );
     assert!(peer.clock.monotonic < expires);
+    if fragmented {
+        assert_eq!(
+            owner.drain_direct_rtp(peer.clock.monotonic),
+            Some(peer.clock.monotonic)
+        );
+    }
     assert_eq!(owner.drain_direct_rtp(peer.clock.monotonic), None);
+    if descriptor && !described {
+        // Frame 12 never arrived. Frame 13 needs 12, but 14 needs only the
+        // successfully retried snapshot 10. Frame 15 must not inherit 13.
+        for (sequence, frame, diff) in [(104, 13, 1u8), (105, 14, 4), (106, 15, 2)] {
+            publish(image(
+                sequence + extra,
+                sequence * 3000,
+                true,
+                Some(&[0xc0, 0, frame, 0x12, (diff - 1) << 5]),
+            ));
+            fabric::turn(&mut service);
+            peer.clock.monotonic = peer.clock.monotonic.max(Instant::now());
+            owner.drain_direct_rtp(peer.clock.monotonic);
+        }
+    }
     for _ in 0..16 {
         peer.step(&mut owner, None);
     }
@@ -351,27 +566,89 @@ fn exercise_channel_pressure(described: bool) {
         .map(|message| primary.parse(&message.data).unwrap())
         .filter(|packet| packet.payload != [42; 510])
         .collect();
-    if !described {
-        let [only] = received.as_slice() else {
-            panic!("single packet: {received:?}")
+    if route == Route::Overlap {
+        let expected: &[u8] = if described {
+            &[100, 101, 102, 103, 104, 105]
+        } else {
+            &[100, 101, 102, 103, 105]
         };
-        assert!(only.marker && only.descriptor.is_none());
-        assert_eq!(only.payload, [1, 77, 78]);
+        assert_eq!(received.len(), expected.len(), "{received:?}");
+        let mut reader = pulsebeam_core::dd::DependencyDescriptorReader::new();
+        for (packet, &n) in received.iter().zip(expected) {
+            let dd = reader.read(packet.descriptor.unwrap()).unwrap();
+            assert_eq!(
+                reader.active_decode_targets(),
+                if !described && n == 100 { 3 } else { 1 }
+            );
+            let end = n == 102 || n == 105 || (!described && n == 103);
+            assert_eq!(
+                dd.start_of_frame,
+                n == 100 || n == 103 || (!described && n == 105)
+            );
+            assert_eq!(dd.end_of_frame, end);
+            assert_eq!(packet.payload, [u8::from(end), 77, n]);
+            assert_eq!(packet.marker, end);
+        }
         return;
     }
-    let [first, last, following] = received.as_slice() else {
+    if descriptor && !described {
+        let [entry, queued @ .., update] = received.as_slice() else {
+            panic!("expected snapshot and both usable updates: {received:?}");
+        };
+        let mut reader = pulsebeam_core::dd::DependencyDescriptorReader::new();
+        let first = reader.read(entry.descriptor.unwrap()).unwrap();
+        assert_eq!(queued.len(), DELIVERY_BATCH + 2);
+        for (i, packet) in queued.iter().enumerate() {
+            let second = reader.read(packet.descriptor.unwrap()).unwrap();
+            assert_eq!(second.frame_number, first.frame_number.wrapping_add(1));
+            assert_eq!(second.frame_dependencies.frame_diffs.as_slice(), &[1]);
+            assert_eq!(second.start_of_frame, i == 0);
+            assert_eq!(second.end_of_frame, i + 1 == queued.len());
+            assert_eq!(
+                packet.payload,
+                [
+                    u8::from(i + 1 == queued.len()),
+                    77,
+                    103 + u8::try_from(i).unwrap()
+                ]
+            );
+        }
+        let next = reader.read(update.descriptor.unwrap()).unwrap();
+        assert_eq!(first.frame_dependencies.dtis.len(), 2);
+        assert_eq!(next.frame_number, first.frame_number.wrapping_add(4));
+        assert_eq!(next.frame_dependencies.frame_diffs.as_slice(), &[4]);
+        return;
+    }
+    if !described {
+        assert_eq!(received.len(), DELIVERY_BATCH);
+        for (offset, packet) in received.iter().enumerate() {
+            assert!(packet.marker);
+            assert!(packet.descriptor.is_none());
+            assert_eq!(packet.payload, [1, 77, 102 + u8::try_from(offset).unwrap()]);
+            assert_eq!(
+                packet.sequence,
+                received[0]
+                    .sequence
+                    .wrapping_add(u16::try_from(offset).unwrap())
+            );
+            // All datagrams were admitted in the same virtual clock tick.
+            assert_eq!(packet.timestamp, received[0].timestamp);
+        }
+        return;
+    }
+    let [last, following] = received.as_slice() else {
         panic!("complete entry: {received:?}")
     };
-    assert_eq!(last.sequence, first.sequence.wrapping_add(1));
-    assert_eq!(last.timestamp, first.timestamp);
     assert!(
-        !first.marker && last.marker && first.descriptor.is_some() && last.descriptor.is_some()
+        last.marker
+            && following.marker
+            && last.descriptor.is_some()
+            && following.descriptor.is_some()
     );
-    assert_eq!(first.payload, [0, 77, 78]);
-    assert_eq!(last.payload, [1, 77, 78]);
+    assert_eq!(last.payload, [1, 77, 102]);
     assert_eq!(following.sequence, last.sequence.wrapping_add(1));
     assert_ne!(following.timestamp, last.timestamp);
-    assert_eq!(following.payload, [1, 77, 78]);
+    assert_eq!(following.payload, [1, 77, 103]);
 }
 
 #[test]
@@ -423,13 +700,7 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
     let publication = PublicationKey::Data(PublicationId::mint());
     let (control, actor, driver) = fabric::Control::fixture(publication);
     let mut fabric = ManagedService::without_socket(driver);
-    let turn = |service: &mut ManagedService<fabric::Driver>| {
-        assert!(
-            pin!(service)
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-    };
+    use crate::fabric::turn;
     let connection = entity::ConnectionId::new();
     let publisher = actor
         .create_publisher(

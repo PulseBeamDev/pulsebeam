@@ -155,7 +155,7 @@ impl Remote {
                                     .receive_publisher(
                                         emission,
                                         incarnation,
-                                        None,
+                                        emission.portable_bytes.map(|_|pulsebeam_proto::data_endpoint::SCTP_PUBLISH_INITIAL_SEQUENCE),
                                         stats.clone().map(super::RefreshSignal::Import),
                                     )?
                                     .into(),

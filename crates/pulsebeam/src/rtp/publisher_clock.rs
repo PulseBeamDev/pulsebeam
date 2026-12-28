@@ -41,6 +41,38 @@ struct TimedTick {
     at: MonotonicTime,
 }
 
+/// Opaque datagrams have admission time, not a publisher sample clock.
+pub(crate) struct DatagramClock {
+    origin: Instant,
+    offset: u32,
+}
+
+impl DatagramClock {
+    pub(crate) fn applies(facts: pulsebeam_proto::state::DataTrack) -> bool {
+        // SDK records and layered pictures have client-defined fragment
+        // boundaries and a shared sample time. Neither is a Fabric datagram.
+        facts.clock_rate == pulsebeam_core::fabric::Profile::Opaque.clock_rate()
+            && facts.topic_delivery.is_none()
+            && !facts.require_descriptor
+    }
+
+    pub(crate) fn new(source: &crate::fabric::Source) -> Self {
+        // The low 32 bits of the server-minted UUIDv7 are random per publication.
+        let [.., a, b, c, d] = *source.publication().as_bytes();
+        Self {
+            origin: Instant::now(),
+            offset: u32::from_be_bytes([a, b, c, d]),
+        }
+    }
+
+    pub(crate) fn timestamp(&self, now: Instant) -> u32 {
+        let elapsed = now.saturating_duration_since(self.origin);
+        let ticks = elapsed.as_nanos().strict_mul(90_000) / 1_000_000_000;
+        let [a, b, c, d, ..] = ticks.to_le_bytes();
+        self.offset.wrapping_add(u32::from_le_bytes([a, b, c, d]))
+    }
+}
+
 pub(crate) struct PublisherClock {
     origin: Instant,
     global_origin: GlobalInstant,
@@ -53,15 +85,146 @@ pub(crate) struct PublisherClock {
 pub(crate) struct AssignedSample {
     pub timestamp: u32,
     #[cfg(test)]
-    pub projection: Option<(Instant, Projection)>,
+    projection: Option<(Instant, Projection)>,
+    #[cfg(test)]
+    evidence: Option<(usize, MonotonicTime)>,
+}
+
+#[cfg(test)]
+impl AssignedSample {
+    pub(crate) fn timing_at(self, clock: &PublisherClock, now: Instant) -> Option<Projection> {
+        let (assigned_at, mut projection) = self.projection?;
+        if projection.binding != clock.domain.binding() {
+            return None;
+        }
+        if now.checked_duration_since(assigned_at)? >= crate::fabric::MAX_REPAIR_LIFETIME {
+            return None;
+        }
+        // Cadence survives holdover, but neither a cache hit nor a later
+        // report renews the association used to assign this sample.
+        if projection.provenance == pulsebeam_clock::domain::Provenance::SenderReport
+            && !self.evidence.is_some_and(|(slot, at)| {
+                clock.encodings.get(slot).is_some_and(|track| {
+                    track.invalidated_at.is_none_or(|cut| at > cut)
+                        && clock
+                            .at(now)
+                            .and_then(|now| now.elapsed_since(at))
+                            .is_ok_and(|age| age <= EVIDENCE_AGE_NS)
+                })
+            })
+        {
+            projection.source = None;
+            projection.quality = pulsebeam_clock::domain::Quality::Holdover;
+        }
+        Some(projection)
+    }
+}
+
+/// Keep the highest NTP label even when a report is evicted or expires.
+/// The other report is either an earlier drift probe or a simultaneous
+/// or later contradiction. A contradictory pair cannot bootstrap a clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeferredReport {
+    other: Option<pulsebeam_rtc::SenderReport>,
+    highest: pulsebeam_rtc::SenderReport,
+}
+
+impl DeferredReport {
+    pub(crate) fn new(highest: pulsebeam_rtc::SenderReport) -> Self {
+        Self {
+            other: None,
+            highest,
+        }
+    }
+
+    fn ambiguous(self) -> bool {
+        self.other
+            .is_some_and(|other| other.arrival >= self.highest.arrival)
+    }
+
+    fn arrival(self) -> std::time::Instant {
+        self.other.map_or(self.highest.arrival, |other| {
+            other.arrival.max(self.highest.arrival)
+        })
+    }
+
+    fn bootstrap_origin(self, now: Instant) -> Option<Instant> {
+        if self.ambiguous() {
+            return None;
+        }
+        let recent = |report: pulsebeam_rtc::SenderReport| {
+            let at = report.arrival.into();
+            let age = now.checked_duration_since(at)?.as_nanos();
+            (age <= u128::from(EVIDENCE_AGE_NS)).then_some(at)
+        };
+        let latest = recent(self.highest)?;
+        Some(self.other.and_then(recent).unwrap_or(latest))
+    }
+
+    fn repeats(self, report: pulsebeam_rtc::SenderReport) -> bool {
+        self.other.into_iter().chain([self.highest]).any(|old| {
+            old == pulsebeam_rtc::SenderReport {
+                arrival: old.arrival,
+                ..report
+            }
+        })
+    }
+
+    fn check_next(&mut self, report: pulsebeam_rtc::SenderReport) -> Result<(), Error> {
+        let arrival = self.arrival();
+        if report.arrival < arrival || self.repeats(report) {
+            return Err(Error::Stale);
+        }
+        // Qualifying bootstrap labels span less than half an NTP era.
+        let order = match report.ntp_seconds.wrapping_sub(self.highest.ntp_seconds) {
+            0 => report.ntp_fraction.cmp(&self.highest.ntp_fraction),
+            delta if delta < 1 << 31 => std::cmp::Ordering::Greater,
+            _ => std::cmp::Ordering::Less,
+        };
+        if report.arrival > arrival {
+            if order.is_gt() {
+                return Ok(());
+            }
+            // A delayed report can precede both coordinates. Advancing
+            // RTP with a frozen or regressing NTP label is not a replay.
+            let back = self
+                .highest
+                .rtp_timestamp
+                .wrapping_sub(report.rtp_timestamp);
+            if self.ambiguous() || (order.is_lt() && (1..1 << 31).contains(&back)) {
+                return Err(Error::Stale);
+            }
+        }
+        self.other = Some(if order.is_gt() {
+            std::mem::replace(&mut self.highest, report)
+        } else {
+            report
+        });
+        Err(Error::Ambiguous)
+    }
+
+    pub(crate) fn record(
+        pending: &mut Option<Self>,
+        report: pulsebeam_rtc::SenderReport,
+    ) -> Result<(), Error> {
+        let Some(old) = pending else {
+            *pending = Some(Self::new(report));
+            return Ok(());
+        };
+        old.check_next(report)?;
+        old.other = (!old.ambiguous()).then_some(old.highest);
+        old.highest = report;
+        Ok(())
+    }
 }
 
 struct EncodingClock {
     track: RtpBinding,
     primary_ssrc: u32,
     frontier: Option<TimedTick>,
-    pending_report: Option<pulsebeam_rtc::SenderReport>,
+    pending_report: Option<DeferredReport>,
     last_report: Option<(MonotonicTime, SourceTime)>,
+    invalidated_at: Option<MonotonicTime>,
     assigned: HashMap<u32, AssignedSample>,
     assigned_order: VecDeque<(Instant, u32)>,
     latest_assignment: Option<(Instant, u32, u32)>,
@@ -74,37 +237,33 @@ impl PublisherClock {
         rate: ClockRate,
         now: Instant,
         reference: &crate::clock::reference::Estimate,
-        deferred: Option<pulsebeam_rtc::SenderReport>,
+        deferred: Option<DeferredReport>,
     ) -> Result<Self, Error> {
         use pulsebeam_clock::time::GlobalDuration;
-        let earlier = deferred
-            .filter(|report| report.ssrc == primary_ssrc)
-            .and_then(|report| {
-                let at = report.arrival.into();
-                let age = u64::try_from(now.checked_duration_since(at)?.as_nanos()).ok()?;
-                if age > EVIDENCE_AGE_NS {
-                    return None;
-                }
-                let age = i64::try_from(age).ok()?;
-                let global = reference
-                    .global
-                    .checked_add(GlobalDuration::from_nanos(age.saturating_neg()))
-                    .ok()?;
-                Some((report, at, global))
-            });
+        let deferred = deferred.filter(|pending| {
+            pending.highest.ssrc == primary_ssrc && pending.arrival() <= now.into_std()
+        });
+        let earlier = deferred.and_then(|pending| {
+            let at = pending.bootstrap_origin(now)?;
+            let age = i64::try_from(now.checked_duration_since(at)?.as_nanos()).ok()?;
+            let global = reference
+                .global
+                .checked_add(GlobalDuration::from_nanos(age.saturating_neg()))
+                .ok()?;
+            Some((at, global))
+        });
         // The first packet can already be in the receive queue when discovery
         // completes. Reserve only the admission/repair window, not an old era.
         let slack = pulsebeam_runtime::time::Duration::from_millis(120);
-        let (origin, global) =
-            earlier.map_or((now, reference.global), |(_, at, global)| (at, global));
+        let (origin, global) = earlier.unwrap_or((now, reference.global));
         let origin = origin.checked_sub(slack).ok_or(Error::Overflow)?;
         let global = global.checked_add(GlobalDuration::from_nanos(-120_000_000))?;
         let mut clock =
             Self::with_verified_members(binding, &[(primary_ssrc, rate)], origin, global)?;
         clock.sync_host_reference(now, Some(reference));
-        if let Some((report, _, _)) = earlier {
-            let _ = clock.report(report, now);
-        }
+        let track = clock.encodings.first_mut().ok_or(Error::WrongBinding)?;
+        // Expiry loses timing evidence, not the encoding's replay fence.
+        track.pending_report = deferred;
         Ok(clock)
     }
 
@@ -143,6 +302,7 @@ impl PublisherClock {
                 frontier: None,
                 pending_report: None,
                 last_report: None,
+                invalidated_at: None,
                 assigned: HashMap::with_capacity(ASSIGNED_SAMPLES),
                 assigned_order: VecDeque::with_capacity(ASSIGNED_SAMPLES),
                 latest_assignment: None,
@@ -208,6 +368,8 @@ impl PublisherClock {
             timestamp: 0,
             #[cfg(test)]
             projection: None,
+            #[cfg(test)]
+            evidence: None,
         };
         let Some(track) = self.encodings.get_mut(slot) else {
             return fallback;
@@ -223,10 +385,15 @@ impl PublisherClock {
         if let Some(sample) = track.assigned.get(&raw) {
             return *sample;
         }
-        let projection = self
-            .media(slot, raw, arrival, now)
-            .ok()
-            .map(|(projection, _)| projection);
+        let projection =
+            self.media(slot, raw, arrival, now)
+                .ok()
+                .map(|(mut projection, sender_time)| {
+                    // Keep the slewed cadence for RTP. Its arrival bridge is not the
+                    // source coordinate of a related track on a different route.
+                    projection.source = sender_time;
+                    projection
+                });
         let Some(track) = self.encodings.get_mut(slot) else {
             return fallback;
         };
@@ -278,6 +445,8 @@ impl PublisherClock {
             timestamp,
             #[cfg(test)]
             projection: projection.map(|projection| (now, projection)),
+            #[cfg(test)]
+            evidence: track.last_report.map(|(at, _)| (slot, at)),
         };
         track.assigned_order.push_back((now, raw));
         track.assigned.insert(raw, sample);
@@ -313,14 +482,24 @@ impl PublisherClock {
         };
         if track.frontier.is_none() {
             self.domain.bootstrap_track(sample, at, measured)?;
+            track.frontier = Some(TimedTick { tick, at });
+            // Unwrap a deferred SR against the first authenticated tick before
+            // freezing the sample. The bridge preserves the bootstrap cadence.
+            if let Some(pending) = track
+                .pending_report
+                .take_if(|reports| reports.bootstrap_origin(now).is_some())
+            {
+                if let Some(previous) = pending.other {
+                    let _ = self.report(previous, now);
+                }
+                let _ = self.report(pending.highest, now);
+            }
         }
         let projection = self.domain.project_rtp(sample, measured)?;
         let sender_time = self.domain.sender_report_time(sample, measured).ok();
+        let track = self.encodings.get_mut(slot).ok_or(Error::WrongBinding)?;
         if track.frontier.is_none_or(|prior| tick > prior.tick) {
             track.frontier = Some(TimedTick { tick, at });
-        }
-        if let Some(report) = track.pending_report.take() {
-            let _ = self.report(report, now);
         }
         Ok((projection, sender_time))
     }
@@ -340,29 +519,49 @@ impl PublisherClock {
             .iter_mut()
             .find(|encoding| encoding.primary_ssrc == report.ssrc)
             .ok_or(Error::WrongBinding)?;
+        if track.invalidated_at.is_some_and(|cut| at <= cut) {
+            return Err(Error::Stale);
+        }
+        let result =
+            Self::accept_report(&mut self.domain, self.global_origin, track, report, at, now);
+        // Retain the last accepted fit for continuity and drift checks, but
+        // withdraw its source association even from already cached samples.
+        if matches!(result, Err(Error::OutOfWindow | Error::Ambiguous))
+            && track.last_report.is_some_and(|(prior, _)| at >= prior)
+        {
+            track.invalidated_at = Some(at);
+        }
+        result
+    }
+
+    fn accept_report(
+        domain: &mut ClockDomain,
+        global_origin: GlobalInstant,
+        track: &mut EncodingClock,
+        report: pulsebeam_rtc::SenderReport,
+        at: MonotonicTime,
+        now: MonotonicTime,
+    ) -> Result<(), Error> {
+        let Some(frontier) = track.frontier else {
+            return DeferredReport::record(&mut track.pending_report, report);
+        };
+        // More of the same receive batch can follow the first primary.
+        if let Some(pending) = &mut track.pending_report {
+            pending.check_next(report)?;
+        }
         let source = Self::unfold_report(
-            self.global_origin,
+            global_origin,
             track.last_report,
             at,
             report.ntp_seconds,
             report.ntp_fraction,
         )?;
-        let Some(frontier) = track.frontier else {
-            if track
-                .pending_report
-                .is_some_and(|pending| report.arrival <= pending.arrival)
-            {
-                return Err(Error::Stale);
-            }
-            track.pending_report = Some(report);
-            return Ok(());
-        };
         let tick = unwrap_rtp(report.rtp_timestamp, at, frontier, track.track.rate)?;
         // The exact sampling phase within the RTP tick is not observable.
         let uncertainty_ns = 1_000_000_000u64
             .div_ceil(u64::from(track.track.rate.hz()))
             .saturating_add(1);
-        self.domain.observe_sender_report(
+        domain.observe_sender_report(
             SenderReport {
                 sample: RtpSample {
                     binding: track.track,
@@ -375,6 +574,7 @@ impl PublisherClock {
             frontier.tick,
             now,
         )?;
+        track.pending_report = None;
         track.last_report = Some((at, source));
         Ok(())
     }
@@ -388,9 +588,6 @@ impl PublisherClock {
     ) -> Result<SourceTime, Error> {
         let (pivot, window) = if let Some((previous, source)) = last_report {
             let age = at.elapsed_since(previous)?;
-            if age == 0 {
-                return Err(Error::Stale);
-            }
             let pivot = i128::from(source.as_nanos())
                 .saturating_add(i128::from(age))
                 .saturating_add(NTP_TO_UNIX_SECONDS.saturating_mul(NS_PER_SECOND));
@@ -421,6 +618,108 @@ impl PublisherClock {
             i64::try_from(ns).map_err(|_| Error::Overflow)?,
         ))
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PictureReport {
+    arrival: std::time::Instant,
+    pub(crate) evidence: pulsebeam_core::media::independent::ingress::Report,
+}
+
+impl PictureReport {
+    /// A matching RTP/NTP slope still permits both coordinates to jump
+    /// together. Receive time can disprove a shared clock, never establish it.
+    pub(crate) fn plausible_with(self, other: Self) -> bool {
+        let (early, late) = if self.arrival <= other.arrival {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        let elapsed = late.arrival.duration_since(early.arrival).as_nanos();
+        let tolerance = elapsed
+            .strict_mul(u128::from(CONFIG.max_drift_ppm))
+            .div_ceil(1_000_000)
+            .strict_add(u128::from(CONFIG.max_phase_error_ns));
+        let source = i128::from(late.evidence.anchor.nanos)
+            .strict_sub(i128::from(early.evidence.anchor.nanos));
+        i128::try_from(elapsed).is_ok_and(|observed| source.abs_diff(observed) <= tolerance)
+    }
+}
+
+/// Paired input reports share one authenticated Native binding and CNAME.
+/// Only their relative source times matter; a host or transport clock cannot
+/// supply the timestamp offset of a different encoding.
+pub(crate) fn picture_report(
+    now: Instant,
+    report: pulsebeam_rtc::SenderReport,
+    previous: Option<PictureReport>,
+    peer: Option<PictureReport>,
+) -> Result<PictureReport, Error> {
+    use pulsebeam_core::media::independent::{Anchor, ingress::Report};
+    let arrival = report.arrival;
+    let expires = arrival
+        .checked_add(std::time::Duration::from_secs(5))
+        .ok_or(Error::Overflow)?;
+    if arrival > now.into_std()
+        || expires <= now.into_std()
+        || previous.is_some_and(|old| arrival < old.arrival)
+    {
+        return Err(Error::Stale);
+    }
+    let seconds = i128::from(report.ntp_seconds);
+    let pivot = previous.or(peer).map_or(seconds, |other| {
+        i128::from(other.evidence.anchor.nanos).div_euclid(NS_PER_SECOND)
+    });
+    let seconds = nearest_residue(seconds, pivot, NTP_ERA_SECONDS)?;
+    let nanos = seconds.strict_mul(NS_PER_SECOND).strict_add(
+        i128::from(report.ntp_fraction)
+            .strict_mul(NS_PER_SECOND)
+            .div_euclid(NTP_ERA_SECONDS),
+    );
+    let nanos = i64::try_from(nanos).map_err(|_| Error::Overflow)?;
+    let raw = i128::from(report.rtp_timestamp);
+    let rtp = if let Some(old) = previous.map(|p| p.evidence) {
+        let elapsed = nanos.checked_sub(old.anchor.nanos).ok_or(Error::Overflow)?;
+        let ticks = i128::from(elapsed).strict_mul(9).div_euclid(100_000);
+        let expected = i128::from(old.anchor.rtp).strict_add(ticks);
+        let extended = nearest_residue(raw, expected, 1_i128 << 32)?;
+        // A replay must repeat both coordinates. A delayed report may
+        // precede both, but cannot advance RTP against frozen source time.
+        if (elapsed == 0 && extended == i128::from(old.anchor.rtp))
+            || (elapsed < 0 && extended < i128::from(old.anchor.rtp))
+        {
+            return Err(Error::Stale);
+        }
+        let tolerance = ticks
+            .unsigned_abs()
+            .strict_mul(u128::from(CONFIG.max_drift_ppm))
+            .div_ceil(1_000_000)
+            .strict_add(1);
+        if elapsed <= 0
+            || tolerance >= 1 << 31
+            || extended.abs_diff(expected) > tolerance
+            || extended <= i128::from(old.anchor.rtp)
+        {
+            return Err(Error::OutOfWindow);
+        }
+        extended
+    } else {
+        raw
+    };
+    let next = PictureReport {
+        arrival,
+        evidence: Report {
+            anchor: Anchor {
+                rtp: rtp.try_into().map_err(|_| Error::Overflow)?,
+                nanos,
+            },
+            expires,
+        },
+    };
+    if previous.is_some_and(|old| !old.plausible_with(next)) {
+        return Err(Error::OutOfWindow);
+    }
+    Ok(next)
 }
 
 fn nearest_residue(residue: i128, pivot: i128, modulus: i128) -> Result<i128, Error> {

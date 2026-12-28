@@ -6,7 +6,41 @@ use super::{
     Routing, SessionKey, Updates, edge,
 };
 use pulsebeam_transport::dtls_srtp::wan::fabric::Picture;
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, sync::atomic::Ordering, time::Duration};
+
+// Only the router writes the committed union. The publisher may hold the
+// command past dispatch, but cannot retain demand after its owner retires.
+#[allow(
+    clippy::disallowed_types,
+    reason = "one shared cutoff per suppressed command, not per packet or viewer"
+)]
+type CommandSelection = std::sync::Arc<Selection>;
+
+// A direct primary is shared by every target. Separate encodings may act
+// only on targets covered by a still-live indication. Each consumer reads
+// just one word, never a pair of independently published snapshots.
+#[derive(Debug, Default)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "the routing owner publishes feedback cutoffs to the endpoint worker"
+)]
+struct Selection {
+    current: std::sync::atomic::AtomicU32,
+    requested: std::sync::atomic::AtomicU32,
+}
+
+impl Selection {
+    fn publish(&self, current: u32, offered: u32) {
+        for (slot, value) in [
+            (&self.current, current),
+            (&self.requested, current & offered),
+        ] {
+            if slot.load(Ordering::Relaxed) != value {
+                slot.store(value, Ordering::Relaxed);
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
 enum Contributor {
@@ -23,9 +57,9 @@ struct Pending {
     contributors: BTreeSet<Contributor>,
 }
 
-impl Pending {
-    fn live(&mut self, edge: &Edge, demands: &Demands) -> bool {
-        self.contributors.retain(|&who| match who {
+impl Contributor {
+    fn live(self, id: PublicationId, edge: &Edge, demands: &Demands) -> bool {
+        match self {
             // Once accepted, a selection-only change on the same binding
             // must not discard the command or reset its suppression window.
             Contributor::Local(target, ticket) => edge.active(target, ticket).is_some(),
@@ -33,10 +67,17 @@ impl Pending {
                 port,
                 serial,
                 primary,
-            } => demands.child(self.id, port).is_some_and(|child| {
+            } => demands.child(id, port).is_some_and(|child| {
                 child.declaration_id == serial && child.binding.map(|b| b.primary) == primary
             }),
-        });
+        }
+    }
+}
+
+impl Pending {
+    fn live(&mut self, edge: &Edge, demands: &Demands) -> bool {
+        self.contributors
+            .retain(|who| who.live(self.id, edge, demands));
         !self.contributors.is_empty()
     }
 }
@@ -47,7 +88,8 @@ impl Pending {
 pub struct PublisherPicture {
     publication: PublicationId,
     need: Need,
-    lifetime: std::sync::Weak<()>,
+    additional: Option<u32>,
+    selection: CommandSelection,
     edge: Option<std::sync::Weak<dyn PublishingEdge + Send + Sync>>,
 }
 
@@ -81,14 +123,38 @@ impl PublisherPicture {
     }
 
     pub fn is_live(&self) -> bool {
-        self.lifetime.strong_count() != 0
+        self.selection() != 0
+    }
+
+    pub(crate) fn selection(&self) -> u32 {
+        match self.additional() {
+            None => self.selection.current.load(Ordering::Relaxed),
+            Some(_) => self.requested(),
+        }
+    }
+
+    pub(crate) fn requested(&self) -> u32 {
+        self.selection.requested.load(Ordering::Relaxed) & self.additional().unwrap_or(u32::MAX)
+    }
+
+    /// A fresh indication in an existing window is only for targets not
+    /// offered yet. Only the publisher knows if they have distinct sources.
+    pub(crate) fn additional(&self) -> Option<u32> {
+        self.additional
     }
 }
 
 struct PublisherCommand {
     sent: Instant,
-    pending: Pending,
-    lifetime: edge::OutputLifetime,
+    offered: u32,
+    contributors: BTreeMap<Contributor, u32>,
+    selection: CommandSelection,
+}
+
+impl Drop for PublisherCommand {
+    fn drop(&mut self) {
+        self.selection.publish(0, 0);
+    }
 }
 
 #[derive(Default)]
@@ -124,8 +190,23 @@ impl Pictures {
         sessions: &mut BTreeMap<SessionKey, Association>,
     ) {
         self.publisher.retain(|&(id, _), command| {
-            matches!(demands.upstream(id), Some((Source::Registration, _)))
-                && command.pending.live(edge, demands)
+            let Some((Source::Registration, request)) = demands.upstream(id) else {
+                return false;
+            };
+            let mut offered = 0;
+            command.contributors.retain(|&who, mask| {
+                if !who.live(id, edge, demands) {
+                    return false;
+                }
+                offered |= *mask;
+                true
+            });
+            if command.contributors.is_empty() {
+                return false;
+            }
+            command.offered = offered;
+            command.selection.publish(request.selection, offered);
+            true
         });
         self.queued.retain(|key, _| sessions.contains_key(key));
         for (&key, session) in sessions {
@@ -210,27 +291,42 @@ impl Routing {
         match source {
             Source::Registration => {
                 let commands = &mut self.pictures.publisher;
-                if let Some(command) = commands.get_mut(&(id, need))
+                let (selection, additional) = if let Some(command) = commands.get_mut(&(id, need))
                     && now.saturating_duration_since(command.sent) < Duration::from_secs(1)
                 {
-                    command.pending.contributors.insert(who);
-                    return;
-                }
-                let command = PublisherCommand {
-                    sent: now,
-                    pending: Pending {
-                        id,
-                        contributors: BTreeSet::from([who]),
-                    },
-                    lifetime: edge::OutputLifetime::default(),
+                    // Record the union at each indication, even when coalesced.
+                    // Later demand alone cannot keep a retired request alive.
+                    *command.contributors.entry(who).or_default() |= upstream.selection;
+                    let extra = upstream.selection & !command.offered;
+                    if extra == 0 {
+                        return;
+                    }
+                    command.offered |= extra;
+                    command
+                        .selection
+                        .publish(upstream.selection, command.offered);
+                    (command.selection.clone(), Some(extra))
+                } else {
+                    let selection = CommandSelection::default();
+                    selection.publish(upstream.selection, upstream.selection);
+                    commands.insert(
+                        (id, need),
+                        PublisherCommand {
+                            sent: now,
+                            offered: upstream.selection,
+                            contributors: BTreeMap::from([(who, upstream.selection)]),
+                            selection: selection.clone(),
+                        },
+                    );
+                    (selection, None)
                 };
                 updates.0.push(Output::Picture(PublisherPicture {
                     publication: id,
                     need,
-                    lifetime: command.lifetime.weak(),
+                    selection,
+                    additional,
                     edge: self.declarations.feedback(id),
                 }));
-                commands.insert((id, need), command);
             }
             Source::Remote(Port::Handoff(remote)) => updates.0.push(Output::Handoff(
                 remote,

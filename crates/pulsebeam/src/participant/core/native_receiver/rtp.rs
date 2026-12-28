@@ -6,7 +6,6 @@ use pulsebeam_rtc::{
 
 pub(super) struct RtpReceiver {
     pub(super) kind: MediaKind,
-    pub(super) fabric_profile: pulsebeam_core::fabric::Profile,
     pending: Option<CompiledRtpBinding>,
     require_exact_fid: bool,
     mid: Mid,
@@ -18,13 +17,12 @@ pub(super) struct RtpReceiver {
 impl RtpReceiver {
     pub(super) fn new(configuration: ReceiverRtpConfiguration) -> Self {
         let fid = match configuration.binding.description().encodings.as_slice() {
-            [encoding] if encoding.rid.is_none() => {
+            [encoding] if configuration.kind == MediaKind::Video && encoding.rid.is_none() => {
                 encoding.repair.map(|repair| [encoding.primary, repair])
             }
             _ => None,
         };
         Self {
-            fabric_profile: configuration.profile,
             kind: configuration.kind,
             pending: Some(configuration.binding),
             require_exact_fid: configuration.require_exact_fid,
@@ -60,12 +58,14 @@ impl RtpReceiver {
             .pending
             .take()
             .ok_or(RtpConfigurationError::ConnectionState)?;
-        if self.require_exact_fid {
-            let pair = self.fid.ok_or(RtpConfigurationError::Unsupported)?;
-            // Only a newly prepared MID can use a pair absent from the answer.
-            if bootstrap_mid && transport.fabric_rtp_answer_fid(self.mid, pair[0]) != Some(pair) {
-                return Err(RtpConfigurationError::Unsupported);
-            }
+        // Only a newly prepared MID can use a pair absent from the answer.
+        if bootstrap_mid {
+            self.fid = self
+                .fid
+                .filter(|pair| transport.fabric_rtp_answer_fid(self.mid, pair[0]) == Some(*pair));
+        }
+        if self.require_exact_fid && self.fid.is_none() {
+            return Err(RtpConfigurationError::Unsupported);
         }
         transport.update_compiled_rtp(CompiledRtpConfigurationPatch {
             outbound: vec![binding],

@@ -87,7 +87,7 @@ impl<S> Prepared<S> {
 pub struct OutputMapper<S> {
     epoch: Option<Epoch<S>>,
     mapping: Option<Mapping>,
-    initial_frame: u16,
+    initial_frame: Option<u16>,
     frame_high: Option<u64>,
     packet_high: Option<u64>,
     writer: DependencyDescriptorWriter,
@@ -100,12 +100,21 @@ impl<S: Copy + Eq> OutputMapper<S> {
         Self {
             epoch: None,
             mapping: None,
-            initial_frame,
+            initial_frame: Some(initial_frame),
             frame_high: None,
             packet_high: None,
             writer: DependencyDescriptorWriter::new(),
             intervals: TemplateIntervals::default(),
             revision: 0,
+        }
+    }
+
+    /// A message receiver uses the publisher's first visible frame number
+    /// even when it joins after an earlier message was lost or filtered.
+    pub fn preserve_first_frame() -> Self {
+        Self {
+            initial_frame: None,
+            ..Self::new(0)
         }
     }
 
@@ -211,7 +220,7 @@ impl<S: Copy + Eq> OutputMapper<S> {
             return Err(Rejected::Bootstrap);
         }
         if new_mapping && descriptor.attached_structure.is_none() {
-            return self.without_dd(mode, output_sequence);
+            return Err(Rejected::Bootstrap);
         }
         let new_epoch = !same_source;
         let (anchor_in, anchor_out) = match self.epoch.as_ref().filter(|_| same_source) {
@@ -220,7 +229,7 @@ impl<S: Copy + Eq> OutputMapper<S> {
                 dd.frame,
                 match self.frame_high {
                     Some(high) => high.checked_add(1).ok_or(Rejected::Unrepresentable)?,
-                    None => u64::from(self.initial_frame),
+                    None => self.initial_frame.map_or(dd.frame, u64::from),
                 },
             ),
         };
@@ -267,6 +276,18 @@ impl<S: Copy + Eq> OutputMapper<S> {
             .ok_or(Rejected::Unrepresentable)?;
         if let Some(structure) = &mut rewritten.attached_structure {
             structure.template_id_offset = interval.offset();
+        }
+        // Fabric repeats DTIs for stateless selection. On the client leg a
+        // committed template can supply them without widening the RTP header.
+        if rewritten.attached_structure.is_none()
+            && rewritten.fields.custom_dtis()
+            && self
+                .writer
+                .structure()
+                .and_then(|structure| structure.template(rewritten.template_id))
+                .is_some_and(|row| row.dtis == rewritten.frame_dependencies.dtis)
+        {
+            rewritten.fields.set_custom_dtis(false);
         }
         let mut bytes = [0; MAX_DD_LEN];
         let len = self
@@ -362,12 +383,12 @@ mod tests;
 
 fn active_mask(mode: Mode, qualified: &Qualified) -> Result<u32, Rejected> {
     match mode {
-        Mode::Whole => Ok(qualified.active_targets),
+        Mode::Whole => qualified.active_targets.ok_or(Rejected::InvalidTarget),
         Mode::Filtered(target) => {
             let mask = 1_u32
                 .checked_shl(u32::from(target))
                 .ok_or(Rejected::InvalidTarget)?;
-            (qualified.active_targets & mask != 0
+            (qualified.active_targets.unwrap_or(0) & mask != 0
                 && qualified
                     .descriptor
                     .is_in_decode_target(usize::from(target)))

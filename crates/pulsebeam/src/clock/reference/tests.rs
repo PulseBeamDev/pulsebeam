@@ -235,22 +235,58 @@ fn delayed_negative_slew_never_regresses_an_endpoint_clock() {
     );
     let (updates, feed) = pulsebeam_runtime::sync::watch::channel(authority.snapshot.clone());
     let mut late = MediaClock::new(feed.clone());
+    let mut reports = MediaClock::new(feed.clone());
     for second in 1..=2 {
         let s = sample(start, second, base, -2_000_000, Some(100));
         authority.refresh(s.at, None, Some(s));
     }
     let at = start + Duration::from_millis(2_900);
     let previous = late.now(at).unwrap();
+    let previous_report = reports.sender_report_time(at).unwrap();
     updates.send_replace(authority.snapshot.clone());
     late.refresh();
+    reports.refresh();
     let mut fresh = MediaClock::new(feed);
     assert_eq!(fresh.now(at), authority.snapshot.at(at));
-    let clamped = late.now(at + Duration::from_micros(20)).unwrap();
+    let behind = at + Duration::from_micros(20);
+    // Sender reports and media share one endpoint floor, whichever came first.
+    assert_eq!(late.video_rtp(behind), None);
+    assert_eq!(late.sender_report_time(behind), None);
+    assert_eq!(reports.sender_report_time(behind), None);
+    let clamped = late.now(behind).unwrap();
+    assert_eq!(reports.now(behind), Some(clamped));
     assert_eq!(clamped.global, previous.global);
     assert_eq!(clamped.uncertainty_ns, None);
     assert_eq!(clamped.discipline, Discipline::Slewing);
     let later = at + Duration::from_millis(1);
     assert_eq!(late.now(later), authority.snapshot.at(later));
+    let recovered = reports.sender_report_time(later).unwrap();
+    assert_eq!(late.sender_report_time(later), Some(recovered));
+    assert_eq!(fresh.sender_report_time(later), Some(recovered));
+    assert!(recovered.ntp_fraction > previous_report.ntp_fraction);
+    assert!(recovered.opus_rtp > previous_report.opus_rtp);
+    assert!(recovered.video_rtp > previous_report.video_rtp);
+    assert_eq!(reports.sender_report_time(behind), None);
+}
+
+#[test]
+fn sender_reports_share_one_instant_across_both_rtp_wraps() {
+    let at = Instant::now();
+    // 2^32 * 0.4 seconds is an integral number of cycles at both rates.
+    let wrap_ns = (1_i64 << 32) * 400_000_000;
+    let mut clock = MediaClock::fixture(at, GlobalInstant::from_nanos(wrap_ns - 50_000_000));
+    let before = clock.sender_report_time(at).unwrap();
+    assert_eq!(before.opus_rtp, 0u32.wrapping_sub(2_400));
+    assert_eq!(before.video_rtp, 0u32.wrapping_sub(4_500));
+    let later = at + Duration::from_millis(100);
+    let after = clock.sender_report_time(later).unwrap();
+    assert_eq!(after.opus_rtp.wrapping_sub(before.opus_rtp), 4_800);
+    assert_eq!(after.video_rtp.wrapping_sub(before.video_rtp), 9_000);
+    // Another SSRC may need the same report instant, but a delayed turn
+    // cannot rewind the endpoint, even when it has never received media.
+    assert_eq!(clock.sender_report_time(at), None);
+    assert_eq!(clock.now(at), None);
+    assert_eq!(clock.sender_report_time(later), Some(after));
 }
 
 #[test]
@@ -287,13 +323,13 @@ fn leap_labels_and_policy_expiry_do_not_stop_continuous_time() {
         },
     )
     .snapshot;
-    let leap_clock = MediaClock::new(pulsebeam_runtime::sync::watch::channel(snapshot).1);
+    let mut leap_clock = MediaClock::new(pulsebeam_runtime::sync::watch::channel(snapshot).1);
+    let video = leap_clock.video_rtp(start).unwrap();
     assert!(leap_clock.sender_report_time(start).is_none());
-    assert!(
-        leap_clock
-            .sender_report_time(start + Duration::from_millis(500))
-            .is_some()
-    );
+    let report = leap_clock
+        .sender_report_time(start + Duration::from_millis(500))
+        .unwrap();
+    assert_eq!(report.video_rtp.wrapping_sub(video), 45_000);
 
     let base = policy.expires.as_nanos() - NS_PER_SEC;
     let mut authority = Authority::start(policy, sample(start, 0, base, 0, Some(0)));

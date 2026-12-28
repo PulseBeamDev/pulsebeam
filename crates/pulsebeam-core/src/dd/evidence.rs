@@ -36,7 +36,8 @@ fn parse(
 #[derive(Clone, Debug)]
 pub struct Qualified {
     pub descriptor: DependencyDescriptor,
-    pub active_targets: u32,
+    /// None means a gap could have hidden an activity change. Some(0) is explicit suspension.
+    pub active_targets: Option<u32>,
     /// Exact source position that installed the applicable template structure.
     pub structure_sequence: u64,
     /// First attachment in this contiguous run of identical template structures.
@@ -46,6 +47,7 @@ pub struct Qualified {
 
 #[derive(Clone, Copy)]
 struct StructureVersion {
+    activity_known: bool,
     attachment: u64,
     origin: u64,
 }
@@ -128,17 +130,21 @@ impl SourceContext {
                     })
                     .map_or(sequence, |(_, version)| version.origin);
                 StructureVersion {
+                    activity_known: true,
                     attachment: sequence,
                     origin,
                 }
             } else {
                 context?.1
             };
-            let active_targets = descriptor.active_decode_targets.unwrap_or_else(|| {
+            let active_targets = descriptor.active_decode_targets.or_else(|| {
                 if attached.is_some() {
-                    structure.all_decode_targets_bitmask()
+                    Some(structure.all_decode_targets_bitmask())
                 } else {
-                    context.map_or(0, |(reader, _)| reader.active_decode_targets())
+                    let (reader, version) = context?;
+                    version
+                        .activity_known
+                        .then(|| reader.active_decode_targets())
                 }
             });
             let target_chains = structure.decode_target_protected_by.clone();
@@ -180,7 +186,7 @@ impl SourceContext {
         sequence: u64,
         raw: Option<&[u8]>,
     ) -> Result<Option<Qualified>, DdReadError> {
-        self.observe_input(sequence, raw, false)
+        self.observe_input(sequence, raw, None)
     }
 
     /// A normalized publication cannot reuse a template ID for another row.
@@ -190,17 +196,68 @@ impl SourceContext {
         &mut self,
         sequence: u64,
         raw: Option<&[u8]>,
+        targets: u8,
+        assignments: &mut super::publication::Structures,
     ) -> Result<Option<Qualified>, DdReadError> {
-        self.observe_input(sequence, raw, true)
+        self.observe_input(sequence, raw, Some((targets, assignments)))
     }
 
     fn observe_input(
         &mut self,
         sequence: u64,
         raw: Option<&[u8]>,
-        normalized: bool,
+        publication: Option<(u8, &mut super::publication::Structures)>,
     ) -> Result<Option<Qualified>, DdReadError> {
         let mut qualified = self.qualify(sequence, raw)?;
+        let mut retained = None;
+        let normalized = publication.is_some();
+        if let Some((targets, assignments)) = publication {
+            // A missing N may hide activity, but normalized template IDs
+            // cannot be reassigned. Never apply this rule to client input.
+            if qualified.is_none()
+                && let Some(raw) = raw
+                && self
+                    .frontier
+                    .is_none_or(|high| high.saturating_sub(sequence) < SEQUENCE_HISTORY)
+                && let Some((origin, structure)) =
+                    assignments.row(super::read_mandatory(raw)?.template_id, sequence)
+            {
+                let reader = DependencyDescriptorReader::retained(structure);
+                let descriptor = reader.parse(raw)?;
+                // Update carriers may use template DTIs. Only ordinary
+                // selective packets must repeat the resolved indications.
+                if descriptor.active_decode_targets.is_some() || descriptor.fields.custom_dtis() {
+                    // A client may have joined on a later identical announcement.
+                    // Keep its verified attachment, but not its inherited mask.
+                    let prior = self.structure.filter(|version| {
+                        version.attachment < sequence && self.reader.structure() == Some(structure)
+                    });
+                    qualified = Some(Qualified {
+                        active_targets: descriptor.active_decode_targets,
+                        descriptor,
+                        structure_sequence: prior.map_or(origin, |v| v.attachment),
+                        structure_origin: prior.map_or(origin, |v| v.origin),
+                        target_chains: structure.decode_target_protected_by.clone(),
+                    });
+                    retained = Some(reader);
+                }
+            }
+            match &qualified {
+                Some(q) => {
+                    if q.descriptor.frame_dependencies.dtis.len() != usize::from(targets) {
+                        return Err(DdReadError::ConflictingStructure);
+                    }
+                    if let Some(s) = q.descriptor.attached_structure.as_deref() {
+                        assignments
+                            .remember(targets, s, sequence)
+                            .map_err(|_| DdReadError::ConflictingStructure)?;
+                    }
+                }
+                None if raw.is_some() => return Err(DdReadError::NoStructure),
+                None if targets != 0 => return Err(DdReadError::ConflictingStructure),
+                None => (),
+            }
+        }
         let contiguous =
             self.frontier.and_then(|frontier| frontier.checked_add(1)) == Some(sequence);
         if self.frontier.is_none_or(|frontier| sequence > frontier) {
@@ -216,9 +273,10 @@ impl SourceContext {
             let replaced = qualified
                 .as_ref()
                 .is_some_and(|q| q.descriptor.attached_structure.is_some());
-            let mask_changed = qualified
-                .as_ref()
-                .is_some_and(|q| q.active_targets != self.reader.active_decode_targets());
+            let mask_changed = qualified.as_ref().is_some_and(|q| {
+                let known = self.structure.is_some_and(|version| version.activity_known);
+                q.active_targets != known.then(|| self.reader.active_decode_targets())
+            });
             if reset || replaced || mask_changed {
                 if let (Some(first), Some(last), Some(structure)) =
                     (self.context_start.take(), self.frontier, self.structure)
@@ -254,10 +312,14 @@ impl SourceContext {
             if let Some(qualified) = &qualified {
                 self.context_start.get_or_insert(sequence);
                 self.structure = Some(StructureVersion {
+                    activity_known: qualified.active_targets.is_some(),
                     attachment: qualified.structure_sequence,
                     origin: qualified.structure_origin,
                 });
                 if reset || replaced || mask_changed {
+                    if let Some(reader) = retained {
+                        self.reader = reader;
+                    }
                     self.reader.commit(&qualified.descriptor);
                 }
             }

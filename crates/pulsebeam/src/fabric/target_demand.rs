@@ -1,13 +1,40 @@
-use pulsebeam_core::dd::evidence::{DecodeTarget, ProjectionContext, TargetSet};
+use pulsebeam_core::dd::evidence::{DecodeTarget, TargetSet};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Projection {
     Whole,
     Targets { targets: TargetSet },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PictureChain {
+    pub rank: u8,
+    pub entry: pulsebeam_core::fabric::canonical::Position,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Viewer {
+    pub projection: Projection,
+    pub chain: Option<PictureChain>,
+}
+
+impl Viewer {
+    pub(crate) const WHOLE: Self = Self {
+        projection: Projection::Whole,
+        chain: None,
+    };
+
+    /// Fixed rows are publication-wide, unlike mappings learned from an
+    /// attachment. A zero mask withdraws this viewer from the union.
+    pub(crate) fn pictures(mask: u32, chain: Option<PictureChain>) -> Option<Self> {
+        Some(Self {
+            projection: Projection::from_targets(TargetSet::new(mask)?),
+            chain,
+        })
+    }
+}
 impl Projection {
     pub(crate) fn viewer(
-        context: ProjectionContext,
+        mapped: TargetSet,
         desired: DecodeTarget,
         incumbent: Option<DecodeTarget>,
         allowed: Option<u32>,
@@ -21,11 +48,11 @@ impl Projection {
                 targets = targets.union(active);
             }
         }
-        Self::targets(context, targets).unwrap_or(Self::Whole)
+        Self::targets(mapped, targets).unwrap_or(Self::Whole)
     }
 
-    pub(crate) fn targets(context: ProjectionContext, targets: TargetSet) -> Option<Self> {
-        (targets.mask() & !context.active_targets == 0).then(|| Self::from_targets(targets))
+    pub(crate) fn targets(mapped: TargetSet, targets: TargetSet) -> Option<Self> {
+        (targets.mask() & !mapped.mask() == 0).then(|| Self::from_targets(targets))
     }
 
     pub(crate) fn from_targets(targets: TargetSet) -> Self {
@@ -49,14 +76,11 @@ mod tests {
 
     #[test]
     fn staged_demand_retains_only_a_usable_incumbent() {
-        let context = ProjectionContext {
-            attachment: 100,
-            active_targets: 3,
-        };
+        let mapped = TargetSet::new(3).unwrap();
         let base = DecodeTarget::new(0).unwrap();
         let high = DecodeTarget::new(1).unwrap();
         let demand =
-            |next, previous, allowed| match Projection::viewer(context, next, previous, allowed) {
+            |next, previous, allowed| match Projection::viewer(mapped, next, previous, allowed) {
                 Projection::Targets { targets, .. } => targets.mask(),
                 Projection::Whole => panic!("expected targeted demand"),
             };

@@ -67,6 +67,25 @@ pub enum VideoOutput {
     Sctp(crate::media::ChannelId),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PictureSelection {
+    /// The failed request is withdrawn, not the healthy incumbent.
+    AwaitAllocation,
+    Request {
+        rank: u8,
+        overlap: bool,
+    },
+}
+
+impl PictureSelection {
+    pub(crate) fn rank(self) -> Option<u8> {
+        match self {
+            Self::AwaitAllocation => None,
+            Self::Request { rank, .. } => Some(rank),
+        }
+    }
+}
+
 impl From<Mid> for VideoOutput {
     fn from(mid: Mid) -> Self {
         Self::Rtp(mid)
@@ -218,7 +237,7 @@ impl VideoAllocator {
     }
 
     #[cfg(test)]
-    fn configure(&mut self, intents: &HashMap<Mid, Intent>) {
+    pub(in crate::participant) fn configure(&mut self, intents: &HashMap<Mid, Intent>) {
         let slots = &mut self.slots;
         let tracks = &self.tracks;
         for (_key, slot) in slots {
@@ -409,7 +428,16 @@ impl VideoAllocator {
 
         // Freeze one coherent measurement input for allocation and demand.
         let states = self.snapshot_states(&views);
-        let engine = AllocationEngine::new(&views, &states);
+        let mut engine = AllocationEngine::new(&views, &states);
+        for (key, slot) in &mut self.slots {
+            if let Some((stream, until)) = slot.unavailable {
+                if now < until {
+                    engine.unavailable.insert(key, stream);
+                } else {
+                    slot.unavailable = None;
+                }
+            }
+        }
         let mut resume_gates: SecondaryMap<_, _> = self
             .slots
             .iter()
@@ -543,6 +571,7 @@ impl VideoAllocator {
                 if slot.output == VideoOutput::Rtp(req.mid) && slot.rid == req.rid && !slot.paused {
                     if let Some(layer) = slot.target()
                         && refresh(slot.output, layer.stream_id())
+                        && req.kind == pulsebeam_rtc::PictureRequest::Pli
                     {
                         slot.request_keyframe(now);
                     }
@@ -558,6 +587,55 @@ impl VideoAllocator {
         let slot = self.slots.get(*self.owned_slots.get(&output)?)?;
         (slot.exact_target.is_none() && slot.max_height != 0)
             .then_some(slot.height_ceiling.unwrap_or(slot.max_height))
+    }
+
+    /// A failed acquisition says nothing about another viewer's decoder
+    /// or the source measurements. Let this output try a different rung.
+    pub(crate) fn picture_unavailable(
+        &mut self,
+        output: VideoOutput,
+        publication: PublicationKey,
+        rank: u8,
+        now: Instant,
+    ) {
+        if let Some(slot) = self.slots.values_mut().find(|slot| slot.output == output)
+            && let Some(layer) = slot.target()
+            && layer.meta.id == publication
+            && crate::track::LayerQuality::RANKS.get(usize::from(rank)) == Some(&layer.quality)
+        {
+            slot.unavailable = Some((
+                layer.stream_id(),
+                now.checked_add(KEYFRAME_RETRY_INTERVAL).unwrap_or(now),
+            ));
+        }
+    }
+
+    pub(crate) fn picture_selection(
+        &self,
+        output: VideoOutput,
+        publication: PublicationKey,
+    ) -> Option<PictureSelection> {
+        let slot = self.slots.values().find(|slot| slot.output == output)?;
+        if slot.paused || slot.fabric_gate == FabricGate::AwaitAllocation {
+            return None;
+        }
+        let layer = slot.target().filter(|layer| layer.meta.id == publication)?;
+        let overlap = slot.fabric_gate == FabricGate::Bridge;
+        // A fresh allocation may reselect the same rank after cooldown
+        // without the output ever observing a different rank.
+        if slot
+            .unavailable
+            .is_some_and(|(stream, _)| stream == layer.stream_id())
+        {
+            return overlap.then_some(PictureSelection::AwaitAllocation);
+        }
+        let rank = LayerQuality::RANKS
+            .iter()
+            .position(|quality| *quality == layer.quality)?;
+        Some(PictureSelection::Request {
+            rank: u8::try_from(rank).ok()?,
+            overlap,
+        })
     }
 
     pub(crate) fn selected_source(
@@ -577,7 +655,6 @@ impl VideoAllocator {
         &self,
         output: VideoOutput,
         (source, encoding, target): (PublicationKey, Option<RtpSourceEncoding>, u8),
-        selected: bool,
         active: bool,
     ) -> bool {
         let Some((_, slot)) = self
@@ -594,16 +671,16 @@ impl VideoAllocator {
             publication == source
                 && encoding.is_none_or(|encoding| layer.matches(encoding.primary, encoding.rid))
         };
-        (selected
-            && target == slot.fabric_target
+        (target == slot.fabric_target
             && slot
                 .target()
                 .is_some_and(|layer| matches(layer.stream_id())))
             || (active
                 && slot.fabric_gate == FabricGate::Bridge
-                && slot
-                    .fabric_active
-                    .is_some_and(|active| matches(active.stream)))
+                && slot.fabric_active.is_some_and(|active| {
+                    matches(active.stream)
+                        && active.target == DecodeTargetSelection::Target(usize::from(target))
+                }))
     }
 
     pub(crate) fn note_source_admission(
@@ -612,23 +689,23 @@ impl VideoAllocator {
         source: PublicationKey,
         encoding: Option<RtpSourceEncoding>,
         target: u8,
-    ) {
+    ) -> bool {
         let Some((_, slot)) = self
             .slots
             .iter_mut()
             .find(|(_, slot)| slot.output == output && !slot.paused)
         else {
-            return;
+            return false;
         };
         let Some(layer) = slot.target().filter(|layer| {
             layer.meta.id == source
                 && encoding
                     .is_none_or(|encoding| layer.encoding.matches(encoding.primary, encoding.rid))
         }) else {
-            return;
+            return false;
         };
         if target != slot.fabric_target {
-            return;
+            return false;
         }
         let active = FabricSelection {
             stream: layer.stream_id(),
@@ -637,6 +714,7 @@ impl VideoAllocator {
         slot.fabric_active = Some(active);
         slot.fabric_gate = FabricGate::Selected;
         slot.pli_reset();
+        true
     }
 
     pub(crate) fn retire_fabric_selection(&mut self, mid: Mid) {
@@ -737,6 +815,7 @@ struct Slot {
     assignment: Option<PublicationKey>,
 
     fabric_active: Option<FabricSelection>,
+    unavailable: Option<(StreamId, Instant)>,
     fabric_target: u8,
     fabric_gate: FabricGate,
 
@@ -778,6 +857,7 @@ impl Slot {
             assignment: None,
 
             fabric_active: None,
+            unavailable: None,
             fabric_target: 0,
             fabric_gate: FabricGate::Selected,
             // With no signaling, we assume users are viewing with 720p playback
@@ -886,6 +966,7 @@ impl Slot {
     fn stop(&mut self) {
         plog_debug!(self.ctx, media_index=?self.media_index, "slot stopped");
         self.desired = None;
+        self.unavailable = None;
         self.fabric_active = None;
         self.fabric_gate = FabricGate::Selected;
         self.paused = true;
@@ -996,6 +1077,7 @@ struct LayerSnap {
 /// consistent snapshot across both.
 pub struct AllocationEngine {
     snaps: HashMap<StreamId, LayerSnap>,
+    unavailable: SecondaryMap<DownstreamSlotKey, StreamId>,
 }
 
 /// Measurement handles for the encodings this participant can see, cached from
@@ -1067,7 +1149,10 @@ impl AllocationEngine {
         // An upper bound, not an exact count: two slots may view the same
         // track, and those layers collapse to one entry.
         debug_assert!(snaps.len() <= layer_count);
-        Self { snaps }
+        Self {
+            snaps,
+            unavailable: SecondaryMap::new(),
+        }
     }
 
     fn snap(&self, layer: &TrackLayer) -> &LayerSnap {
@@ -1604,7 +1689,11 @@ impl AllocationEngine {
         let fallback = self.nothing_healthy(slot);
         let lowest = self.lowest_ladder(slot);
         let mut choices = Vec::new();
+        let unavailable = self.unavailable.get(slot.key);
         for layer in slot.track.layers() {
+            if unavailable == Some(&layer.stream_id()) {
+                continue;
+            }
             if self.snap(layer).spatial_dd {
                 choices.extend(self.spatial_choices(slot, layer));
                 continue;
@@ -1919,7 +2008,7 @@ mod alloc_test_support {
     // Tests assert by panicking; the process ending is the mechanism.
     use super::*;
     use crate::entity::ParticipantId;
-    use crate::media::SimulcastLayer;
+    use crate::media::Rid;
     use crate::rtp::monitor::StreamStats;
     use crate::track::UpstreamTrack;
     use crate::track::test_utils::make_video_track;
@@ -1947,7 +2036,7 @@ mod alloc_test_support {
     pub(super) fn video_track_with_states(
         pid: ParticipantId,
         mid: Mid,
-        layers: Vec<SimulcastLayer>,
+        layers: Vec<Rid>,
     ) -> (UpstreamTrack, Track, LayerStates) {
         let (tx, track) = make_video_track(pid, crate::entity::ConnectionId::new(), mid, layers);
         let states = states_for(&track);
@@ -1975,7 +2064,7 @@ mod assignment_tests {
     use crate::track::LayerQuality;
 
     use crate::bitrate::Bitrate;
-    use crate::media::{Mid, SimulcastLayer};
+    use crate::media::{Mid, Rid};
 
     struct TestTracks {
         pub ids: Vec<PublicationKey>,
@@ -2021,11 +2110,8 @@ mod assignment_tests {
     #[test]
     fn allocation_snapshot_exposes_per_encoding_decode_target_count() {
         let pid = crate::entity::fixture_participant_id();
-        let (tx, built, mut states) = video_track_with_states(
-            pid,
-            Mid::from("v0"),
-            vec![SimulcastLayer::new("q"), SimulcastLayer::new("h")],
-        );
+        let (tx, built, mut states) =
+            video_track_with_states(pid, Mid::from("v0"), vec![Rid::from("q"), Rid::from("h")]);
         let track = Track::video(tx.meta, built.layers().to_vec());
 
         // The "h" encoding advertises three decode targets (L1T3); "q", none.
@@ -2105,11 +2191,11 @@ mod assignment_tests {
         let (tx, built, mut states) = video_track_with_states(
             crate::entity::fixture_participant_id(),
             Mid::from("v0"),
-            vec![SimulcastLayer::new("f")],
+            vec![Rid::from("f")],
         );
         let track = Track::video(tx.meta, built.layers().to_vec());
-        let high = track.by_quality(LayerQuality::High).unwrap();
-        let state = state_of_mut(&mut states, high);
+        let single = track.by_quality(LayerQuality::Low).unwrap();
+        let state = state_of_mut(&mut states, single);
         state.bitrate(1_000_000).set_height(720);
         state.decode_targets = 4;
         state.temporal_only = true;
@@ -2127,23 +2213,23 @@ mod assignment_tests {
             priority: 10,
             track: &track,
             current_stream: track
-                .by_quality(LayerQuality::High)
+                .by_quality(LayerQuality::Low)
                 .map(TrackLayer::stream_id),
-            current_quality: LayerQuality::High,
+            current_quality: LayerQuality::Low,
             current_decode_target: DecodeTargetSelection::Full,
             forwarding: true,
         };
         let engine = AllocationEngine::new(std::slice::from_ref(&view), &states);
         let choices = engine.choices(&view);
-        assert_eq!(engine.decode_target_count(high), 1);
+        assert_eq!(engine.decode_target_count(single), 1);
         assert_eq!(choices.len(), 1);
         assert_eq!(choices[0].target, DecodeTargetSelection::Full);
         assert_eq!(choices[0].cost, 1_000_000.0);
         assert_eq!((choices[0].height, choices[0].fps), (720, 30));
 
-        state_of_mut(&mut states, high).set_temporal_ladder(&[250, 500, 1000], 30);
+        state_of_mut(&mut states, single).set_temporal_ladder(&[250, 500, 1000], 30);
         let engine = AllocationEngine::new(std::slice::from_ref(&view), &states);
-        assert_eq!(engine.decode_target_count(high), 3);
+        assert_eq!(engine.decode_target_count(single), 3);
         assert_eq!(
             engine
                 .choices(&view)
@@ -2159,13 +2245,14 @@ mod assignment_tests {
         let (tx, built, mut states) = video_track_with_states(
             crate::entity::fixture_participant_id(),
             Mid::from("v0"),
-            vec![SimulcastLayer::new("f")],
+            vec![Rid::from("f")],
         );
         let track = Track::video(tx.meta, built.layers().to_vec());
-        let high = track.by_quality(LayerQuality::High).unwrap();
-        state_of_mut(&mut states, high)
+        let single = track.by_quality(LayerQuality::Low).unwrap();
+        state_of_mut(&mut states, single)
             .update_for_test()
-            .bitrate(2_000_000);
+            .bitrate(2_000_000)
+            .set_height(720);
         let mut keys: SlotMap<DownstreamSlotKey, ()> = SlotMap::with_key();
         let focused = keys.insert(());
         let background = keys.insert(());
@@ -2181,9 +2268,9 @@ mod assignment_tests {
                 priority: 200,
                 track: &track,
                 current_stream: track
-                    .by_quality(LayerQuality::High)
+                    .by_quality(LayerQuality::Low)
                     .map(TrackLayer::stream_id),
-                current_quality: LayerQuality::High,
+                current_quality: LayerQuality::Low,
                 current_decode_target: DecodeTargetSelection::Full,
                 forwarding: true,
             },
@@ -2198,9 +2285,9 @@ mod assignment_tests {
                 priority: 10,
                 track: &track,
                 current_stream: track
-                    .by_quality(LayerQuality::High)
+                    .by_quality(LayerQuality::Low)
                     .map(TrackLayer::stream_id),
-                current_quality: LayerQuality::High,
+                current_quality: LayerQuality::Low,
                 current_decode_target: DecodeTargetSelection::Full,
                 forwarding: false,
             },
@@ -2249,23 +2336,24 @@ mod assignment_tests {
         let (tx, built, mut states) = video_track_with_states(
             crate::entity::fixture_participant_id(),
             Mid::from("v0"),
-            vec![SimulcastLayer::new("f")],
+            vec![Rid::from("f")],
         );
         let focus = Track::video(tx.meta, built.layers().to_vec());
-        let focus_layer = focus.by_quality(LayerQuality::High).unwrap();
+        let focus_layer = focus.by_quality(LayerQuality::Low).unwrap();
         state_of_mut(&mut states, focus_layer)
             .update_for_test()
-            .bitrate(820_000);
+            .bitrate(820_000)
+            .set_height(720);
         let (tx, built, background_states) = video_track_with_states(
             crate::entity::fixture_participant_id(),
             Mid::from("v1"),
-            vec![SimulcastLayer::new("f")],
+            vec![Rid::from("f")],
         );
         states.extend(background_states);
         let background = Track::video(tx.meta, built.layers().to_vec());
-        let background_layer = background.by_quality(LayerQuality::High).unwrap();
+        let background_layer = background.by_quality(LayerQuality::Low).unwrap();
         let state = state_of_mut(&mut states, background_layer);
-        state.update_for_test().bitrate(300_000);
+        state.update_for_test().bitrate(300_000).set_height(720);
         state.set_decode_target_count(3);
         state.decode_target_kbps = [50, 150, 300];
         state.decode_target_heights = [720; 3];
@@ -2285,9 +2373,9 @@ mod assignment_tests {
                 priority: 200,
                 track: &focus,
                 current_stream: focus
-                    .by_quality(LayerQuality::High)
+                    .by_quality(LayerQuality::Low)
                     .map(TrackLayer::stream_id),
-                current_quality: LayerQuality::High,
+                current_quality: LayerQuality::Low,
                 current_decode_target: DecodeTargetSelection::Full,
                 forwarding: true,
             },
@@ -2302,9 +2390,9 @@ mod assignment_tests {
                 priority: 10,
                 track: &background,
                 current_stream: background
-                    .by_quality(LayerQuality::High)
+                    .by_quality(LayerQuality::Low)
                     .map(TrackLayer::stream_id),
-                current_quality: LayerQuality::High,
+                current_quality: LayerQuality::Low,
                 current_decode_target: DecodeTargetSelection::Full,
                 forwarding: false,
             },
@@ -2340,11 +2428,7 @@ mod assignment_tests {
         let (tx, built, mut states) = video_track_with_states(
             pid,
             Mid::from("v0"),
-            vec![
-                SimulcastLayer::new("q"),
-                SimulcastLayer::new("h"),
-                SimulcastLayer::new("f"),
-            ],
+            vec![Rid::from("q"), Rid::from("h"), Rid::from("f")],
         );
         let track = Track::video(tx.meta, built.layers().to_vec());
         let high = track.by_quality(LayerQuality::High).unwrap();
@@ -2392,11 +2476,7 @@ mod assignment_tests {
         let (tx, built, mut states) = video_track_with_states(
             pid,
             Mid::from("v0"),
-            vec![
-                SimulcastLayer::new("q"),
-                SimulcastLayer::new("h"),
-                SimulcastLayer::new("f"),
-            ],
+            vec![Rid::from("q"), Rid::from("h"), Rid::from("f")],
         );
         let track = Track::video(tx.meta, built.layers().to_vec());
         let high = track.by_quality(LayerQuality::High).unwrap();
@@ -2457,11 +2537,7 @@ mod assignment_tests {
         let (tx, built, states) = video_track_with_states(
             pid,
             Mid::from("v0"),
-            vec![
-                SimulcastLayer::new("q"),
-                SimulcastLayer::new("h"),
-                SimulcastLayer::new("f"),
-            ],
+            vec![Rid::from("q"), Rid::from("h"), Rid::from("f")],
         );
         let publication_id = tx.meta.id;
         allocator.seed_layer_states(&states);
@@ -2696,6 +2772,7 @@ mod assignment_tests {
         let slot = allocator.slots.values_mut().next().unwrap();
         slot.select(&low);
         let request = KeyframeRequest {
+            kind: pulsebeam_rtc::PictureRequest::Pli,
             mid: Mid::from("s0"),
             rid: slot.rid,
         };
@@ -2715,6 +2792,20 @@ mod assignment_tests {
         allocator.note_source_admission(output, low.meta.id, None, 0);
         let stable = now + KEYFRAME_KEEPALIVE_INTERVAL;
         allocator.refresh_video(stable, None, |_, _| panic!("entry already admitted"));
+        let fir = KeyframeRequest {
+            kind: pulsebeam_rtc::PictureRequest::Fir,
+            ..request
+        };
+        let mut commanded = None;
+        allocator.refresh_video(stable, Some(fir), |_, stream| {
+            commanded = Some(stream);
+            true
+        });
+        assert_eq!(commanded, Some(low.stream_id()));
+        allocator.refresh_video(stable + KEYFRAME_FIRST_RETRY, None, |_, _| {
+            panic!("FIR did not report loss of the current entry")
+        });
+        let stable = stable + KEYFRAME_FIRST_RETRY;
         allocator.refresh_video(stable, Some(request), |_, stream| stream == low.stream_id());
         let retry = stable + KEYFRAME_FIRST_RETRY;
         allocator.refresh_video(retry, None, |_, stream| {
@@ -2727,6 +2818,26 @@ mod assignment_tests {
             panic!("recovery already settled")
         });
         allocator.configure(&HashMap::new());
+    }
+
+    #[test]
+    fn bridge_only_keeps_the_committed_target_of_the_same_source() {
+        let mut allocator = setup_allocator();
+        let tracks = add_tracks(&mut allocator, 1);
+        add_slots(&mut allocator, 1);
+        let mid = Mid::from("s0");
+        let output = VideoOutput::Rtp(mid);
+        let source = tracks.ids[0];
+        allocator.bind_sdp_slot(mid, source);
+        allocator.note_source_admission(output, source, None, 0);
+        let slot = allocator.slots.values_mut().next().unwrap();
+        slot.fabric_target = 2;
+        slot.fabric_gate = FabricGate::Bridge;
+        assert!(allocator.allows_source_encoding(output, (source, None, 0), true));
+        assert!(!allocator.allows_source_encoding(output, (source, None, 1), true));
+        assert!(allocator.allows_source_encoding(output, (source, None, 2), false));
+        allocator.slots.values_mut().next().unwrap().fabric_gate = FabricGate::Selected;
+        assert!(!allocator.allows_source_encoding(output, (source, None, 0), true));
     }
 
     #[test]
@@ -2761,8 +2872,8 @@ mod assignment_tests {
                 .fabric_active
                 .is_none()
         );
-        assert!(!allocator.allows_source_encoding(output, (old, None, 0), true, true));
-        assert!(allocator.allows_source_encoding(output, (new, None, 0), true, false));
+        assert!(!allocator.allows_source_encoding(output, (old, None, 0), true));
+        assert!(allocator.allows_source_encoding(output, (new, None, 0), false));
     }
 
     #[test]

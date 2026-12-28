@@ -452,6 +452,40 @@ fn declaration_without_a_usable_binding_is_not_invented_execution() {
 }
 
 #[test]
+fn full_tcp_writer_keeps_preparation_deadlines_live() {
+    let mut participant = participant();
+    participant
+        .submit_resolved(1, 1, Some(declaration()))
+        .unwrap();
+    let work = participant.signaling.take_preparation().unwrap().unwrap();
+    assert!(participant.admit_native_preparation(work));
+    let now = Instant::now();
+    let deadline = now + Duration::from_millis(1);
+    retain_publication(&mut participant, work, Some(deadline));
+    let local = "127.0.0.1:6000".parse().unwrap();
+    let remote = "127.0.0.1:5000".parse().unwrap();
+    let (flow, outgoing, _drain) = crate::ice_tcp::fixture_with_drain(
+        crate::SocketBinding::new(crate::SocketId::new(0), 7),
+        local,
+        remote,
+    );
+    assert!(participant.transport.bind_tcp_flow(flow));
+    participant.transport.send_tcp(local, remote, vec![1]);
+    let mut reports = std::collections::VecDeque::new();
+    let mut sink = PipelineSinkRef::new(&mut reports, &participant);
+    assert_eq!(participant.turn(now, &mut sink).deadline, Some(deadline));
+    let next = participant.turn(deadline, &mut sink);
+    assert!(next.deadline.is_none_or(|at| at > deadline));
+    assert!(participant.native_data.deadline().is_none());
+    assert!(participant.native_data.publications.is_empty());
+    let (mut wakes, wake) = pulsebeam_runtime::rt::EndpointWake::pair();
+    assert!(!participant.transport.poll_tcp_capacity(&wake));
+    drop(outgoing);
+    assert!(wakes.take());
+    assert!(participant.transport.poll_tcp_capacity(&wake));
+}
+
+#[test]
 fn terminal_handoff_fences_prefetched_and_in_flight_work_without_blocking_output() {
     for in_flight in [false, true] {
         let mut participant = participant();

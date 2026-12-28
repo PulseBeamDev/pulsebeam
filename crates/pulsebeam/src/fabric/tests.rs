@@ -93,6 +93,241 @@ fn packet(position: u32, raw: Option<&[u8]>) -> SharedPacket {
     .into()
 }
 
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn audio_and_data_descriptors_cover_exactly_one_packet_independent_of_talkspurt() {
+    for (kind, profile) in [
+        (TrackKind::Audio, Profile::Opus),
+        (TrackKind::Data, Profile::Opaque),
+    ] {
+        let publication = crate::entity::fixture_publication(ConnectionId::new(), kind, "source");
+        let (control, actor, driver) = Control::fixture(publication);
+        let mut service = ManagedService::without_socket(driver);
+        let emission = Emission::new(profile, &[ExtensionKind::DependencyDescriptor]).unwrap();
+        let publisher = actor.publisher(emission, None).unwrap();
+        let source = publisher.source();
+        let (sink, mut inbox) = control.subscriber(ConnectionId::new(), None).unwrap();
+        let _live = control
+            .try_install(&source, &sink, grant(&source, &sink))
+            .unwrap();
+        for (index, flags) in [None, Some(0xc0), None, Some(0x80), Some(0x40), Some(0)]
+            .into_iter()
+            .enumerate()
+        {
+            let position = u32::try_from(index).unwrap();
+            // One template, Required for both targets.
+            let raw = [flags.unwrap_or_default(), 0, 30, 0x80, 1, 0xfc, 0];
+            let dd = flags.map(|_| Extension {
+                kind: ExtensionKind::DependencyDescriptor,
+                value: raw.as_slice(),
+            });
+            let marker = profile == Profile::Opaque || position == 0;
+            let payload = bytes::Bytes::from_static(&[0xf8, 0xff, 0xfe]);
+            let image = pulsebeam_core::fabric::FabricPacket::new(
+                Header {
+                    profile,
+                    marker,
+                    position: position.into(),
+                    timestamp: position * 960,
+                },
+                dd.as_slice(),
+                payload.clone(),
+            )
+            .unwrap();
+            publisher.publish_rtp(
+                Packet::local(image, position.into(), Instant::now()).into(),
+                17,
+            );
+            turn(&mut service);
+            pulsebeam_runtime::time::sleep(REORDER_WAIT).await;
+            turn(&mut service);
+            if flags.is_some_and(|flags| flags != 0xc0) {
+                assert!(inbox.try_receive().is_none());
+                continue;
+            }
+            let delivery = inbox.try_receive().unwrap();
+            assert_eq!(delivery.packet.image.header().marker, marker);
+            assert_eq!(delivery.packet.image.payload(), payload.as_ref());
+            assert_eq!(delivery.dd.is_some(), flags.is_some());
+            if let Some(dd) = delivery.dd {
+                assert_eq!(dd.qualified.descriptor.frame_dependencies.dtis.len(), 2);
+            }
+        }
+    }
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn concurrent_maximum_records_and_live_media_fit_before_the_endpoint_runs() {
+    use pulsebeam_agent_core::message::{ByteStream, MAX_BYTES, SendStep, Sender};
+    use pulsebeam_proto::data_endpoint::{
+        SCTP_PUBLISH_INITIAL_SEQUENCE, SCTP_RTP_PAYLOAD_TYPE, SCTP_RTP_PLAINTEXT_BYTES,
+    };
+    use std::time::Duration;
+
+    let stream = ByteStream::new(17, SCTP_RTP_PAYLOAD_TYPE, SCTP_RTP_PLAINTEXT_BYTES).unwrap();
+    let count = MAX_BYTES.div_ceil(stream.payload_budget());
+    assert_eq!(count, pulsebeam_rtc::RtcConnection::MAX_RTP_ADMISSION_BATCH);
+    let (mut control, video_actor, driver) = Control::fixture(publication());
+    let mut video_service = ManagedService::without_socket(driver);
+    let (sink, mut inbox) = control.subscriber(ConnectionId::new(), None).unwrap();
+    let mut spawned = control.capture_publication_actor();
+    let subscribe = |publisher: &Publisher| {
+        let source = publisher.source();
+        control
+            .try_install(&source, &sink, grant(&source, &sink))
+            .unwrap()
+    };
+    let video = video_actor.publisher(h264(), None).unwrap();
+    let _video_match = subscribe(&video);
+    let mut data = ["left", "right"].map(|topic| {
+        let publication =
+            crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Data, topic);
+        let actor = control.publication_actor(publication, None).unwrap();
+        let publisher = actor
+            .create_publisher(
+                Emission::new(Profile::Opaque, &[ExtensionKind::DependencyDescriptor]).unwrap(),
+                None,
+                Some(SCTP_PUBLISH_INITIAL_SEQUENCE),
+                usize::from(SCTP_RTP_PLAINTEXT_BYTES),
+                None,
+            )
+            .unwrap();
+        let authority = subscribe(&publisher);
+        let service = ManagedService::without_socket(spawned.try_recv().unwrap());
+        (publisher, authority, service)
+    });
+    let mut sender = Sender::default();
+    let mut sequence = u32::from(SCTP_PUBLISH_INITIAL_SEQUENCE);
+    let bytes: Vec<_> = (0..=255_u8).cycle().take(MAX_BYTES).collect();
+    for frame in 0..3 {
+        let start = sequence;
+        let now = Duration::from_millis(frame);
+        sender
+            .enqueue(bytes.clone(), now, now + MAX_REPAIR_LIFETIME)
+            .unwrap();
+        let mut packets = Vec::new();
+        for _ in 0..count {
+            let step = sender
+                .try_send(now, stream.payload_budget(), |fragment| {
+                    let image = pulsebeam_core::fabric::FabricPacket::new(
+                        Header {
+                            profile: Profile::Opaque,
+                            marker: fragment.marker,
+                            position: sequence.into(),
+                            timestamp: fragment.timestamp,
+                        },
+                        &[Extension {
+                            kind: ExtensionKind::DependencyDescriptor,
+                            value: &fragment.descriptor,
+                        }],
+                        bytes::Bytes::from(fragment.payload),
+                    )
+                    .unwrap();
+                    packets.push(Packet::local(image, sequence.into(), Instant::now()).into());
+                    sequence += 1;
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            assert!(matches!(step, SendStep::Admitted { .. }));
+        }
+        // Both channels can deliver their markers before their first DD.
+        while packets.len() > 1 {
+            let packet = packets.pop().unwrap();
+            for (publisher, _, service) in &mut data {
+                publisher.publish_rtp(Arc::clone(&packet), 17);
+                turn(service);
+            }
+            assert!(inbox.try_receive().is_none());
+        }
+        let first = packets.pop().unwrap();
+        for (publisher, _, _) in &data {
+            assert_eq!(publisher.source().available_ingress(), 1);
+            publisher.publish_rtp(Arc::clone(&first), 17);
+        }
+        let burst = u32::try_from(MEDIA_RING.get()).unwrap();
+        let start_video = u32::try_from(frame).unwrap() * burst;
+        let positions = start_video..start_video + burst;
+        for position in positions.clone() {
+            video.publish(packet(position, None));
+            turn(&mut video_service);
+        }
+        for _ in 0..count.div_ceil(INGRESS_BATCH) {
+            for (_, _, service) in &mut data {
+                turn(service);
+            }
+        }
+        for position in positions {
+            let delivery = inbox.try_receive().unwrap();
+            assert_eq!(
+                delivery.authority.grant().publication(),
+                video.source().publication()
+            );
+            assert_eq!(delivery.packet.position, u64::from(position));
+        }
+        // A binding can still be crossing the control queue when the
+        // complete burst arrives. Preserve the same record across turns.
+        let at = Instant::now();
+        let unix = crate::clock::unix_now();
+        for _ in 0..count * data.len() {
+            let delivery = inbox.try_receive().unwrap();
+            inbox.defer_delivery(delivery);
+        }
+        assert!(inbox.resume_delivery(|_| false).is_none());
+        assert_eq!(
+            inbox.pending_deadline(at, |_| false),
+            Some(at + MAX_REPAIR_LIFETIME)
+        );
+        if frame == 2 {
+            let expires = at + MAX_REPAIR_LIFETIME;
+            inbox.expire_pending(expires - Duration::from_nanos(1), unix);
+            assert_eq!(inbox.pending.len(), count * data.len());
+            inbox.expire_pending(expires, unix);
+            assert!(inbox.resume_delivery(|_| true).is_none());
+            continue;
+        }
+        for (_, authority, _) in &data {
+            let mut received = Vec::new();
+            for position in start..sequence {
+                assert_eq!(inbox.pending_deadline(at, |_| true), Some(at));
+                let delivery = inbox
+                    .resume_delivery(|d| d.authority.id() == authority.id())
+                    .unwrap();
+                assert_eq!(delivery.packet.position, u64::from(position));
+                assert_eq!(delivery.dd.unwrap().frame, frame);
+                received.extend_from_slice(delivery.packet.image.payload());
+            }
+            assert_eq!(received, bytes);
+        }
+        assert!(inbox.try_receive().is_none());
+        assert!(inbox.pending_deadline(at, |_| true).is_none());
+    }
+}
+
+#[test]
+fn admitted_message_can_outlast_the_queue_but_not_its_repair_window() {
+    let arrival = Instant::now();
+    for described in [false, true] {
+        let dd = described.then_some(Extension {
+            kind: ExtensionKind::DependencyDescriptor,
+            value: &[0x80, 0, 42, 0x80, 0, 0xe0],
+        });
+        let image = pulsebeam_core::fabric::FabricPacket::new(
+            Header {
+                profile: Profile::Opaque,
+                marker: !described,
+                position: 0_u32.into(),
+                timestamp: 42,
+            },
+            dd.as_slice(),
+            bytes::Bytes::from_static(b"payload"),
+        )
+        .unwrap();
+        let packet = Packet::local(image, 0, arrival);
+        assert!(!packet.live(arrival + MAX_AGE));
+        assert_eq!(packet.usable(arrival + MAX_AGE), described);
+        assert!(!packet.usable(arrival + MAX_REPAIR_LIFETIME));
+    }
+}
+
 #[test]
 fn losing_subscription_owner_fences_final_write_without_explicit_release() {
     let key = publication();
@@ -124,6 +359,12 @@ fn losing_subscription_owner_fences_final_write_without_explicit_release() {
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() {
+    for negotiated in [PictureRequest::Fir, PictureRequest::Pli] {
+        check_selected_feedback(negotiated).await;
+    }
+}
+
+async fn check_selected_feedback(negotiated: PictureRequest) {
     use crate::cluster::fabric::{
         edge::{Change, Grant as Subscription, Target},
         interest::Selector,
@@ -152,7 +393,8 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
         })
         .unwrap();
     let (control, actor, driver) = Control::fixture(key);
-    let (signal, mut refresh) = RefreshInbox::channel(Waker::noop().clone(), true, false, false);
+    let (signal, mut refresh) =
+        RefreshInbox::channel(Waker::noop().clone(), Some(negotiated), false, false);
     let publisher = actor.publisher(h264(), Some(signal)).unwrap();
     let mut service = ManagedService::without_socket(driver);
     let (sink, mut receiver) = control.subscriber(connection, None).unwrap();
@@ -201,6 +443,7 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
     turn(&mut service);
     let queued = receiver.try_receive().unwrap();
     assert!(old.is_live());
+    assert!(!queued.authority.request_direct_entry());
     assert!(
         !refresh.take(0, || false),
         "join requested a publication-wide refresh"
@@ -216,10 +459,12 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
     assert!(!refresh.take(0, || false), "withdrawn request escaped");
     assert!(requests.try_recv().unwrap().current().is_none());
     assert!(router.edge().active(target, ticket).is_none());
-    let resumed = router.submit(Input::Select(ticket, u32::MAX)).unwrap();
+    // A direct target is not a publisher rank. A mask excluding bit 0
+    // still addresses the one bound primary.
+    let resumed = router.submit(Input::Select(ticket, 4)).unwrap();
     let [
         Output::Local(Change::Install(next)),
-        Output::Publisher(_, u32::MAX),
+        Output::Publisher(_, 4),
     ] = resumed.0.as_slice()
     else {
         panic!("{resumed:?}")
@@ -233,6 +478,22 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
     );
     let received = receiver.try_receive().unwrap();
     assert_eq!(received.packet.position, 2);
+    assert!(!received.authority.request_direct_entry());
+    assert!(requests.try_recv().is_err());
+    for (kind, expected) in [
+        (PictureRequest::Fir, Need::Refresh),
+        (PictureRequest::Pli, Need::Loss),
+    ] {
+        assert!(!queued.authority.request_picture(kind, None));
+        assert!(received.authority.request_picture(kind, None));
+        assert!(
+            !refresh.take_at(0, kind, 0, || false),
+            "client {kind:?} bypassed the route owner"
+        );
+        let (route, need) = requests.try_recv().unwrap().current().unwrap();
+        assert!(route.is_live());
+        assert_eq!(need, expected);
+    }
     assert!(!queued.authority.request_loss());
     assert!(received.authority.request_loss());
     let (cutoff, need) = requests.try_recv().unwrap().current().unwrap();
@@ -257,15 +518,38 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
     assert_eq!(receiver.try_receive().unwrap().packet.position, 4);
     assert!(!refresh.take(0, || false));
     assert!(requests.try_recv().is_err());
-    assert!(received.authority.request_refresh());
+    assert!(received.authority.request_acquisition());
     assert!(
         !refresh.take(0, || false),
-        "routed request bypassed the Fabric owner"
+        "selected decoder request bypassed the Fabric owner"
     );
     let (cutoff, need) = requests.try_recv().unwrap().current().unwrap();
     assert_eq!(need, Need::Refresh);
     dispatch(&mut router, &cutoff, need);
-    assert!(!refresh.take(0, || true));
+    let check_refresh = |inbox: &mut RefreshInbox| {
+        assert!(
+            inbox.take_at(0, negotiated, 0, || false),
+            "expected {negotiated:?}"
+        );
+        assert!(!inbox.take(0, || false));
+        assert!(!inbox.take_at(0, PictureRequest::Fir, 0, || false));
+    };
+    check_refresh(&mut refresh);
+
+    let (local, _rx) = control.subscriber(ConnectionId::new(), None).unwrap();
+    let source = publisher.source();
+    let viewer = control
+        .try_install(&source, &local, grant(&source, &local))
+        .unwrap();
+    turn(&mut service);
+    viewer.settle_acquisition();
+    assert!(!refresh.take(0, || false));
+    assert!(viewer.request_picture(PictureRequest::Fir, None));
+    check_refresh(&mut refresh);
+    assert!(viewer.request_picture(PictureRequest::Pli, None));
+    assert!(refresh.take(0, || false));
+    assert!(!refresh.take_at(0, PictureRequest::Fir, 0, || false));
+    assert!(requests.try_recv().is_err());
     assert!(received.authority.request_loss());
     assert!(received.authority.request_refresh());
     assert!(
@@ -277,6 +561,16 @@ async fn changing_fabric_selection_fences_installed_matches_and_queued_writes() 
     assert!(requests.try_recv().unwrap().current().is_none());
     assert!(requests.try_recv().unwrap().current().is_none());
     assert!(!old.is_live());
+    let _ = router.submit(Input::Select(ticket, 1)).unwrap();
+    let current = router.edge().active(target, ticket).unwrap();
+    let cutoff = router.edge().cutoff(current).unwrap();
+    let mut updates = router
+        .submit(Input::Picture(&cutoff, Need::Refresh))
+        .unwrap();
+    if let Some(Output::Picture(command)) = updates.0.pop() {
+        assert!(!publisher.origin().publisher_picture(command));
+    }
+    assert!(!refresh.take_at(0, negotiated, 0, || false));
     let _ = router.submit(Input::Release(handle)).unwrap();
     assert!(!fresh.is_live());
     assert!(
@@ -440,7 +734,25 @@ fn shared_actor_offers_only_the_originals_selected_for_each_fabric_output() {
     }
     turn(&mut service);
     let registration = router.declarations().publisher(id).unwrap();
-    // The first two originals each omit a different target. The third is
+    // Explicit DTIs are enough to route, not to reconstruct a local
+    // descriptor. Establish the three-target template before the overrides.
+    let mut entry = packet(41, Some(&[0xc0, 0, 41, 0x80, 2, 0xff, 0]));
+    SharedPacket::make_mut(&mut entry).image = entry.image.clone().with_target_count(3).unwrap();
+    publisher.publish(entry);
+    turn(&mut service);
+    for _ in 0..2 {
+        let item = receiver.try_receive().unwrap();
+        assert_eq!(item.packet.position, 41);
+        assert!(
+            item.dd
+                .unwrap()
+                .qualified
+                .descriptor
+                .attached_structure
+                .is_some()
+        );
+    }
+    // The next two originals each omit a different target. The third is
     // common to both outputs, even though the actor receives only one copy.
     for (n, dtis, expected) in [
         (42u8, [0x22, 0x60], &[1u64][..]),
@@ -620,6 +932,299 @@ async fn remote_member_shares_one_actor_across_outputs_and_fences_replaced_suppl
     result.unwrap();
 }
 
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn routed_picture_commands_reach_only_demanded_bound_ranks() {
+    check_ranked_feedback(&[None; 2], 1).await;
+    check_ranked_feedback(&[None; 3], 5).await;
+}
+
+async fn check_ranked_feedback(starts: &[Option<u64>], bound: u32) {
+    use crate::cluster::fabric::{
+        edge::{Change, Grant as Subscription, Target},
+        interest::Selector,
+        routing::{Input, Output, Routing},
+    };
+    use pulsebeam_core::{fabric::canonical::Budget, media::independent::Codec};
+
+    let key = publication();
+    let id = key.publication_id();
+    let (_control, actor, _driver) = Control::fixture(key);
+    let mut publisher = PicturePublisher::new(
+        &actor,
+        Codec::Vp8 {
+            width: 640,
+            height: 360,
+        },
+        starts,
+        crate::rtp::fabric_ingress::RtpIngress::local_limits().unwrap(),
+        Budget::new(512).unwrap(),
+        Waker::noop().clone(),
+    )
+    .unwrap();
+    let source = publisher.source().clone();
+    assert!(!source.emission().supports_wan_rtp());
+    let mut router = Routing::isolated(vec!["room".into()], 2, 1);
+    let subscribe = |mask| {
+        Subscription::subscribe(
+            Selector::new("room".into(), "camera".into(), Some(id)).unwrap(),
+            Target::from(ConnectionId::new()),
+            mask,
+            |_| true,
+        )
+    };
+    let _ = router
+        .submit(Input::Acquire(NonZeroU64::MIN, subscribe(0b101)))
+        .unwrap();
+    // Only exercise the profile-neutral command boundary (P, need). Use
+    // an enabled video row in the isolated router, never bind the adapter.
+    let publish = |profile| Input::Publish {
+        id,
+        namespace: "room".into(),
+        key: "camera".into(),
+        profile,
+    };
+    assert!(router.submit(publish(source.profile())).is_err());
+    let updates = router.submit(publish(Profile::Av1)).unwrap();
+    let [
+        Output::Local(Change::Available(ticket)),
+        Output::Local(Change::Install(delivery)),
+        Output::Publisher(_, 5),
+    ] = updates.0.as_slice()
+    else {
+        panic!("{updates:?}");
+    };
+    let dispatch = |router: &mut Routing, need| {
+        let current = router.edge().active(delivery.target, *ticket).unwrap();
+        let cutoff = router.edge().cutoff(current).unwrap();
+        let mut updates = router.submit(Input::Picture(&cutoff, need)).unwrap();
+        let Some(Output::Picture(command)) = updates.0.pop() else {
+            panic!("{updates:?}");
+        };
+        assert!(source.publisher_picture(command));
+    };
+    let mut take = |kind| {
+        let mut mask = 0;
+        for rank in 0..3 {
+            if publisher
+                .feedback
+                .take_at(rank, kind, crate::clock::unix_now(), || false)
+            {
+                mask |= 1 << rank;
+            }
+        }
+        mask
+    };
+    dispatch(&mut router, Need::Loss);
+    assert_eq!(take(PictureRequest::Pli), bound);
+    assert_eq!(take(PictureRequest::Pli), 0);
+    dispatch(&mut router, Need::Refresh);
+    // Do not replay the pending command on newly selected rank 1, or
+    // deliver it to withdrawn rank 0 while rank 2 remains live.
+    let _ = router.submit(Input::Select(*ticket, 0b110)).unwrap();
+    assert_eq!(take(PictureRequest::Fir), bound & 4);
+    // A fresh indication within the same window can reach the newly
+    // demanded source, without repeating the FIR on rank 2.
+    dispatch(&mut router, Need::Refresh);
+
+    // Only the second viewer reports loss after rank 1 enters the union.
+    // Its withdrawal does not change demand, but cancels that queued PLI.
+    let other = NonZeroU64::new(2).unwrap();
+    let changes = router.submit(Input::Acquire(other, subscribe(2))).unwrap();
+    let [.., Output::Local(Change::Install(second))] = changes.0.as_slice() else {
+        panic!("{changes:?}");
+    };
+    let cutoff = router.edge().cutoff(*second).unwrap();
+    let mut updates = router.submit(Input::Picture(&cutoff, Need::Loss)).unwrap();
+    let Some(Output::Picture(command)) = updates.0.pop() else {
+        panic!("{updates:?}");
+    };
+    assert!(source.publisher_picture(command));
+    let shared = router
+        .submit(Input::Picture(&cutoff, Need::Refresh))
+        .unwrap();
+    assert!(shared.0.is_empty());
+    let _ = router.submit(Input::Release(other)).unwrap();
+    assert_eq!(take(PictureRequest::Pli), 0);
+    assert_eq!(take(PictureRequest::Fir), 2);
+    dispatch(&mut router, Need::Loss);
+    assert_eq!(take(PictureRequest::Pli), 2);
+    pulsebeam_runtime::time::sleep(std::time::Duration::from_secs(1)).await;
+    dispatch(&mut router, Need::Loss);
+    let _ = router.submit(Input::Select(*ticket, 0)).unwrap();
+    assert_eq!(take(PictureRequest::Pli), 0);
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn picture_reserves_every_fragment_and_freezes_the_recipient_frontier() {
+    use pulsebeam_core::{
+        dd::fixed::Picture,
+        fabric::canonical::Budget,
+        media::independent::{
+            Codec,
+            ingress::{Received, Refused, Transmission},
+        },
+    };
+
+    let (control, actor, driver) = Control::fixture(publication());
+    let mut service = ManagedService::without_socket(driver);
+    let mut publisher = PicturePublisher::new(
+        &actor,
+        Codec::Vp8 {
+            width: 640,
+            height: 360,
+        },
+        &[None; 3],
+        crate::rtp::fabric_ingress::RtpIngress::local_limits().unwrap(),
+        Budget::new(512).unwrap(),
+        Waker::noop().clone(),
+    )
+    .unwrap();
+    let source = publisher.source().clone();
+    assert!(!source.emission().supports_wan_rtp());
+    let subscribe = || {
+        let (sink, inbox) = control.subscriber(ConnectionId::new(), None).unwrap();
+        let grant = control
+            .try_install(&source, &sink, grant(&source, &sink))
+            .unwrap();
+        (sink, inbox, grant)
+    };
+    let (_sink, mut inbox, high) = subscribe();
+    let (_other, mut base_inbox, base) = subscribe();
+    let chain = |rank, first| {
+        Some(PictureChain {
+            rank,
+            entry: pulsebeam_core::fabric::canonical::Position::new(first).unwrap(),
+        })
+    };
+    let active = chain(2, 10);
+    let low = chain(0, 4);
+    high.publish_viewer(Viewer::pictures(4, active));
+    base.publish_viewer(Viewer::pictures(1, low));
+    assert!(
+        !high.request_picture(PictureRequest::Pli, active),
+        "not yet installed"
+    );
+    turn(&mut service);
+    assert!(!high.request_refresh());
+    assert!(!high.request_picture(PictureRequest::Pli, low));
+    assert!(!high.request_picture(PictureRequest::Fir, chain(3, 10)));
+    assert!(base.request_picture(PictureRequest::Pli, low));
+    for _ in 0..3 {
+        assert!(high.request_picture(PictureRequest::Pli, active));
+        assert!(high.request_picture(PictureRequest::Fir, active));
+    }
+    let mut take = |rank, kind| {
+        publisher
+            .feedback
+            .take_at(rank, kind, crate::clock::unix_now(), || false)
+    };
+    high.publish_viewer(Viewer::pictures(5, active));
+    assert!(
+        !high.request_picture(PictureRequest::Pli, low),
+        "desired only"
+    );
+    assert!(take(2, PictureRequest::Fir));
+    assert!(!take(2, PictureRequest::Fir));
+    assert!(take(0, PictureRequest::Pli));
+    let next = chain(2, 11);
+    high.publish_viewer(Viewer::pictures(5, next));
+    assert!(!take(2, PictureRequest::Pli), "new entry on the same rank");
+    assert!(!high.request_picture(PictureRequest::Pli, active));
+    assert!(high.request_picture(PictureRequest::Pli, next));
+    high.publish_viewer(None);
+    high.publish_viewer(Viewer::pictures(4, None));
+    assert!(!take(2, PictureRequest::Pli), "suspended then resumed");
+    let resumed = chain(2, 12);
+    high.publish_viewer(Viewer::pictures(4, resumed));
+    assert!(high.request_picture(PictureRequest::Fir, resumed));
+    publisher.pause();
+    assert!(
+        !publisher
+            .feedback
+            .take_at(2, PictureRequest::Fir, crate::clock::unix_now(), || false)
+    );
+    let now = Instant::now();
+    let entry = |publisher: &mut PicturePublisher, first: u64| {
+        let mut payload = vec![
+            0x10, 0x70, 0, 0, 0x9d, 1, 0x2a, 0x80, 2, 0x68, 1, 0, 0, 0, 8,
+        ];
+        payload.resize(1000, 0);
+        for i in 0..5 {
+            publisher
+                .input
+                .admit(
+                    2,
+                    now.into_std(),
+                    Received {
+                        transmission: Transmission::Primary(first + i),
+                        timestamp: u32::try_from(first * 90).unwrap(),
+                        marker: i == 4,
+                        payload: &payload,
+                        arrival: now.into_std(),
+                        expires: (now + MAX_AGE).into_std(),
+                    },
+                )
+                .unwrap();
+            if i != 4 {
+                assert_eq!(
+                    publisher.publish_ready(2, now, || panic!("incomplete picture")),
+                    Ok(false)
+                );
+                payload[0] = 0;
+            }
+        }
+        publisher.publish_ready(2, now, || Some(42))
+    };
+    let capacity = source.available_ingress();
+    let held = IngressSlot::reserve(&source, capacity - 10).unwrap();
+    assert_eq!(entry(&mut publisher, 90), Err(Refused::Capacity));
+    assert_eq!(source.picture_clock_offset(), None);
+    turn(&mut service);
+    assert!(inbox.try_receive().is_none());
+    assert_eq!(source.available_ingress(), 10);
+    drop(held);
+    assert_eq!(entry(&mut publisher, 95), Ok(true));
+    assert_eq!(source.picture_clock_offset(), Some(95 * 90 - 42));
+    assert_eq!(source.available_ingress(), capacity - 11);
+    turn(&mut service);
+    let (_late_sink, mut late, joined) = subscribe();
+    joined.publish_viewer(Viewer::pictures(5, None));
+    turn(&mut service);
+    assert!(late.try_receive().is_none());
+    for n in 0..11 {
+        let delivery = inbox.try_receive().unwrap();
+        assert!(delivery.dd.is_none());
+        assert_eq!(delivery.packet.position, n);
+        let image = &delivery.packet.image;
+        assert!(image.payload().len() <= 462);
+        let dd = image.dependencies().unwrap();
+        assert_eq!(
+            Picture::decode(dd.count(), image.header().marker, dd.bytes()),
+            Some((
+                Picture {
+                    slot: 2,
+                    number: 0,
+                    distance: None
+                },
+                n == 0
+            ))
+        );
+        assert_eq!(image.header().marker, n == 10);
+    }
+    assert_eq!(source.available_ingress(), capacity);
+    high.publish_viewer(Viewer::pictures(0, None));
+    assert_eq!(entry(&mut publisher, 100), Ok(true));
+    assert_eq!(source.picture_clock_offset(), Some(95 * 90 - 42));
+    turn(&mut service);
+    assert_eq!(late.try_receive().unwrap().packet.position, 11);
+    assert!(base_inbox.try_receive().is_none());
+    assert!(inbox.try_receive().is_none());
+    drop(publisher);
+    turn(&mut service);
+    assert!(!source.is_live());
+    assert_eq!(source.available_ingress(), capacity);
+}
+
 #[test]
 fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
     let (control, actor, driver) = Control::fixture(publication());
@@ -646,8 +1251,8 @@ fn bounded_prefetch_keeps_siblings_moving_and_refusal_is_not_replayed() {
         );
     }
     let shared = fast.try_receive().unwrap().packet;
-    // The consumer can hold one more deferred head outside this prefetch and ring.
-    let last = 32;
+    // One prefetched delivery plus a full reorder burst fit before refusal.
+    let last = u32::try_from(SINK_RING.get()).unwrap() + 2;
     let signal = Arc::new(Signal(AtomicBool::new(false)));
     let waker = Waker::from(signal.clone());
     for position in 2..=last {
@@ -886,7 +1491,7 @@ fn member_data_accepts_a_reordered_first_prefix_only_for_the_original_audience()
             applied: audience,
             member: None,
         };
-        let (projected, _, fill) = history
+        let (_, fill) = history
             .observe(
                 &mut original.into(),
                 &mut frontier,
@@ -895,14 +1500,18 @@ fn member_data_accepts_a_reordered_first_prefix_only_for_the_original_audience()
                 at,
             )
             .ok()?;
-        Some((projected, fill, frontier.issued, frontier.applied))
+        Some((u64::from(n), fill, frontier.issued, frontier.applied))
     };
     let later = start + REORDER_WAIT;
     assert_eq!(observe(65_536, start, 1), Some((65_536, false, 1, 1)));
     assert_eq!(observe(65_535, later, 2), Some((65_535, true, 1, 1)));
     assert_eq!(observe(65_535, later, 2), None);
     assert_eq!(
-        observe(65_535 - u32::try_from(REORDER_PACKETS).unwrap(), later, 2),
+        observe(
+            65_535 - u32::try_from(source.origin().0.reorder_packets()).unwrap(),
+            later,
+            2
+        ),
         None
     );
     assert_eq!(observe(65_534, start + MAX_AGE, 2), None);
@@ -917,6 +1526,86 @@ fn member_data_accepts_a_reordered_first_prefix_only_for_the_original_audience()
     let end = next + MAX_REPAIR_LIFETIME;
     assert_eq!(observe(65_540, end, 3), Some((65_540, false, 3, 3)));
     assert_eq!(observe(65_539, end + MAX_REPAIR_LIFETIME, 3), None);
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn ordered_import_can_start_after_a_missing_prefix_without_extending_the_gap() {
+    use pulsebeam_core::rtp_wire::{ChannelPacket, PrimaryRtp};
+    use pulsebeam_proto::{
+        data_endpoint as channel,
+        state::{DataDelivery, DataTrack},
+    };
+    let key = crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Data, "topic");
+    let (control, actor, driver) = Control::fixture(key);
+    let mut service = ManagedService::without_socket(driver);
+    let emission = Emission::opaque(DataTrack {
+        dependency_descriptor: true,
+        ..DataTrack::topic(DataDelivery::Ordered)
+    })
+    .unwrap();
+    let publisher = actor
+        .receive_publisher(
+            emission,
+            NonZeroU64::MIN,
+            Some(channel::SCTP_PUBLISH_INITIAL_SEQUENCE),
+            None,
+        )
+        .unwrap();
+    let source = publisher.source();
+    let (sink, mut receiver) = control.subscriber(ConnectionId::new(), None).unwrap();
+    let _authority = control
+        .try_install(&source, &sink, grant(&source, &sink))
+        .unwrap();
+    turn(&mut service);
+    let wire = PrimaryRtp::new(
+        42,
+        channel::SCTP_RTP_PAYLOAD_TYPE,
+        channel::SCTP_RTP_PLAINTEXT_BYTES,
+    )
+    .unwrap()
+    .with_metadata(channel::SCTP_DD_ID, channel::SCTP_ACT_ID)
+    .unwrap();
+    let send = |n: u8| {
+        let mut data = Vec::with_capacity(wire.wire_budget());
+        assert!(wire.write(
+            ChannelPacket {
+                sequence: n.into(),
+                timestamp: n.into(),
+                marker: true,
+                descriptor: Some(&[0xc0, 0, n, 0x80, 0, 0xe0]),
+                payload: b"complete",
+                ..Default::default()
+            },
+            &mut data
+        ));
+        let image = OwnedPacket::new(
+            Header {
+                position: u32::from(n).into(),
+                marker: true,
+                timestamp: n.into(),
+                profile: Profile::Opaque,
+            },
+            &[],
+            data.into(),
+        )
+        .unwrap();
+        let mut packet = Packet::local(image, n.into(), Instant::now());
+        packet.remote = true;
+        publisher.publish(packet.into());
+    };
+    send(5);
+    turn(&mut service);
+    assert!(receiver.try_receive().is_none());
+    pulsebeam_runtime::time::sleep(MAX_AGE).await;
+    send(6);
+    turn(&mut service);
+    pulsebeam_runtime::time::sleep(ORDERED_REORDER_WAIT - MAX_AGE).await;
+    turn(&mut service);
+    for position in [5, 6] {
+        let delivery = receiver.try_receive().unwrap();
+        assert_eq!(delivery.packet.position, position);
+        assert!(delivery.dd.is_some());
+    }
 }
 
 #[test]
@@ -1061,9 +1750,64 @@ fn partial_fanout_keeps_its_frontier_and_pending_revoke_across_workers() {
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn missing_structure_requests_recovery_without_delivering_unproved_suffixes() {
+    let (control, actor, driver) = Control::fixture(publication());
+    let (signal, mut refresh) = RefreshInbox::channel(
+        Waker::noop().clone(),
+        Some(PictureRequest::Fir),
+        false,
+        false,
+    );
+    let publisher = actor.publisher(h264(), Some(signal)).unwrap();
+    let source = publisher.source();
+    let (sink, mut viewer) = control.subscriber(ConnectionId::new(), None).unwrap();
+    let _live = control
+        .try_install(&source, &sink, grant(&source, &sink))
+        .unwrap();
+    let mut service = ManagedService::without_socket(driver);
+    publisher.publish(packet(1, Some(&[0xc0, 0, 1, 0x80, 0, 0x3b, 0x40, 0])));
+    turn(&mut service);
+    assert!(viewer.try_receive().unwrap().dd.is_some());
+    assert!(refresh.take(0, || false));
+
+    publisher.publish(packet(3, Some(&[0xc0, 0, 3])));
+    turn(&mut service);
+    assert!(!refresh.take(0, || false));
+    pulsebeam_runtime::time::sleep(REORDER_WAIT).await;
+    turn(&mut service);
+    assert!(viewer.try_receive().is_none());
+    assert!(refresh.take(0, || false));
+    publisher.publish(packet(4, Some(&[0xc0, 0, 4])));
+    turn(&mut service);
+    assert!(viewer.try_receive().is_none());
+    assert!(!refresh.take(0, || false));
+    pulsebeam_runtime::time::sleep(crate::track::KEYFRAME_DEBOUNCE).await;
+    publisher.publish(packet(4, Some(&[0xc0, 0, 4])));
+    turn(&mut service);
+    assert!(!refresh.take(0, || false));
+    publisher.publish(packet(5, Some(&[0xc0, 0, 5])));
+    turn(&mut service);
+    assert!(viewer.try_receive().is_none());
+    assert!(refresh.take(0, || false));
+    publisher.publish(packet(6, Some(&[0xc0, 0, 6, 0x80, 0, 0x3b, 0x40, 0])));
+    turn(&mut service);
+    assert_eq!(viewer.try_receive().unwrap().dd.unwrap().frame, 6);
+    pulsebeam_runtime::time::sleep(crate::track::KEYFRAME_DEBOUNCE).await;
+    publisher.publish(packet(7, Some(&[0xc0, 0, 7])));
+    turn(&mut service);
+    assert_eq!(viewer.try_receive().unwrap().dd.unwrap().frame, 7);
+    assert!(!refresh.take(0, || false));
+}
+
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     let (control, actor, driver) = Control::fixture(publication());
-    let (signal, mut refresh) = RefreshInbox::channel(Waker::noop().clone(), true, false, false);
+    let (signal, mut refresh) = RefreshInbox::channel(
+        Waker::noop().clone(),
+        Some(PictureRequest::Fir),
+        false,
+        false,
+    );
     let publisher = actor.publisher(h264(), Some(signal)).unwrap();
     let source = publisher.source();
     let install = |sink: &Sink| {
@@ -1103,7 +1847,7 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
 
     // With no more input, settle the missing position on the actor deadline.
     let start = Instant::now();
-    publisher.publish(packet(65_539, Some(&[0xc0, 0, 15])));
+    publisher.publish(packet(65_539, Some(&[0xc0, 0, 15, 0x80, 0, 0x3b, 0x40, 0])));
     pulsebeam_runtime::select! {
         result = &mut service => panic!("publication stopped: {result:?}"),
         ready = pulsebeam_runtime::time::timeout(MAX_AGE, stable.readable()) => assert!(ready.unwrap()),
@@ -1114,7 +1858,7 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
     );
     let released = stable.try_receive().unwrap();
     assert_eq!(released.packet.position, 65_539);
-    assert!(released.dd.is_none());
+    assert_eq!(released.dd.unwrap().frame, 15);
     assert!(refresh.take(0, || false));
     publisher.publish(packet(65_538, Some(&[0xc0, 0, 14])));
     turn(&mut service);
@@ -1122,13 +1866,14 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
 
     // A whole stream has no metadata to signal reordering. One missing
     // primary cannot consume the reorder budget and drop the rest of a burst.
-    let burst = u32::try_from(REORDER_PACKETS).unwrap();
+    let reorder = source.0.reorder_packets();
+    let burst = u32::try_from(reorder).unwrap();
     let mut head = 65_540;
     for fill_hole in [true, false] {
         for position in head + 1..=head + burst {
             publisher.publish(packet(position, None));
         }
-        for _ in 0..REORDER_PACKETS.div_ceil(INGRESS_BATCH) {
+        for _ in 0..reorder.div_ceil(INGRESS_BATCH) {
             turn(&mut service);
         }
         assert!(stable.try_receive().is_none());
@@ -1150,10 +1895,152 @@ async fn reordered_primary_only_fills_a_live_hole_for_continuous_matches() {
 }
 
 #[test]
+fn admitted_entry_settles_only_its_own_deferred_acquisition() {
+    let (control, actor, driver) = Control::fixture(publication());
+    let mut service = ManagedService::without_socket(driver);
+    let (signal, mut inbox) = RefreshInbox::channel(
+        Waker::noop().clone(),
+        Some(PictureRequest::Fir),
+        false,
+        false,
+    );
+    let publisher = actor.publisher(h264(), Some(signal)).unwrap();
+    let source = publisher.source();
+    let subscribe = |sink: &Sink| {
+        control
+            .try_install(&source, sink, grant(&source, sink))
+            .unwrap()
+    };
+    let (sink, _rx) = control.subscriber(ConnectionId::new(), None).unwrap();
+    let viewer = subscribe(&sink);
+    turn(&mut service);
+    let now = crate::clock::unix_now();
+    assert!(!inbox.take(now, || true));
+    viewer.settle_acquisition();
+    assert!(
+        !inbox.take(now, || false),
+        "fulfilled join escaped debounce"
+    );
+
+    let (other, _other_rx) = control.subscriber(ConnectionId::new(), None).unwrap();
+    let sibling = subscribe(&other);
+    turn(&mut service);
+    assert!(viewer.request_acquisition());
+    viewer.settle_acquisition();
+    assert!(inbox.take(now, || false), "sibling still needs its entry");
+    assert!(!inbox.take(now, || false));
+
+    for loss_first in [false, true] {
+        if loss_first {
+            assert!(sibling.request_loss());
+        }
+        assert!(sibling.request_acquisition());
+        if !loss_first {
+            assert!(sibling.request_loss());
+        }
+        assert!(sibling.request_picture(PictureRequest::Fir, None));
+        sibling.settle_acquisition();
+        assert!(inbox.take(now, || false), "explicit loss must survive");
+        assert!(inbox.take_at(0, PictureRequest::Fir, now, || false));
+        assert!(!inbox.take(now, || false));
+    }
+    assert!(viewer.request_acquisition());
+    assert!(
+        !inbox.take(now, || {
+            viewer.settle_acquisition();
+            false
+        }),
+        "settlement raced the publisher drain"
+    );
+}
+
+#[test]
+fn expired_or_stopped_receiver_cannot_request_or_hold_a_picture_refresh() {
+    let (control, actor, driver) = Control::fixture(publication());
+    let mut service = ManagedService::without_socket(driver);
+    let (signal, mut inbox) = RefreshInbox::channel(
+        Waker::noop().clone(),
+        Some(PictureRequest::Fir),
+        false,
+        false,
+    );
+    let publisher = actor.publisher(h264(), Some(signal)).unwrap();
+    let source = publisher.source();
+    let expiry = pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds;
+    let now = crate::clock::unix_now();
+    let connection = ConnectionId::new();
+    let (tx, _rx) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
+    let (controller, endpoint) =
+        crate::control::native::handoff::pair(connection, tx, expiry(now + 60));
+    let (sink, _receiver) = control
+        .subscriber(
+            connection,
+            Some(EndpointOwner {
+                wake: Waker::noop().clone(),
+                grant: EndpointGrant::Renewable(endpoint.execution_guard()),
+            }),
+        )
+        .unwrap();
+    let subscribe = |sink: &Sink| {
+        control
+            .try_install(&source, sink, grant(&source, sink))
+            .unwrap()
+    };
+    let viewer = subscribe(&sink);
+    let (other, _healthy) = control.subscriber(ConnectionId::new(), None).unwrap();
+    let sibling = subscribe(&other);
+    turn(&mut service);
+    inbox.take(now, || false);
+    assert!(viewer.request_refresh());
+    assert!(viewer.request_picture(PictureRequest::Fir, None));
+    assert!(!inbox.take(now, || true));
+    controller.replace_grant(2, expiry(now));
+    assert!(
+        !inbox.take_at(0, PictureRequest::Fir, now, || false),
+        "expired before drain"
+    );
+    assert!(!viewer.request_refresh());
+    assert!(sibling.request_refresh());
+    assert!(
+        inbox.take(now, || false),
+        "expired owner cannot block live demand"
+    );
+    assert!(!inbox.take(now, || false));
+
+    controller.replace_grant(3, expiry(now + 60));
+    assert!(viewer.request_refresh());
+    // A contributor can arrive between the live check and the drain.
+    assert!(!inbox.take(now, || {
+        assert!(sibling.request_refresh());
+        false
+    }));
+    assert!(inbox.take(now, || false));
+    assert!(!inbox.take(now, || false));
+    assert!(viewer.request_picture(PictureRequest::Fir, None));
+    assert!(viewer.request_refresh());
+    for _ in 0..MAX_BRANCHES {
+        assert!(sibling.request_refresh());
+    }
+    assert!(!inbox.take(now, || true));
+    controller.stop_execution();
+    assert!(inbox.take(now, || false), "coalesced sibling is still live");
+    assert!(!inbox.take(now, || false));
+    assert!(!inbox.take_at(0, PictureRequest::Fir, now, || false));
+    assert!(!viewer.request_picture(PictureRequest::Fir, None));
+    assert!(sibling.request_picture(PictureRequest::Fir, None));
+    assert!(inbox.take_at(0, PictureRequest::Fir, now, || false));
+}
+
+#[test]
 fn duplicate_and_late_revocation_never_fence_the_successor() {
     let (control, actor, driver) = Control::fixture(publication());
     let mut service = ManagedService::without_socket(driver);
-    let (signal, mut refresh) = RefreshInbox::channel(Waker::noop().clone(), true, false, false);
+    let (signal, mut refresh) = RefreshInbox::channel(
+        Waker::noop().clone(),
+        Some(PictureRequest::Fir),
+        false,
+        false,
+    );
     let publisher = actor.publisher(h264(), Some(signal)).unwrap();
     let source = publisher.source();
     let (sink, mut subscriber) = control.subscriber(ConnectionId::new(), None).unwrap();
@@ -1291,9 +2178,8 @@ async fn revoke_fences_a_held_delivery_with_full_publication_ingress() {
     let held = subscriber.try_receive().unwrap();
     assert_eq!(held.packet.position, 1);
     assert_eq!(held.packet.image.rtp_plaintext_len(), limit);
-    // Thirty-one queued or prefetched packets and one active fanout.
-    for position in 2..=32 {
-        publisher.publish_rtp(record(position, limit), 42);
+    for position in 2..2 + u32::try_from(DATA_RING.get()).unwrap() {
+        publisher.publish(record(position, limit));
     }
     assert!(IngressSlot::acquire(&source).is_none());
     authority.revoke();
@@ -1305,7 +2191,13 @@ async fn revoke_fences_a_held_delivery_with_full_publication_ingress() {
 #[test]
 fn bounded_visits_and_exact_cutoffs_survive_full_lifecycle_and_branch_capacity() {
     let (control, actor, mut driver) = Control::fixture(publication());
-    let publisher = actor.publisher(h264(), None).unwrap();
+    let (signal, mut feedback) = RefreshInbox::channel(
+        Waker::noop().clone(),
+        Some(PictureRequest::Fir),
+        false,
+        false,
+    );
+    let publisher = actor.publisher(h264(), Some(signal)).unwrap();
     let source = publisher.source();
     let sibling = actor.publisher(h264(), None).unwrap();
     let (sink, mut subscriber) = control.subscriber(ConnectionId::new(), None).unwrap();
@@ -1325,6 +2217,11 @@ fn bounded_visits_and_exact_cutoffs_survive_full_lifecycle_and_branch_capacity()
     assert!(last.is_live());
     assert_eq!(driver.branches, 64);
     assert_eq!(overflow.install_state(), InstallState::Refused);
+    for (authority, _) in &live {
+        assert!(authority.request_picture(PictureRequest::Fir, None));
+        assert!(authority.request_picture(PictureRequest::Fir, None));
+    }
+    assert!(last.request_picture(PictureRequest::Fir, None));
     for _ in 0..=MAX_BRANCHES {
         driver.sweep();
         if driver.sweep.is_none() {
@@ -1347,6 +2244,12 @@ fn bounded_visits_and_exact_cutoffs_survive_full_lifecycle_and_branch_capacity()
         assert!(!authority.is_live());
     }
     assert!(actor.lifecycle.dirty.load(Ordering::Acquire));
+    let now = crate::clock::unix_now();
+    assert!(
+        feedback.take_at(0, PictureRequest::Fir, now, || false),
+        "last of 64 still live"
+    );
+    assert!(!feedback.take_at(0, PictureRequest::Fir, now, || false));
     publisher.publish(packet(1, None));
     let Ingress::Media(input) = driver.packets.try_recv().unwrap() else {
         panic!("expected media");
@@ -1356,7 +2259,7 @@ fn bounded_visits_and_exact_cutoffs_survive_full_lifecycle_and_branch_capacity()
         issued: input.slot.issued,
         applied: driver.frontier,
     };
-    driver.forward(input, Instant::now(), frontier, false);
+    driver.forward(input, Instant::now(), frontier);
     for visited in (FANOUT_BATCH..=MAX_BRANCHES).step_by(FANOUT_BATCH) {
         let mut budget = FANOUT_BATCH;
         assert!(subscriber.try_receive().is_none());
@@ -1421,7 +2324,12 @@ fn one_delivery_wakes_a_parked_subscriber() {
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn late_padding_releases_only_the_original_frontier_and_never_bridges_loss() {
     let (control, actor, driver) = Control::fixture(publication());
-    let (signal, mut refresh) = RefreshInbox::channel(Waker::noop().clone(), true, false, false);
+    let (signal, mut refresh) = RefreshInbox::channel(
+        Waker::noop().clone(),
+        Some(PictureRequest::Fir),
+        false,
+        false,
+    );
     let publisher = actor.publisher(h264(), Some(signal)).unwrap();
     let source = publisher.source();
     let (sink, mut stable) = control.subscriber(ConnectionId::new(), None).unwrap();
@@ -1458,11 +2366,14 @@ async fn late_padding_releases_only_the_original_frontier_and_never_bridges_loss
     assert!(stable.try_receive().is_none());
     pulsebeam_runtime::time::sleep(REORDER_WAIT).await;
     turn(&mut service);
-    assert!(stable.try_receive().unwrap().dd.is_none());
+    assert!(stable.try_receive().is_none());
     publisher.padding(65_539, Instant::now());
     publisher.publish(packet(65_541, Some(&[0xc0, 0, 13])));
     turn(&mut service);
-    assert!(stable.try_receive().unwrap().dd.is_none());
+    assert!(stable.try_receive().is_none());
+    publisher.publish(packet(65_542, Some(&[0xc0, 0, 14, 0x80, 0, 0x3b, 0x40, 0])));
+    turn(&mut service);
+    assert_eq!(stable.try_receive().unwrap().dd.unwrap().frame, 14);
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -1502,9 +2413,10 @@ async fn expired_or_refused_padding_cannot_close_a_gap() {
         assert!(viewer.try_receive().is_none());
         pulsebeam_runtime::time::sleep(REORDER_WAIT).await;
         turn(&mut service);
-        let delivery = viewer.try_receive().unwrap();
-        assert_eq!(delivery.packet.position, 102);
-        assert!(delivery.dd.is_none());
+        assert!(viewer.try_receive().is_none());
+        publisher.publish(packet(103, Some(&[0xc0, 0, 12, 0x80, 0, 0x3b, 0x40, 0])));
+        turn(&mut service);
+        assert_eq!(viewer.try_receive().unwrap().dd.unwrap().frame, 12);
     }
 }
 

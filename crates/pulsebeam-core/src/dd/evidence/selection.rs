@@ -19,7 +19,7 @@ impl DecodeTarget {
     }
 
     fn indication(self, evidence: &Qualified) -> Option<DecodeTargetIndication> {
-        if evidence.active_targets & (1_u32 << self.0) == 0 {
+        if evidence.active_targets? & (1_u32 << self.0) == 0 {
             return None;
         }
         evidence

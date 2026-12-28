@@ -1,4 +1,4 @@
-use super::{Admission, fabric_profile, publication_binding, receiving_binding};
+use super::{Admission, negotiated_profile, publication_binding, receiving_binding};
 use crate::entity::TrackId;
 use crate::media::{Mid, Rid};
 use crate::participant::policy::{ReceiverRtpConfiguration, VideoPolicy};
@@ -64,13 +64,17 @@ pub(crate) fn publication(
         .any(|extension| pulsebeam_core::dd::URIS.contains(&extension.uri.as_str()));
     use pulsebeam_core::fabric::Profile;
     let profile =
-        fabric_profile(&binding.codec.parameters).ok_or(wire::FailureCode::Unsupported)?;
-    if binding.encodings.len() != 1
-        || kind == wire::TrackKind::Audio
-            && binding
-                .encodings
-                .first()
-                .is_some_and(|encoding| encoding.rid.is_some())
+        negotiated_profile(&binding.codec.parameters).ok_or(wire::FailureCode::Unsupported)?;
+    let selected = publication_profile(profile, &parameters.encodings)?;
+    // An assigned row is not evidence that the Native pairing qualified.
+    if matches!(
+        selected,
+        crate::control::native::PublicationProfile::Pictures(_)
+    ) || kind == wire::TrackKind::Audio
+        && binding
+            .encodings
+            .first()
+            .is_some_and(|encoding| encoding.rid.is_some())
         || parameters.encodings.iter().any(|encoding| {
             let mode = encoding.scalability_mode.as_deref();
             if profile == Profile::Vp9 && mode.is_some() {
@@ -118,7 +122,7 @@ pub(crate) fn publication(
     Ok(RtpPublication {
         track_id,
         kind: track_kind(kind as i32).ok_or(Unsupported)?,
-        profile,
+        profile: selected,
         binding: rtp.compile(binding)?,
         format: parameters
             .codec
@@ -128,6 +132,36 @@ pub(crate) fn publication(
         described,
         enabled,
     })
+}
+
+fn publication_profile(
+    profile: pulsebeam_core::fabric::Profile,
+    encodings: &[wire::RtpEncodingParameters],
+) -> Result<crate::control::native::PublicationProfile, wire::FailureCode> {
+    use crate::control::native::PublicationProfile;
+    use pulsebeam_core::fabric::Profile;
+    use wire::FailureCode::Unsupported;
+    match encodings.len() {
+        1 => return Ok(PublicationProfile::Packets(profile)),
+        2..=3 => {}
+        _ => return Err(Unsupported),
+    }
+    if encodings.iter().any(|encoding| {
+        encoding.require_descriptor
+            || encoding
+                .scalability_mode
+                .as_deref()
+                .is_some_and(|mode| mode != wire::RtpScalabilityMode::L1t1.as_str())
+    }) {
+        return Err(Unsupported);
+    }
+    let row = match profile {
+        Profile::H264 => Profile::H264Independent,
+        Profile::Av1 => Profile::Av1Independent,
+        Profile::Vp8 | Profile::Vp9 => profile,
+        _ => return Err(Unsupported),
+    };
+    Ok(PublicationProfile::Pictures(row))
 }
 
 fn spatial_dd_mode(mode: Option<&str>) -> bool {
@@ -153,7 +187,7 @@ pub(crate) fn receiver(
         .map_err(|_| wire::FailureCode::InvalidConfiguration)?;
     let binding = receiving_binding(parameters, kind, rtp.capabilities)?;
     let profile =
-        fabric_profile(&binding.codec.parameters).ok_or(wire::FailureCode::Unsupported)?;
+        negotiated_profile(&binding.codec.parameters).ok_or(wire::FailureCode::Unsupported)?;
     let [encoding] = binding.encodings.as_slice() else {
         return Err(wire::FailureCode::InvalidConfiguration);
     };
@@ -191,9 +225,9 @@ pub(crate) fn receiver(
         _ => return Err(wire::FailureCode::Unsupported),
     };
     if kind != wire::TrackKind::Data
-        && source_format
-            .zip(format)
-            .is_none_or(|(source, format)| !wire::validation::formats_equivalent(source, format))
+        && source_format.zip(format).is_none_or(|(source, format)| {
+            !wire::validation::rtp_receiver_compatible(source, format)
+        })
     {
         return Err(wire::FailureCode::Incompatible);
     }
@@ -225,7 +259,6 @@ pub(crate) fn receiver(
     let kind = binding.kind;
     Ok(ReceiverRtpConfiguration {
         require_exact_fid,
-        profile,
         binding: rtp.compile(binding)?,
         mid,
         rid,
@@ -281,6 +314,74 @@ pub(crate) fn receiver_settings(
 mod tests {
     use super::*;
     use wire::RtpHeaderExtensionType as Extension;
+
+    #[test]
+    fn mixed_opus_requires_the_receivers_own_binding() {
+        let (_, mut source) = crate::track::test_utils::make_audio_track(
+            crate::entity::fixture_participant_id(),
+            crate::entity::ConnectionId::new(),
+            Mid::new("source").unwrap(),
+        );
+        let Track::Audio(audio) = &mut source else {
+            panic!()
+        };
+        audio.format = Some(wire::CodecFormat::stereo_opus());
+        let capabilities = super::super::capabilities();
+        let admit = |format: wire::CodecFormat| {
+            let parameters = wire::RtpParameters {
+                mid: "voice".into(),
+                codec: Some(wire::RtpCodecParameters {
+                    payload_type: Some(111),
+                    format: Some(format.into()),
+                    feedback: vec![wire::RtcpFeedback::TransportCc.into()],
+                    ..Default::default()
+                }),
+                header_extensions: [
+                    Extension::RtpHeaderExtensionMid,
+                    Extension::RtpHeaderExtensionTransportCcDraft01,
+                ]
+                .into_iter()
+                .zip(1..)
+                .map(|(ext, id)| wire::RtpHeaderExtensionParameters {
+                    uri: ext.into(),
+                    id,
+                })
+                .collect(),
+                encodings: vec![wire::RtpEncodingParameters {
+                    ssrc: Some(42),
+                    ..Default::default()
+                }],
+                rtcp: Some(wire::RtcpParameters {
+                    cname: "viewer".into(),
+                    reduced_size: true,
+                }),
+                ..Default::default()
+            };
+            let spec = wire::ResourceSpec {
+                declaration: Some(resource_spec::Declaration::Subscription(
+                    wire::SubscriptionSpec {
+                        kind: wire::TrackKind::Audio.into(),
+                        binding: Some(wire::TrackBinding {
+                            transport: Some(wire::track_binding::Transport::Rtp(parameters)),
+                        }),
+                        ..Default::default()
+                    },
+                )),
+                settings: None,
+            };
+            receiver(&spec, &source, Admission::fixture(&capabilities))
+        };
+        let stock = wire::CodecFormat::stock_opus();
+        let accepted = admit(stock.clone()).unwrap();
+        assert_eq!(
+            accepted.binding.description().codec.parameters.fmtp,
+            stock.parameter_map()
+        );
+        assert!(matches!(
+            admit(wire::CodecFormat::stereo_opus()),
+            Err(wire::FailureCode::Unsupported)
+        ));
+    }
 
     #[test]
     fn opaque_admission_uses_installed_facts_and_not_clock_or_label() {
@@ -400,6 +501,58 @@ mod tests {
             assert_eq!(settings.exact_target.unwrap().index(), 2);
             assert_eq!(settings.height_ceiling, Some(360));
         }
+    }
+
+    #[test]
+    fn independent_rows_resolve_separately_from_the_profile_gate() {
+        use crate::control::native::PublicationProfile::{Packets, Pictures};
+        use pulsebeam_core::fabric::Profile;
+        use wire::FailureCode::Unsupported;
+        let mut encodings = Vec::new();
+        let encoding = |ssrc| wire::RtpEncodingParameters {
+            ssrc: Some(ssrc),
+            ..Default::default()
+        };
+        assert_eq!(
+            publication_profile(Profile::H264, &encodings),
+            Err(Unsupported)
+        );
+        encodings.push(encoding(101));
+        assert_eq!(
+            publication_profile(Profile::H264, &encodings),
+            Ok(Packets(Profile::H264))
+        );
+        assert_eq!(
+            publication_profile(Profile::Av1, &encodings),
+            Ok(Packets(Profile::Av1))
+        );
+        for ssrc in [99, 100] {
+            encodings.push(encoding(ssrc));
+            for (format, row) in [
+                (Profile::H264, Profile::H264Independent),
+                (Profile::Av1, Profile::Av1Independent),
+                (Profile::Vp8, Profile::Vp8),
+                (Profile::Vp9, Profile::Vp9),
+            ] {
+                assert_eq!(publication_profile(format, &encodings), Ok(Pictures(row)));
+                assert!(row.payload_types().is_err());
+            }
+            assert_eq!(
+                publication_profile(Profile::Opus, &encodings),
+                Err(Unsupported)
+            );
+        }
+        encodings[2].require_descriptor = true;
+        assert_eq!(
+            publication_profile(Profile::H264, &encodings),
+            Err(Unsupported)
+        );
+        encodings[2].require_descriptor = false;
+        encodings.push(encoding(102));
+        assert_eq!(
+            publication_profile(Profile::H264, &encodings),
+            Err(Unsupported)
+        );
     }
 
     #[test]

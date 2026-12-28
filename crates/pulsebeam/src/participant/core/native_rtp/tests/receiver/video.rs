@@ -1,5 +1,5 @@
 use super::*;
-use crate::media::{Rid, SimulcastLayer};
+use crate::media::Rid;
 
 fn receiver_spec(track: PublicationKey, room: &str, mid: &str, ssrc: u32) -> wire::ResourceSpec {
     let format = capabilities()
@@ -67,7 +67,8 @@ pub(super) fn check(
     participant
         .downstream
         .update_bitrate(Instant::now(), crate::bitrate::Bitrate::from(2_000_000));
-    let (mut tx, mut video) = track::new_video(meta, vec![SimulcastLayer::new("q")]);
+    let (mut tx, mut video) =
+        track::new_layered_encodings(meta, None, track::RankedEncodings::rids(&["q"]).unwrap());
     let first = receiver_spec(id, audio.meta().room.room.as_str(), "video-a", 801);
     let Some(resource_spec::Declaration::Subscription(subscription)) = &first.declaration else {
         unreachable!()

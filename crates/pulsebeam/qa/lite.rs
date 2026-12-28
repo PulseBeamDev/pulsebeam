@@ -60,7 +60,8 @@ pub enum JoinCheck {
 
 pub struct Client {
     ip: IpAddr,
-    video: wire::CodecFormat,
+    offer: DirectionCapabilities,
+    media_queue_bytes: usize,
     pub video_forwarding: Forwarding,
     pub agent: Agent,
     pub control: ResourceControl,
@@ -73,6 +74,9 @@ pub struct Client {
 pub type Carrier = packet_client::Leg<pulsebeam_udp::UdpSocket>;
 
 impl Client {
+    // Force backpressure before a second full-size primary can be queued.
+    pub const SINGLE_PACKET_QUEUE: usize = 2_000;
+
     pub async fn join(
         http: &impl Signaling,
         config: AgentConfig,
@@ -80,28 +84,31 @@ impl Client {
         ip: IpAddr,
         check: JoinCheck,
     ) -> Result<Box<Self>> {
-        Self::join_with_video(
+        Self::join_with_offer(
             http,
             config,
             room,
             ip,
             check,
-            wire::CodecFormat::stock_h264(),
+            Self::offer(wire::CodecFormat::stock_h264()),
+            Self::SINGLE_PACKET_QUEUE,
         )
         .await
     }
 
-    pub async fn join_with_video(
+    pub async fn join_with_offer(
         http: &impl Signaling,
         config: AgentConfig,
         room: &str,
         ip: IpAddr,
         check: JoinCheck,
-        video: wire::CodecFormat,
+        offer: DirectionCapabilities,
+        media_queue_bytes: usize,
     ) -> Result<Box<Self>> {
         let mut peer = Box::new(Self {
             ip,
-            video,
+            offer,
+            media_queue_bytes,
             video_forwarding: Forwarding::Whole,
             agent: Agent::new_lite(config)?,
             control: ResourceControl::default(),
@@ -132,8 +139,7 @@ impl Client {
         while let Some(effect) = self.agent.next_effect() {
             match effect {
                 Effect::Lite(LiteEffect::Prepare { generation }) => {
-                    let (socket, attempt, association) =
-                        Self::prepare(generation, self.ip, self.video.clone()).await?;
+                    let (socket, attempt, association) = self.prepare(generation).await?;
                     let capabilities = Box::new(attempt.capabilities().clone());
                     prepared = Some((socket, attempt));
                     self.event(HostEvent::Lite(LiteEvent::Prepared {
@@ -322,14 +328,14 @@ impl Client {
     }
 
     async fn prepare(
+        &mut self,
         generation: Generation,
-        ip: IpAddr,
-        video: wire::CodecFormat,
     ) -> Result<(
         pulsebeam_udp::UdpSocket,
         ClientAttempt,
         pulsebeam_proto::native_lite::UdpAssociation,
     )> {
+        let ip = self.ip;
         #[cfg(target_os = "linux")]
         let (socket, candidates) = udp::bind_candidates(vec![ip]).await?;
         #[cfg(not(target_os = "linux"))]
@@ -340,7 +346,12 @@ impl Client {
             let candidates = vec![socket.local_addr()];
             (socket, candidates)
         };
-        let (attempt, association) = Self::prepare_attempt(generation.get(), candidates, video)?;
+        let (attempt, association) = Self::prepare_with_offer(
+            generation.get(),
+            candidates,
+            self.offer.clone(),
+            self.media_queue_bytes,
+        )?;
         Ok((socket, attempt, association))
     }
 
@@ -349,8 +360,24 @@ impl Client {
         candidates: Vec<std::net::SocketAddr>,
         video: wire::CodecFormat,
     ) -> Result<(ClientAttempt, pulsebeam_proto::native_lite::UdpAssociation)> {
-        let mut seed = [0; 32];
-        pulsebeam_runtime::rand::os_rng().fill_bytes(&mut seed);
+        Self::prepare_with_offer(
+            generation,
+            candidates,
+            Self::offer(video),
+            Self::SINGLE_PACKET_QUEUE,
+        )
+    }
+
+    pub fn video_capability(video: wire::CodecFormat) -> wire::RtpCodecCapability {
+        wire::RtpCodecCapability {
+            format: Some(video),
+            feedback: vec!["ack ccfb".into(), "nack".into(), "nack pli".into()],
+            rtx_supported: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn offer(video: wire::CodecFormat) -> DirectionCapabilities {
         let rtp = wire::RtpCapabilities {
             codecs: vec![
                 wire::RtpCodecCapability {
@@ -358,12 +385,7 @@ impl Client {
                     feedback: vec!["ack ccfb".into()],
                     ..Default::default()
                 },
-                wire::RtpCodecCapability {
-                    format: Some(video),
-                    feedback: vec!["ack ccfb".into(), "nack".into(), "nack pli".into()],
-                    rtx_supported: true,
-                    ..Default::default()
-                },
+                Self::video_capability(video),
             ],
             header_extensions: vec![
                 wire::RtpHeaderExtensionType::RtpHeaderExtensionMid
@@ -377,7 +399,7 @@ impl Client {
                 wire::RtcpMode::ReducedSize.as_str().into(),
             ],
         };
-        let directional = DirectionCapabilities {
+        DirectionCapabilities {
             rtp,
             extension_forms: vec![ExtensionForm::Mixed, ExtensionForm::OneByte],
             opaque: vec![
@@ -392,7 +414,17 @@ impl Client {
                     feedback: vec!["ack ccfb".into()],
                 },
             ],
-        };
+        }
+    }
+
+    fn prepare_with_offer(
+        generation: u64,
+        candidates: Vec<std::net::SocketAddr>,
+        directional: DirectionCapabilities,
+        media_queue_bytes: usize,
+    ) -> Result<(ClientAttempt, pulsebeam_proto::native_lite::UdpAssociation)> {
+        let mut seed = [0; 32];
+        pulsebeam_runtime::rand::os_rng().fill_bytes(&mut seed);
         let capabilities = DirectionalCapabilities {
             client_to_edge: directional.clone(),
             edge_to_client: directional,
@@ -402,8 +434,7 @@ impl Client {
             capabilities,
             candidates,
             pulsebeam_agent_lite::ConnectionLimits {
-                // Two full primary payloads cannot be queued at once.
-                max_queued_media_bytes: 2_000,
+                max_queued_media_bytes: media_queue_bytes,
                 ..Default::default()
             },
             ConnectionEntropy::new(seed),

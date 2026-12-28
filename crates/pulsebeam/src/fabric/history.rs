@@ -1,24 +1,32 @@
 mod transit;
 
 use pulsebeam_core::{
-    dd::evidence::{FrameStatus, Frames, Qualified, SourceContext},
+    dd::{
+        evidence::{FrameStatus, Frames, Qualified, SourceContext},
+        publication::Structures,
+    },
     fabric::{ExtensionKind, Profile},
     rtp_window::Receipts,
 };
 
-use super::{Dd, Frontier, Packet, RefreshSignal};
+use super::{Dd, Frontier, Origin, Packet, RefreshSignal};
 use pulsebeam_runtime::time::Instant;
 use std::{collections::BTreeMap, ops::Range};
 
 fn observe_descriptor(
     context: &mut SourceContext,
+    assignments: &mut Structures,
     frames: &mut Frames,
     packet: &Packet,
     raw: Option<&[u8]>,
 ) -> Result<Option<(Qualified, FrameStatus)>, ()> {
     let position = packet.position;
-    let observed = if packet.remote() {
-        context.observe_normalized(position, raw)
+    let observed = if packet.remote()
+        && !(packet.image.header().profile == Profile::Opaque
+            && packet.image.dependencies().is_err())
+    {
+        let targets = packet.image.dependencies().map_err(|_| ())?.count();
+        context.observe_normalized(position, raw, targets, assignments)
     } else {
         context.observe(position, raw)
     };
@@ -153,7 +161,7 @@ impl DecodeTargetSample {
         let payload_bytes = u64::try_from(payload_bytes).unwrap_or(u64::MAX);
         let context = DecodeTargetRateContext {
             structure_origin: qualified.structure_origin,
-            active_targets: qualified.active_targets,
+            active_targets: qualified.active_targets.unwrap_or(0),
         };
         use crate::rtp::monitor::MAX_LADDER_TARGETS;
         let (mut bytes, mut pictures) = match *self {
@@ -166,7 +174,7 @@ impl DecodeTargetSample {
             _ => ([0; MAX_LADDER_TARGETS], [0; MAX_LADDER_TARGETS]),
         };
         for (target, (total, pictures)) in bytes.iter_mut().zip(&mut pictures).enumerate() {
-            if (qualified.active_targets & (1 << target)) != 0
+            if (qualified.active_targets.unwrap_or(0) & (1 << target)) != 0
                 && qualified.descriptor.is_in_decode_target(target)
             {
                 *total = total.saturating_add(payload_bytes);
@@ -200,18 +208,29 @@ struct RepairRange {
 
 #[derive(Default)]
 pub(super) struct History {
-    full: Input,
+    input: Input,
+    assignments: Structures,
     padding: BTreeMap<u64, Instant>,
 }
 
 impl History {
-    pub(super) fn expected(&self, packet: &Packet, initial: Option<u16>) -> Option<u64> {
-        self.full.expected(packet, initial)
+    pub(super) fn expected(&self, packet: &Packet, origin: &Origin) -> Option<u64> {
+        self.input
+            .seen
+            .highest()
+            .map(|high| high.saturating_add(1))
+            .or_else(|| {
+                // Only infer a cold hole within the reorder window. A first
+                // observation far from the seed establishes its own origin.
+                origin.initial_sequence.map(u64::from).filter(|first| {
+                    packet.position.saturating_sub(*first) <= origin.reorder_packets() as u64
+                })
+            })
     }
 
     pub(super) fn record_padding(&mut self, position: u64, arrival: Instant) {
         if self
-            .full
+            .input
             .seen
             .highest()
             .is_some_and(|high| position <= high)
@@ -252,10 +271,10 @@ impl History {
     pub(super) fn gap_before(
         &self,
         packet: &Packet,
-        initial: Option<u16>,
+        origin: &Origin,
         now: Instant,
     ) -> Option<Range<u64>> {
-        let start = self.expected(packet, initial)?;
+        let start = self.expected(packet, origin)?;
         let range = start..packet.position;
         (!range.is_empty() && (packet.remote() || !Self::covers(&self.padding, range.clone(), now)))
             .then_some(range)
@@ -266,14 +285,14 @@ impl History {
         packet: &mut super::SharedPacket,
         frontier: &mut Frontier,
         export_proof: bool,
-        origin: &super::Origin,
+        origin: &Origin,
         now: Instant,
-    ) -> Result<(u64, Option<Dd>, bool), ()> {
-        let missing = self.gap_before(packet, origin.initial_sequence, now);
+    ) -> Result<(Option<Dd>, bool), ()> {
+        let missing = self.gap_before(packet, origin, now);
         if !packet.remote() && !self.padding.is_empty() {
             if missing.is_none() {
                 let padding = &self.padding;
-                self.full
+                self.input
                     .context
                     .bridge_context_neutral_before(packet.position, |range| {
                         Self::covers(padding, range, now)
@@ -287,10 +306,15 @@ impl History {
                 self.padding.pop_first();
             }
         }
-        let (dd, fills_hole) =
-            self.full
-                .observe(packet, frontier, export_proof, origin, missing)?;
-        Ok((packet.position, dd, fills_hole))
+        let (dd, fills_hole) = self.input.observe(
+            packet,
+            frontier,
+            export_proof,
+            origin,
+            missing,
+            &mut self.assignments,
+        )?;
+        Ok((dd, fills_hole))
     }
 }
 #[derive(Default)]
@@ -305,27 +329,15 @@ struct Input {
 }
 
 impl Input {
-    fn expected(&self, packet: &Packet, initial: Option<u16>) -> Option<u64> {
-        self.seen
-            .highest()
-            .map(|high| high.saturating_add(1))
-            .or_else(|| {
-                // Only infer a cold hole within the reorder window. A first
-                // observation far from the seed establishes its own origin.
-                initial.map(u64::from).filter(|first| {
-                    packet.position.saturating_sub(*first) <= super::REORDER_PACKETS as u64
-                })
-            })
-    }
-
     /// Err means no forwarding, including evidence-only late observations.
     fn observe(
         &mut self,
         packet: &mut super::SharedPacket,
         frontier: &mut Frontier,
         export_proof: bool,
-        origin: &super::Origin,
+        origin: &Origin,
         missing: Option<Range<u64>>,
+        assignments: &mut Structures,
     ) -> Result<(Option<Dd>, bool), ()> {
         let position = packet.position;
         let high = self.seen.highest();
@@ -342,6 +354,14 @@ impl Input {
             .extensions()
             .find(|ext| ext.kind == ExtensionKind::DependencyDescriptor)
             .map(|ext| ext.value);
+        let single_unit = packet.image.header().profile == Profile::Opus;
+        if single_unit && let Some(raw) = raw {
+            // An Opus marker signals a talkspurt, not a dependency boundary.
+            let unit = pulsebeam_core::dd::read_mandatory(raw).map_err(|_| ())?;
+            if !unit.start_of_frame || !unit.end_of_frame {
+                return Err(());
+            }
+        }
         // A whole-stream repair fills the original output hole. Never let a
         // later omission, replacement or new match change that reservation.
         if late {
@@ -355,17 +375,44 @@ impl Input {
             if !self.seen.record(position) {
                 return Err(());
             }
-            if let Ok(Some(qualified)) = self.context.qualify(position, raw)
-                && matches!(
-                    self.frames.observe_late(position, &qualified),
-                    FrameStatus::Contradictory(_)
-                )
+            let qualified = if packet.remote()
+                && !(packet.image.header().profile == Profile::Opaque
+                    && packet.image.dependencies().is_err())
             {
-                return Err(());
+                let targets = packet.image.dependencies().map_err(|_| ())?.count();
+                self.context
+                    .observe_normalized(position, raw, targets, assignments)
+            } else {
+                self.context.qualify(position, raw)
+            };
+            // Only a normalized interior fragment may finish an already
+            // observed frame. A late arrival never establishes a new entry.
+            let mut repair = None;
+            if let Some(qualified) = qualified.map_err(|_| ())? {
+                match self.frames.observe_late(position, &qualified) {
+                    FrameStatus::Contradictory(_) => return Err(()),
+                    FrameStatus::Resolved(frame)
+                        if export_proof
+                            && packet.remote()
+                            && !qualified.descriptor.start_of_frame
+                            && !qualified.descriptor.end_of_frame
+                            && qualified.descriptor.attached_structure.is_none() =>
+                    {
+                        repair =
+                            self.frames
+                                .proof(frame, qualified.structure_origin)
+                                .map(|proof| Dd {
+                                    frame,
+                                    qualified,
+                                    proof,
+                                });
+                    }
+                    _ => {}
+                }
             }
             let range = range.ok_or(())?;
             *frontier = (*frontier).min(range.frontier);
-            return Ok((None, true));
+            return Ok((repair, true));
         }
         // An imported SDK record can start with its suffix. Reserve the same
         // bounded prefix as the SCTP timeline, without guessing the first N,
@@ -375,7 +422,7 @@ impl Input {
                 && packet.remote()
                 && packet.image.header().profile == Profile::Opaque
                 && position != 0)
-                .then(|| position.saturating_sub(super::REORDER_PACKETS as u64)..position)
+                .then(|| position.saturating_sub(origin.reorder_packets() as u64)..position)
         });
         if let Some(missing) = missing {
             // Authenticated hop repair may arrive after the packet exposing the hole expires.
@@ -387,7 +434,7 @@ impl Input {
                 None
             };
             if let Some(expires) = expires {
-                if self.repairs.len() == super::REORDER_PACKETS {
+                if self.repairs.len() == origin.reorder_packets() {
                     self.repairs.pop_front();
                 }
                 self.repairs.push_back(RepairRange {
@@ -400,7 +447,13 @@ impl Input {
         if !self.seen.record(position) {
             return Err(());
         }
-        let proof = self.descriptor(packet, raw, export_proof, origin.refresh.as_ref())?;
+        let proof = self.descriptor(
+            packet,
+            raw,
+            export_proof,
+            origin.refresh.as_ref(),
+            assignments,
+        )?;
         Ok((proof, false))
     }
 
@@ -410,9 +463,16 @@ impl Input {
         raw: Option<&[u8]>,
         export_proof: bool,
         feedback: Option<&RefreshSignal>,
+        assignments: &mut Structures,
     ) -> Result<Option<Dd>, ()> {
         let position = packet.position;
-        let observed = observe_descriptor(&mut self.context, &mut self.frames, packet, raw)?;
+        let observed = observe_descriptor(
+            &mut self.context,
+            assignments,
+            &mut self.frames,
+            packet,
+            raw,
+        )?;
         let (qualified, frame) = match observed {
             Some((dd, status)) => (Some(dd), status),
             None => (None, FrameStatus::Unresolved),

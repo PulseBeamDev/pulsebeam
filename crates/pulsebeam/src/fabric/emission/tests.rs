@@ -95,7 +95,7 @@ fn spatial_dd_reports_height_and_cumulative_target_bytes_before_subscribers_exis
         "spatial",
     ));
     let mut service = pulsebeam_runtime::rt::ManagedService::without_socket(driver);
-    let (signal, mut inbox) = RefreshInbox::channel(Waker::noop().clone(), false, true, false);
+    let (signal, mut inbox) = RefreshInbox::channel(Waker::noop().clone(), None, true, false);
     let publisher = actor
         .publisher(
             Emission::new(Profile::Vp9, &[ExtensionKind::DependencyDescriptor]).unwrap(),
@@ -229,7 +229,7 @@ fn vp9_picture_marker_follows_the_highest_retained_spatial_frame() {
                 frame_dependencies: frame,
                 ..Default::default()
             },
-            active_targets: 0b111,
+            active_targets: Some(0b111),
             structure_sequence: 0,
             structure_origin: 0,
             target_chains: Default::default(),
@@ -252,6 +252,8 @@ fn wan_rtp_admission_matrix_distinguishes_whole_stream_and_dd() {
     for (profile, bare, with_dd) in [
         (Profile::Opus, true, true),
         (Profile::H264, true, true),
+        (Profile::H264Independent, false, false),
+        (Profile::Av1Independent, false, false),
         (Profile::Vp8, false, false),
         (Profile::Vp9, false, false),
         (Profile::Av1, true, true),
