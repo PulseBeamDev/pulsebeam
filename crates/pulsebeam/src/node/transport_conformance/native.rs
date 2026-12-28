@@ -4,9 +4,8 @@ use anyhow::{Context, Result, anyhow, ensure};
 use native_fixture::{Client, JoinCheck, execute};
 use pulsebeam_agent_core::{
     AgentCommand, ConnectionState, DataDelivery, DesiredState, Effect, HostEvent, MediaKind,
-    NativeEffect, NativeEvent, PublicationIntent, ResourceCommand, ResourceResult, TimerEffect,
-    TimerEvent, TopicPublisher, TopicSubscriber, TrackSelector, TrackSpec, VideoObservation,
-    VideoSubscription,
+    NativeEffect, PublicationIntent, ResourceCommand, ResourceResult, TimerEffect, TimerEvent,
+    TopicPublisher, TopicSubscriber, TrackSelector, TrackSpec, VideoObservation, VideoSubscription,
     message::MAX_BYTES,
     resource_control::{BindingChange, ResourceControl, Update},
 };
@@ -60,7 +59,6 @@ pub(super) async fn witness<M: Future<Output = Result<()>>>(
         Client::offer(wire::CodecFormat::stock_h264()),
     )
     .await?;
-    tx.await_ownership().await?;
     // Only the byte publisher has joined Native so far. A later snapshot can
     // still contain the retired AV1 publisher while its service drains.
     let relocate = select_publisher.await?;
@@ -91,7 +89,6 @@ pub(super) async fn witness<M: Future<Output = Result<()>>>(
         offer,
     )
     .await?;
-    rx.await_ownership().await?;
     ensure!(rx.client.control.catalog(ROOM).is_none());
     let voice_sink = rx
         .install("listen", false, |desired| {
@@ -272,66 +269,12 @@ pub(super) async fn witness<M: Future<Output = Result<()>>>(
         matches!(replay_status, 204 | 410),
         "unexpected predecessor DELETE status: {replay_status}"
     );
-    rx.await_ownership().await?;
     rx.catalog_contains(&voice_source.publication, &byte_source.publication)
         .await?;
 
-    // Hold the authenticated reply across PATCH, not the query's retry timer.
-    let generation = tx.client.generation()?;
-    tx.client
-        .control
-        .request_ownership(generation, tx.client.control_time(Instant::now()))?;
-    let stale = tx
-        .withhold(|payload| {
-            datagram::decode_ownership_result(payload, datagram::MAX_CONTROL_BYTES).ok()?;
-            Some(payload.to_vec())
-        })
-        .await?;
     tx.restrict_publication(&http, &voice_source.name).await?;
-    let now = Instant::now();
-    let elapsed = tx.client.control_time(now);
-    tx.client
-        .carriers
-        .get_mut(&tx.client.active()?)
-        .context("renewed carrier")?
-        .bindings
-        .offer_control(&mut tx.client.control, now.into(), elapsed)?;
-    ensure!(
-        tx.client
-            .control
-            .receive(generation, &stale, elapsed)
-            .is_none()
-    );
-    let mut renewed = None;
-    let mut gone = None;
-    let (proof, revoked) = tx
-        .await_update(|update| {
-            match update {
-                Update::Ownership(proof) => renewed = Some(proof),
-                Update::Resource(result)
-                    if result.resource == byte_source.resource && result.revision == 1 =>
-                {
-                    gone = Some(result);
-                }
-                _ => {}
-            }
-            if renewed.is_some() && gone.is_some() {
-                Some((renewed.take()?, gone.take()?))
-            } else {
-                None
-            }
-        })
-        .await?;
+    let revoked = tx.await_result(byte_source.resource, 1).await?;
     let active = tx.client.active()?;
-    let event = tx
-        .client
-        .carrier(active)?
-        .ownership(proof)
-        .context("new grant is not active")?;
-    ensure!(
-        matches!(&event, NativeEvent::Successor {grant_revision, ..} if grant_revision.get() == 2)
-    );
-    tx.client.event(HostEvent::Native(event))?;
     tx.client
         .agent
         .observe_native_resource(&tx.client.control, active, revoked.clone(), false);
@@ -713,23 +656,6 @@ impl Peer {
             publication: live.admission.publication_id.clone(),
             version: result.version,
         })
-    }
-
-    async fn await_ownership(&mut self) -> Result<()> {
-        let generation = self.client.active()?;
-        let proof = self
-            .await_update(|update| match update {
-                Update::Ownership(Some(proof)) => Some(proof),
-                _ => None,
-            })
-            .await
-            .context("Native ownership query did not return a successor proof")?;
-        let event = self
-            .client
-            .carrier(generation)?
-            .ownership(Some(proof))
-            .context("ownership after fence")?;
-        self.client.event(HostEvent::Native(event))
     }
 
     async fn await_result(&mut self, resource: u64, revision: u64) -> Result<wire::ControlResult> {
@@ -1826,7 +1752,6 @@ async fn verify_native_av1(
         Client::offer(wire::CodecFormat::stock("video/av1").context("stock AV1")?),
     )
     .await?;
-    tx.await_ownership().await?;
     let source = tx.publish_video(TRACK).await?;
     ensure!(source.publication != sequence.source);
     ensure!(bound_codec(&tx, &source)? == units::Codec::Av1);

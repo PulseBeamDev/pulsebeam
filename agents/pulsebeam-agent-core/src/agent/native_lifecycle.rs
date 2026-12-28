@@ -1,7 +1,7 @@
 use core::num::NonZeroU64;
 
 use super::*;
-use crate::{NativeEffect, NativeEvent, resource_control::SuccessorProof};
+use crate::{NativeEffect, NativeEvent};
 use pulsebeam_proto::{native::Create, state::control_result::Outcome};
 
 pub(super) fn parse_bootstrap(
@@ -67,7 +67,6 @@ impl Agent {
                 generation,
                 association,
                 capabilities,
-                unix_now,
             } => {
                 let Some(attempt) = self.attempt.as_ref().filter(|attempt| {
                     attempt.generation == generation
@@ -79,26 +78,11 @@ impl Agent {
                 let Some(room) = attempt.room.clone() else {
                     return Ok(());
                 };
-                let successor_receipt = if attempt.mode == AttemptMode::Fresh {
-                    None
-                } else {
-                    let Some(receipt) = self
-                        .successor()
-                        .filter(|receipt| unix_now < receipt.expires_at_unix_seconds)
-                    else {
-                        self.fail_attempt(Failure {
-                            class: FailureClass::ResourceExpired,
-                            message: "missing or expired Native ownership proof".into(),
-                        });
-                        return Ok(());
-                    };
-                    Some(receipt.proof.clone())
-                };
                 let create = Create {
                     room,
                     association,
                     capabilities: *capabilities,
-                    successor_receipt,
+                    successor_receipt: None,
                 };
                 let Some(body) = create
                     .validate()
@@ -150,21 +134,6 @@ impl Agent {
                     self.request_reconciliation();
                 }
             }
-            NativeEvent::Successor {
-                generation,
-                connection,
-                grant_revision,
-                proof,
-            } => {
-                if let Some(Session::Native(native)) = self.active.as_mut()
-                    && native.scope.generation == generation
-                    && native.scope.connection_id == connection
-                    && !native.scope.signaling_terminal
-                    && native.grant == Some(grant_revision)
-                {
-                    native.scope.successor = proof.map(SuccessorProof::into_receipt);
-                }
-            }
             NativeEvent::Lost { generation, class } => {
                 if self
                     .attempt
@@ -198,10 +167,7 @@ impl Agent {
         let disclosure = if let Some(Session::Native(native)) = self.active.as_mut()
             && native.scope.generation == generation
         {
-            if native.grant != revision {
-                native.grant = revision;
-                native.scope.successor = None;
-            }
+            native.grant = revision;
             revision.and_then(|_| native.catalog_disclosure.clone())
         } else {
             None

@@ -144,15 +144,11 @@ fn session_retries_and_fences_old_queries_after_renewal_and_close() {
             .unwrap()
             .request
     };
-    let receipt = wire::SuccessorReceipt {
-        proof: vec![1, 2, 3],
-        expires_at_unix_seconds: 300,
-    };
     let reply = |client: &mut WebRtcState, request, now, closed: Option<i32>| {
         let body = datagram::encode_ownership_result(
             &wire::ControlOwnershipResult {
                 request,
-                successor: closed.is_none().then(|| receipt.clone()),
+                successor: None,
                 authorization: Some(wire::Authorization {
                     revision: if closed.is_some() { 3 } else { 2 },
                     expires_at_unix_seconds: if closed.is_some() { 350 } else { 400 },
@@ -191,7 +187,6 @@ fn session_retries_and_fences_old_queries_after_renewal_and_close() {
     );
     let session = client.session().unwrap();
     assert_eq!(session.authorization.as_ref().unwrap().revision, 2);
-    assert_eq!(session.successor_receipt.as_ref(), Some(&receipt));
     assert!(reply(&mut client, current, retry, None).is_empty());
     let refresh = client.control_deadline().unwrap();
     assert!(refresh > retry);

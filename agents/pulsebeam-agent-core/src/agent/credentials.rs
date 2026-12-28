@@ -348,7 +348,6 @@ impl Agent {
                 active.authorization_revision = pending.expected_revision;
             }
             if let Some(web) = active.webrtc_mut() {
-                web.scope.successor = None;
                 web.state.refresh_web_session(self.data_now);
                 self.request_reconciliation();
             }

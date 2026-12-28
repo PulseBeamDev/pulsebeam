@@ -131,7 +131,7 @@ fn superseded_binding_cannot_consume_successor_control_due_now() {
     control
         .connect_shared(GEN + 1, NonZeroU64::MIN, BUDGET, NonZeroU64::new(1), NOW)
         .unwrap();
-    control.request_ownership(GEN + 1, NOW).unwrap();
+    control.open_catalog("room", NOW).unwrap();
 
     predecessor.offer_control(&mut control, at, NOW).unwrap();
     assert_eq!(predecessor.control_deadline(&control), None);

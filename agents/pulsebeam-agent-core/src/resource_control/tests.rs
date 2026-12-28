@@ -1,8 +1,8 @@
 use super::*;
 use pulsebeam_proto::state::{
     ControlCatalogPage, ControlCatalogRecord, ControlCatalogRequest, ControlCatalogResult,
-    ControlLive, ControlOwnershipResult, ControlPublication, Failure, FailureCode, Participant,
-    ResourceObservation, ResourceSettings, Track,
+    ControlLive, ControlPublication, Failure, FailureCode, Participant, ResourceObservation,
+    ResourceSettings, Track,
     control_catalog_page::{Complete, Progress},
     control_catalog_record::Value,
     control_catalog_result::Outcome as CatalogOutcome,
@@ -32,87 +32,18 @@ fn connected() -> ResourceControl {
 }
 
 #[test]
-fn ownership_retries_exact_request_and_fences_predecessor() {
-    let mut control = connected();
-    let reply = |request, successor| {
-        datagram::encode_ownership_result(
-            &ControlOwnershipResult {
-                request,
-                successor,
-                ..Default::default()
-            },
-            BUDGET,
-        )
-        .unwrap()
-    };
-    let proof = SuccessorReceipt {
-        proof: vec![1, 9, 5],
-        expires_at_unix_seconds: 15,
-    };
-    let first = reply(1, Some(proof.clone()));
-    control.request_ownership(1, at(0)).unwrap();
-    assert!(control.receive(1, &first, at(0)).is_none());
-    let sent = offer(&mut control, 0);
-    let query = datagram::decode_ownership_request(&sent.payload, BUDGET).unwrap();
-    assert_eq!(query.request, 1);
-    control.request_ownership(1, at(100)).unwrap();
-    assert!(control.poll(at(100)).unwrap().is_none());
-    assert_eq!(sent.payload, offer(&mut control, 150).payload);
-    let conflict = result(1, 1, 1, live());
-    for invalid in [
-        sent.payload,
-        [first.as_slice(), &first].concat(),
-        [first.as_slice(), &conflict].concat(),
-        [first.as_slice(), &[0x80]].concat(),
-        reply(2, None),
-    ] {
-        assert!(control.receive(1, &invalid, at(150)).is_none());
-    }
-    let Some(Update::Ownership(Some(accepted))) = control.receive(1, &first, at(151)) else {
-        panic!("did not accept the exact proof");
-    };
-    assert_eq!(format!("{accepted:?}"), "SuccessorProof([REDACTED])");
-    assert_eq!(accepted.into_receipt(), proof);
-    assert!(control.receive(1, &first, at(152)).is_none());
-    assert_eq!(control.next_deadline(), Some(at(151) + SESSION_RECHECK));
-    let due = control.next_deadline().unwrap();
-    let refresh = control.poll(due).unwrap().unwrap();
-    assert_eq!(
-        datagram::decode_ownership_request(&refresh.payload, BUDGET)
-            .unwrap()
-            .request,
-        2
-    );
-
-    // A rejected PATCH restores the same grant, but never its old request.
-    control.authorize_session(1, None, None, due).unwrap();
-    assert_eq!(control.next_deadline(), None);
+fn native_session_grant_does_not_schedule_web_session_polls() {
+    let mut control = ResourceControl::default();
     control
-        .authorize_session(1, NonZeroU64::new(1), None, due)
+        .connect_shared(1, NonZeroU64::MIN, BUDGET, None, at(0))
         .unwrap();
-    let next = control.poll(due).unwrap().unwrap();
-    assert_eq!(
-        datagram::decode_ownership_request(&next.payload, BUDGET)
-            .unwrap()
-            .request,
-        3
-    );
-    assert!(control.receive(1, &reply(2, None), due).is_none());
-    assert!(matches!(
-        control.receive(1, &reply(3, None), due),
-        Some(Update::Ownership(None))
-    ));
     control
-        .connect_shared(2, epoch(2), BUDGET, NonZeroU64::new(1), due)
+        .authorize_session(1, NonZeroU64::new(1), None, at(0))
         .unwrap();
-    assert_eq!(control.request_ownership(1, due), Err(Error::Generation));
-    control.request_ownership(2, due).unwrap();
-    assert_eq!(control.poll(due).unwrap().unwrap().generation, 2);
-    assert!(control.receive(1, &first, due).is_none());
-    assert!(matches!(
-        control.receive(2, &reply(1, None), due),
-        Some(Update::Ownership(None))
-    ));
+    assert!(control.next_deadline().is_none());
+    control.open_catalog("room", at(0)).unwrap();
+    let query = control.poll(at(0)).unwrap().unwrap();
+    assert_eq!(query.generation, 1);
 }
 
 fn intent(resource: u64, revision: u64) -> ControlIntent {

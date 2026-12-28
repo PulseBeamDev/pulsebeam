@@ -109,10 +109,7 @@ impl Control {
                         revision,
                         expires_at_unix_seconds: 10_000 + i64::try_from(revision).unwrap(),
                     }),
-                    successor: closed.is_none().then(|| state::SuccessorReceipt {
-                        proof: vec![17, 29],
-                        expires_at_unix_seconds: 10_000 + revision,
-                    }),
+                    successor: None,
                 },
                 MAX_CONTROL_BYTES,
             )

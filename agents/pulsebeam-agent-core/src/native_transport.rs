@@ -4,7 +4,7 @@ use core::num::NonZeroU64;
 pub const MAX_NATIVE_ANSWER_BYTES: usize = 1_048_576;
 use pulsebeam_proto::native::{Bootstrap, DirectionalCapabilities, UdpAssociation};
 
-use crate::{ConnectionId, FailureClass, Generation, resource_control::SuccessorProof};
+use crate::{ConnectionId, FailureClass, Generation};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeEffect {
@@ -38,22 +38,12 @@ pub enum NativeEvent {
         generation: Generation,
         association: UdpAssociation,
         capabilities: Box<DirectionalCapabilities>,
-        /// Wall time for successor proof expiry, separate from the lifecycle's monotonic clock.
-        unix_now: u64,
     },
     /// Report only after nominated ICE, verified DTLS, and a usable protected
     /// control binding, for the exact connection identified by the answer.
     Ready {
         generation: Generation,
         connection: ConnectionId,
-    },
-    /// Deliver only proofs correlated on this exact installed control binding,
-    /// with the confirmed grant revision captured when the query was issued.
-    Successor {
-        generation: Generation,
-        connection: ConnectionId,
-        grant_revision: NonZeroU64,
-        proof: Option<SuccessorProof>,
     },
     /// Unsolicited failure of a prepared or installed association.
     Lost {

@@ -2,7 +2,7 @@
 use std::{
     collections::BTreeMap,
     net::IpAddr,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -134,6 +134,7 @@ impl Client {
         check: JoinCheck,
         replacing: bool,
     ) -> Result<()> {
+        let previous=self.last_physical_delete.as_ref().map(|req|req.uri.clone());
         let mut prepared = None;
         let mut refused_fingerprint = false;
         while let Some(effect) = self.agent.next_effect() {
@@ -146,20 +147,18 @@ impl Client {
                         generation,
                         capabilities,
                         association,
-                        unix_now: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
                     }))?;
                 }
                 Effect::Http(HttpEffect::Request {
                     operation, request, ..
                 }) => {
-                    ensure!(
-                        !replacing || request.method != HttpMethod::Delete,
-                        "replacement deleted its predecessor over HTTPS"
-                    );
+                    if replacing && request.method==HttpMethod::Delete {
+                        ensure!(previous.as_ref()==Some(&request.uri),"deleted the wrong connection");
+                    }
                     let response = http.exchange(&request).await?;
                     if request.method != HttpMethod::Post {
                         ensure!(
-                            response.status == 204,
+                            response.status == 204 || (replacing && request.method == HttpMethod::Delete && response.status==410),
                             "unexpected Native HTTP status {}",
                             response.status
                         );
@@ -535,11 +534,6 @@ impl Client {
                     .observe_native_resource(&self.control, generation, result, ready);
             }
             Update::ResourceRefused(refusal) => anyhow::bail!("Native refusal: {refusal:?}"),
-            Update::Ownership(proof) => {
-                if let Some(event) = self.carrier(generation)?.ownership(proof) {
-                    self.event(HostEvent::Native(event))?;
-                }
-            }
             Update::Session { .. } => anyhow::bail!("unexpected session update during exchange"),
         }
         Ok(())

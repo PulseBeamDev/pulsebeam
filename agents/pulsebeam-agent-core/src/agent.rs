@@ -170,7 +170,6 @@ struct SessionScope {
     room_id: Option<String>,
     pending_renewal: Option<credentials::Renewal>,
     authorization_revision: u64,
-    successor: Option<pulsebeam_proto::state::SuccessorReceipt>,
     signaling_terminal: bool,
 }
 
@@ -289,7 +288,6 @@ impl SessionScope {
             create_receipts: None,
             pending_renewal: None,
             authorization_revision: 0,
-            successor: None,
             signaling_terminal: false,
         }
     }
@@ -352,8 +350,6 @@ struct WebRtcRequest<'a> {
     offer: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     room: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    successor_receipt: Option<&'a [u8]>,
 }
 
 #[derive(Deserialize)]
@@ -1790,26 +1786,11 @@ impl Agent {
         self.start_attempt(mode);
     }
 
-    fn successor(&self) -> Option<&pulsebeam_proto::state::SuccessorReceipt> {
-        let active = self.active.as_ref()?;
-        if active.room_id != self.snapshot.desired_room || active.room_id.is_none() {
-            return None;
-        }
-        active.successor.as_ref()
-    }
-
     fn start_attempt(&mut self, mode: AttemptMode) {
         self.admission_denial = None;
         if self.snapshot.terminal_failure.is_some()
             || (self.transport == Transport::Native && self.snapshot.desired_room.is_none())
         {
-            return;
-        }
-        if self.replacing_joined(mode) && self.successor().is_none() {
-            self.fail_terminal(Failure {
-                class: FailureClass::ResourceExpired,
-                message: "joined recovery receipt unavailable; rejoin explicitly".into(),
-            });
             return;
         }
         // Retain late-response cleanup fences rather than evicting unknown admissions.
@@ -2272,7 +2253,6 @@ impl Agent {
     }
 
     fn handle_unavailable_attempt(&mut self, operation: OperationId) -> bool {
-        let has_successor = self.successor().is_some();
         if let Some(attempt) = self.attempt.as_mut()
             && let Some(request) = attempt.request.as_mut()
             && request.is_latest_receipt(operation, self.latest_create)
@@ -2281,7 +2261,7 @@ impl Agent {
                 // The authenticated 201 already settled this receipt family.
                 return true;
             }
-            if attempt.mode != AttemptMode::Replace || attempt.room.is_none() || !has_successor {
+            if attempt.mode != AttemptMode::Replace || attempt.room.is_none() {
                 return false;
             }
             let answered = request.responded(operation, true).is_some();
@@ -2523,10 +2503,6 @@ impl Agent {
     }
 
     fn accept_create(&mut self) {
-        // Even an unusable answer can start predecessor drain.
-        if let Some(active) = &mut self.active {
-            active.successor = None;
-        }
         if let Some(retry) = self.retry.take() {
             self.effects
                 .push_back(Effect::Timer(TimerEffect::Cancel { timer: retry.timer }));
@@ -2999,6 +2975,10 @@ impl Agent {
                 self.cancel_credential_work(renewal);
             }
             self.close_transport(previous.generation);
+            self.emit_untracked_delete(
+                previous.resource_uri.clone(),
+                previous.credential.token.clone(),
+            );
         }
         agent_log!(
             self,
@@ -3114,13 +3094,6 @@ impl Agent {
         }
         if self.snapshot.terminal_failure.is_some() {
             return;
-        }
-        if matches!(
-            failure.class,
-            FailureClass::ParticipantSuperseded | FailureClass::ResourceExpired
-        ) && let Some(active) = &mut self.active
-        {
-            active.successor = None;
         }
         if self.attempt.is_some() {
             self.fail_attempt(failure);
@@ -3664,10 +3637,6 @@ impl Agent {
         self.bump_snapshot();
     }
 
-    fn replacing_joined(&self, mode: AttemptMode) -> bool {
-        mode == AttemptMode::Replace && self.snapshot.desired_room.is_some()
-    }
-
     fn create_request(&self, offer: &str) -> Result<HttpRequest, AgentError> {
         let body = serde_json::to_vec(&WebRtcRequest {
             profile: pulsebeam_proto::state::PROFILE,
@@ -3676,12 +3645,6 @@ impl Agent {
                 .attempt
                 .as_ref()
                 .and_then(|attempt| attempt.room.as_deref()),
-            successor_receipt: self
-                .attempt
-                .as_ref()
-                .filter(|attempt| self.replacing_joined(attempt.mode))
-                .and_then(|_| self.successor())
-                .map(|receipt| receipt.proof.as_slice()),
         })
         .map_err(|_| AgentError::InvalidOffer("SDP offer could not be encoded"))?;
         if body.len() > admission::MAX_CREATE_BODY_BYTES {

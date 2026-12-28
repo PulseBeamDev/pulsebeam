@@ -4,8 +4,7 @@
 //! increasing generation, and supplies monotonic times on one clock. Offer each
 //! polled payload promptly on that generation only. Do not retain a second send
 //! queue of SDK control payloads: the current image is retried here if an offer
-//! is lost or refused. The host owns use and expiry of any returned HTTPS
-//! successor proof.
+//! is lost or refused.
 
 mod catalog;
 mod managed;
@@ -13,7 +12,7 @@ mod read;
 
 pub use managed::{BindingChange, Preparation};
 
-use std::{collections::BTreeMap, fmt, num::NonZeroU64, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroU64, time::Duration};
 
 use catalog::Query;
 pub use catalog::{CatalogProblem, CatalogSnapshot, CatalogView};
@@ -21,9 +20,8 @@ pub use pulsebeam_core::disclosure::CatalogDisclosure;
 use pulsebeam_proto::native::Direction;
 use pulsebeam_proto::state::{
     self as wire, ControlIntent, ControlOwnershipRequest, ControlResult, NativeRtpInstance,
-    ResourceRefusal, ResourceRequest, SuccessorReceipt, control_intent::Action,
-    control_result::Outcome, datagram, resource_request::Attachment,
-    validation::is_application_name,
+    ResourceRefusal, ResourceRequest, control_intent::Action, control_result::Outcome, datagram,
+    resource_request::Attachment, validation::is_application_name,
 };
 use read::Walk;
 
@@ -86,31 +84,10 @@ pub enum Update {
     },
     /// A literal subscription was resolved or withdrawn. Reconcile Native bindings.
     Source,
-    Ownership(Option<SuccessorProof>),
     Session {
         authorization: pulsebeam_proto::state::Authorization,
         closed: Option<i32>,
-        successor: Option<SuccessorProof>,
     },
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct SuccessorProof(SuccessorReceipt);
-
-impl SuccessorProof {
-    pub fn expires_at_unix_seconds(&self) -> u64 {
-        self.0.expires_at_unix_seconds
-    }
-
-    pub(crate) fn into_receipt(self) -> SuccessorReceipt {
-        self.0
-    }
-}
-
-impl fmt::Debug for SuccessorProof {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SuccessorProof([REDACTED])")
-    }
 }
 
 #[derive(Debug, Default)]
@@ -488,19 +465,6 @@ impl ResourceControl {
         self.queries.get(room).map(Query::snapshot)
     }
 
-    /// Keep the installed association's ownership proof current. Repeated
-    /// requests coalesce without changing the outstanding serial or retry.
-    pub fn request_ownership(&mut self, generation: u64, now: Duration) -> Result<(), Error> {
-        if !self.is_connected(generation) {
-            return Err(Error::Generation);
-        }
-        if !matches!(self.ownership, Some(Walk::Pending { .. })) {
-            self.reset_ownership(Some(now));
-        }
-        Ok(())
-    }
-
-    /// Fence the previous query even if a rejected PATCH restores its grant.
     pub fn authorize_session(
         &mut self,
         generation: u64,
@@ -517,7 +481,6 @@ impl ResourceControl {
         } else {
             self.sources.pause();
         }
-        self.reset_ownership(grant.map(|_| now));
         Ok(())
     }
 
@@ -606,7 +569,7 @@ impl ResourceControl {
         let epoch = self.resource_generation?;
         match response {
             Response::Ownership(result) => {
-                if result.authorization.is_some() != web {
+                if !web || result.authorization.is_none() {
                     return None;
                 }
                 if result.closed.is_none() {
@@ -617,13 +580,9 @@ impl ResourceControl {
                 } else {
                     self.reset_ownership(None);
                 }
-                Some(match result.authorization {
-                    None => Update::Ownership(result.successor.map(SuccessorProof)),
-                    Some(authorization) => Update::Session {
-                        authorization,
-                        closed: result.closed,
-                        successor: result.successor.map(SuccessorProof),
-                    },
+                Some(Update::Session {
+                    authorization: result.authorization?,
+                    closed: result.closed,
                 })
             }
             Response::Refusal(refusal) => {

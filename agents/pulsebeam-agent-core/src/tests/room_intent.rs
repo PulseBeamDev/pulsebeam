@@ -250,6 +250,7 @@ fn credential_admission_denial_retries_only_new_intent_and_preserves_its_scope()
                     generation: incumbent
                 })
             );
+            expect_previous_delete(&mut agent);
         }
         control::Control {
             generation,

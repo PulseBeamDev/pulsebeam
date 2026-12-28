@@ -378,6 +378,7 @@ pub(super) fn activate(
             next_without_data_timer(&mut agent),
             Effect::Rtc(RtcEffect::Close { generation })
         );
+        super::expect_previous_delete(&mut agent);
     }
     let control = Control {
         generation,

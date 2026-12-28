@@ -1,15 +1,11 @@
 use crate::ConnectionId;
 use pulsebeam_core::identity;
-use pulsebeam_proto::{
-    native::{
-        AssociationRole, Bootstrap, ControlBinding, DirectionCapabilities, DirectionalCapabilities,
-        ProfileTable, UdpAssociation,
-    },
-    state::{ControlOwnershipResult, SuccessorReceipt, datagram},
+use pulsebeam_proto::native::{
+    AssociationRole, Bootstrap, ControlBinding, DirectionCapabilities, DirectionalCapabilities,
+    ProfileTable, UdpAssociation,
 };
 
 use super::*;
-use crate::resource_control::{ResourceControl, Update};
 
 const ENDPOINT: &str = "https://edge.example:8443";
 const POST_URI: &str = "https://edge.example:8443/api/v1/native/rtp";
@@ -18,8 +14,6 @@ const SUBJECT: &str = "participant-2";
 const ROOM: &str = "actual_Room";
 const LOCATION: &str = "/resource%2Fopaque%2fhandle?b=%2b&a=1&a=2";
 const SUCCESSOR_LOCATION: &str = "/other-session?alias=%2f";
-const BUDGET: usize = datagram::MAX_CONTROL_BYTES;
-const PROOF: [u8; 5] = [7, 255, 0, 31, 13];
 
 fn association(role: AssociationRole, ufrag: &str) -> UdpAssociation {
     UdpAssociation::new(
@@ -80,33 +74,6 @@ fn answer(instance: u8, location: &str, effective_uri: Option<&str>) -> HttpResp
     }
 }
 
-fn proof() -> SuccessorProof {
-    let mut control = ResourceControl::default();
-    let now = std::time::Duration::ZERO;
-    control
-        .connect_shared(1, core::num::NonZeroU64::MIN, BUDGET, None, now)
-        .unwrap();
-    control.request_ownership(1, now).unwrap();
-    let sent = control.poll(now).unwrap().unwrap();
-    let query = datagram::decode_ownership_request(&sent.payload, BUDGET).unwrap();
-    let payload = datagram::encode_ownership_result(
-        &ControlOwnershipResult {
-            request: query.request,
-            successor: Some(SuccessorReceipt {
-                proof: PROOF.to_vec(),
-                expires_at_unix_seconds: 11,
-            }),
-            ..Default::default()
-        },
-        BUDGET,
-    )
-    .unwrap();
-    let Some(Update::Ownership(Some(proof))) = control.receive(1, &payload, now) else {
-        panic!("expected authenticated proof");
-    };
-    proof
-}
-
 fn agent() -> Agent {
     // The only fixed entropy in these traces is the request namespace and the
     // test association. The Native constructor obtains production entropy.
@@ -136,7 +103,6 @@ fn prepared(agent: &mut Agent, generation: Generation, ufrag: &str) {
             generation,
             association: offer.association,
             capabilities: Box::new(offer.capabilities),
-            unix_now: 10,
         },
     );
 }
@@ -493,7 +459,7 @@ fn create_requires_exact_initial_https_grant() {
 }
 
 #[test]
-fn lost_joined_carrier_without_proof_cannot_make_a_fresh_claim() {
+fn lost_carrier_fences_old_generation_before_fresh_attempt() {
     let mut agent = agent();
     let generation = connect(&mut agent);
     effects(&mut agent);
@@ -506,31 +472,13 @@ fn lost_joined_carrier_without_proof_cannot_make_a_fresh_claim() {
     );
     let emitted = effects(&mut agent);
     assert!(emitted.contains(&Effect::Native(NativeEffect::Fence { generation })));
-    assert!(emitted.contains(&Effect::Native(NativeEffect::Close { generation })));
-    assert!(
-        !emitted
-            .iter()
-            .any(|effect| matches!(effect, Effect::Native(NativeEffect::Prepare { .. })))
-    );
-    assert_eq!(
-        agent.snapshot.terminal_failure.as_ref().unwrap().class,
-        FailureClass::ResourceExpired
-    );
-    let connection = id(1);
-    event(
-        &mut agent,
-        NativeEvent::Successor {
-            generation,
-            connection,
-            grant_revision: NonZeroU64::new(1).unwrap(),
-            proof: Some(proof()),
-        },
-    );
-    assert!(agent.successor().is_none());
+    let next = prepare_generation(&emitted);
+    assert_ne!(generation, next);
+    assert!(agent.snapshot.terminal_failure.is_none());
 }
 
 #[test]
-fn patch_commit_and_successor_are_scoped_to_installed_connection() {
+fn patch_commit_is_scoped_to_installed_connection() {
     let mut agent = agent();
     let predecessor = connect(&mut agent);
     let emitted = effects(&mut agent);
@@ -596,46 +544,7 @@ fn patch_commit_and_successor_are_scoped_to_installed_connection() {
         }))
     );
 
-    let connection = id(1);
     let other = id(2);
-    event(
-        &mut agent,
-        NativeEvent::Successor {
-            generation: predecessor,
-            connection: other.clone(),
-            grant_revision: NonZeroU64::new(2).unwrap(),
-            proof: Some(proof()),
-        },
-    );
-    let wrong_generation = agent.ids.generation();
-    event(
-        &mut agent,
-        NativeEvent::Successor {
-            generation: wrong_generation,
-            connection: connection.clone(),
-            grant_revision: NonZeroU64::new(2).unwrap(),
-            proof: Some(proof()),
-        },
-    );
-    event(
-        &mut agent,
-        NativeEvent::Successor {
-            generation: predecessor,
-            connection: connection.clone(),
-            grant_revision: NonZeroU64::new(1).unwrap(),
-            proof: Some(proof()),
-        },
-    );
-    assert!(agent.successor().is_none());
-    event(
-        &mut agent,
-        NativeEvent::Successor {
-            generation: predecessor,
-            connection,
-            grant_revision: NonZeroU64::new(2).unwrap(),
-            proof: Some(proof()),
-        },
-    );
     event(
         &mut agent,
         NativeEvent::Lost {
@@ -652,7 +561,7 @@ fn patch_commit_and_successor_are_scoped_to_installed_connection() {
     let emitted = effects(&mut agent);
     let (claim, post) = request(&emitted, HttpMethod::Post);
     let offer: Create = serde_json::from_slice(&post.body).unwrap();
-    assert_eq!(offer.successor_receipt.as_deref(), Some(PROOF.as_slice()));
+    assert_eq!(offer.room, ROOM);
     assert!(
         post.headers
             .contains(&header("Authorization", "Bearer renewed.credential"))
@@ -673,7 +582,9 @@ fn patch_commit_and_successor_are_scoped_to_installed_connection() {
     assert!(emitted.contains(&Effect::Native(NativeEffect::Close {
         generation: predecessor
     })));
-    assert!(!emitted.iter().any(|effect| matches!(effect, Effect::Http(HttpEffect::Request { request, .. }) if request.method == HttpMethod::Delete)));
+    assert_eq!(
+        request(&emitted, HttpMethod::Delete).1.uri,
+        format!("{ENDPOINT}{LOCATION}")
+    );
     assert_eq!(agent.snapshot.connection_id, Some(other));
-    assert!(agent.successor().is_none());
 }

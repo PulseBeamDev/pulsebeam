@@ -24,17 +24,15 @@ use pulsebeam_agent_native::{
         },
         units,
     },
-    resource_control::{CatalogDisclosure, ResourceControl, SuccessorProof},
+    resource_control::{CatalogDisclosure, ResourceControl},
 };
 
-/// A socket and its installed association. The Agent owns HTTPS and successor
-/// policy; keep its ResourceControl across replacements, not the old socket.
+/// A socket and its installed association. Keep ResourceControl across reconnects.
 pub struct Leg<S> {
     pub socket: S,
     pub bindings: Bindings,
     pub connection: ConnectionId,
     generation: Generation,
-    grant: Option<NonZeroU64>,
 }
 
 impl<S> Leg<S> {
@@ -60,7 +58,6 @@ impl<S> Leg<S> {
                 bindings,
                 generation,
                 connection,
-                grant: None,
             },
             ready,
         ))
@@ -75,22 +72,10 @@ impl<S> Leg<S> {
     ) -> Result<(), bindings::Error> {
         self.bindings
             .authorize(control, self.generation, revision, disclosure, elapsed)?;
-        self.grant = revision;
         Ok(())
     }
 
-    /// Forward only matched Update::Ownership results from this leg.
-    pub fn ownership(&self, proof: Option<SuccessorProof>) -> Option<NativeEvent> {
-        Some(NativeEvent::Successor {
-            generation: self.generation,
-            connection: self.connection.clone(),
-            grant_revision: self.grant?,
-            proof,
-        })
-    }
-
     pub fn fence(&mut self, control: &mut ResourceControl) -> Result<(), bindings::Error> {
-        self.grant = None;
         control.disconnect(self.generation.get());
         self.bindings.disconnect()
     }

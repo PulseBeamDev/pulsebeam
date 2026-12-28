@@ -348,15 +348,13 @@ impl WebRtcState {
                 Some(Update::Session {
                     authorization,
                     closed,
-                    successor,
                 }) => {
                     let grant = authorization.revision;
                     let session = wire::SessionState {
                         authorization: Some(authorization),
                         closed,
                         diagnostic: String::new(),
-                        successor_receipt: successor
-                            .map(crate::resource_control::SuccessorProof::into_receipt),
+                        successor_receipt: None,
                     };
                     let changed = self.observe_session(session)?;
                     let web = &mut self.web;

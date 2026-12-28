@@ -1997,6 +1997,7 @@ fn transient_failure_schedules_a_bounded_retry_that_disconnect_cancels() {
         Effect::Rtc(RtcEffect::Close { generation: first })
     );
     assert_eq!(agent.snapshot().generation, Some(generation));
+    expect_previous_delete(&mut agent);
     while let Some(effect) = agent.next_effect_after_turn() {
         assert!(!matches!(effect, Effect::Http(_)));
     }
@@ -2238,7 +2239,7 @@ fn reconnect_posts_a_new_resource_and_swaps_only_after_the_candidate_is_ready() 
             assert_eq!(request.method, HttpMethod::Post);
             assert_eq!(request.uri, "https://sfu.test/api/v1/native/webrtc");
             let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-            assert_eq!(body["successor_receipt"], serde_json::json!([17, 29]));
+            assert!(body.get("successor_receipt").is_none());
             operation
         }
         effect => panic!("expected POST, got {effect:?}"),
@@ -2277,6 +2278,7 @@ fn reconnect_posts_a_new_resource_and_swaps_only_after_the_candidate_is_ready() 
             generation: old_generation
         })
     );
+    expect_previous_delete(&mut agent);
     assert!(matches!(
         next_effect(&mut agent),
         Effect::Rtc(RtcEffect::AllocateMedia { generation, allocations, .. })
@@ -2320,6 +2322,12 @@ fn offer_replacement(agent: &mut Agent, cid: ChannelId) -> Generation {
     generation
 }
 
+fn expect_previous_delete(agent: &mut Agent) {
+    assert!(
+        matches!(next_effect(agent),Effect::Http(HttpEffect::Request {request,..}) if request.method==HttpMethod::Delete && request.uri==PARTICIPANT_URI)
+    );
+}
+
 fn finish_reconnect(agent: &mut Agent, old: Generation) -> control::Control {
     let cid = channel(10);
     let generation = offer_replacement(agent, cid);
@@ -2329,6 +2337,7 @@ fn finish_reconnect(agent: &mut Agent, old: Generation) -> control::Control {
         next_effect(agent),
         Effect::Rtc(RtcEffect::Close { generation: old })
     );
+    expect_previous_delete(agent);
     control::Control {
         generation,
         channel: cid,
@@ -2576,7 +2585,7 @@ fn unavailable_pinned_attempt_recovers_with_a_distinct_key_and_the_same_receipt(
             .any(|header| header.name == "Idempotency-Key")
     );
     let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-    assert_eq!(body["successor_receipt"], serde_json::json!([17, 29]));
+    assert!(body.get("successor_receipt").is_none());
     let abandoned = "https://sfu.test/api/v1/native/abandoned";
     agent
         .handle(HostEvent::Http(HttpEvent::Response {
@@ -2699,13 +2708,11 @@ fn rejected_reconnect_is_terminal_without_a_legacy_fallback() {
         "incidental work and late RTC events cannot create or schedule a retry"
     );
     agent.command(AgentCommand::Reconnect).unwrap();
-    assert_eq!(
-        agent.snapshot().terminal_failure.as_ref().unwrap().class,
-        FailureClass::ResourceExpired
-    );
-    while let Some(effect) = agent.next_effect_after_turn() {
-        assert!(matches!(effect, Effect::Rtc(RtcEffect::Close { .. })));
-    }
+    assert!(agent.snapshot().terminal_failure.is_none());
+    assert!(matches!(
+        next_effect(&mut agent),
+        Effect::Rtc(RtcEffect::CreateOffer { .. })
+    ));
 }
 
 #[test]
