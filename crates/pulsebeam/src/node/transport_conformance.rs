@@ -233,6 +233,71 @@ impl AsyncHttpClient for FamilyHttp {
     }
 }
 
+// Fail answer application after the server has installed the new connection.
+// Its exact Location must be retired without disturbing the first publisher.
+struct UnusableAnswer {
+    client: reqwest::Client,
+    created: watch::Sender<Option<String>>,
+    deleted: watch::Sender<Option<(String, hyper::StatusCode)>>,
+}
+
+impl AsyncHttpClient for UnusableAnswer {
+    fn execute(&self, request: webrtc_peer::HttpRequest) -> webrtc_peer::HttpResult<'_> {
+        Box::pin(async move {
+            let method = request.method().clone();
+            let path = request.uri().path().to_owned();
+            let response = AsyncHttpClient::execute(&self.client, request).await?;
+            if method == hyper::Method::DELETE {
+                self.deleted.send_replace(Some((path, response.status())));
+            }
+            if method != hyper::Method::POST || response.status() != hyper::StatusCode::CREATED {
+                return Ok(response);
+            }
+            let location = response
+                .headers()
+                .get(hyper::header::LOCATION)
+                .context("created WebRTC session had no Location")?
+                .to_str()?
+                .to_owned();
+            self.created.send_replace(Some(location));
+            let (mut parts, bytes) = response.into_parts();
+            let mut body: Value = serde_json::from_slice(&bytes)?;
+            *body.get_mut("answer").context("missing answer")? = Value::String("v=0\r\n".into());
+            parts.headers.remove(hyper::header::CONTENT_LENGTH);
+            Ok(hyper::Response::from_parts(
+                parts,
+                serde_json::to_vec(&body)?,
+            ))
+        })
+    }
+}
+
+async fn failed_attachment(endpoint: &str, participant: &str) -> Result<()> {
+    let (created, location) = watch::channel(None);
+    let (deleted, mut cleanup) = watch::channel(None);
+    let peer = Agent::spawn(
+        config(endpoint, participant)?,
+        Host::new(Box::new(UnusableAnswer {
+            client: reqwest::Client::new(),
+            created,
+            deleted,
+        }))
+        .with_loopback_interfaces(),
+    )
+    .await?;
+    peer.connect().await?;
+    peer.join(ROOM.to_owned())?;
+    let result = pulsebeam_runtime::time::timeout(CLEANUP, cleanup.changed()).await;
+    peer.close().await?;
+    result.context("failed WebRTC attachment did not retire its Location")??;
+    let expected = location
+        .borrow()
+        .clone()
+        .context("missing WebRTC creation")?;
+    ensure!(*cleanup.borrow() == Some((expected, hyper::StatusCode::NO_CONTENT)));
+    Ok(())
+}
+
 #[derive(Debug)]
 struct SelectedPair {
     generation: u64,
@@ -402,6 +467,12 @@ async fn publisher_ready(sender: &DataPublication) -> Result<()> {
 }
 
 async fn publisher_denied(sender: &DataPublication) -> Result<()> {
+    pulsebeam_runtime::time::timeout(Duration::from_secs(4), wait_for_denial(sender))
+        .await
+        .with_context(|| format!("missing publication denial: {:?}", sender.state()))?
+}
+
+async fn wait_for_denial(sender: &DataPublication) -> Result<()> {
     use webrtc_peer::agent_core::ffi::{ErrorCode, PublicationAdmissionStatus};
 
     let updates = sender
@@ -853,6 +924,7 @@ async fn witness(
     candidate: DataWitness,
     migration: Option<&pulsebeam_runtime::rt::MigrationHandle>,
     native_endpoint: Option<(&str, rustls::pki_types::CertificateDer<'static>)>,
+    endpoint: &str,
 ) -> Result<()> {
     let protocol = candidate.protocol();
     let data = connect_data(a, b, port, candidate).await?;
@@ -970,6 +1042,7 @@ async fn witness(
             ready(b, pair_b.remote, Some(pair_b), protocol)
         )?;
         if matches!(candidate, DataWitness::WithNative(_)) {
+            failed_attachment(endpoint, sender_a).await?;
             data.restrict_publisher(a).await.context("WebRTC grant cutoff")?;
         }
         for (agent, pair) in [(a, pair_a), (b, pair_b)] {
@@ -1160,10 +1233,10 @@ async fn run(candidate: DataWitness) -> Result<()> {
         let clients = async {
             match placement {
                 Some((origin, certificate, proxy)) => pulsebeam_runtime::select! {
-                    result = witness(a, b, port, candidate, migration.as_ref(), Some((&origin, certificate))) => result,
+                    result = witness(a, b, port, candidate, migration.as_ref(), Some((&origin, certificate)), &endpoint) => result,
                     result = proxy => result.and_then(|()| Err(anyhow::anyhow!("placement proxy stopped before the witness"))),
                 },
-                None => witness(a, b, port, candidate, migration.as_ref(), None).await,
+                None => witness(a, b, port, candidate, migration.as_ref(), None, &endpoint).await,
             }
         };
         pulsebeam_runtime::select! {
