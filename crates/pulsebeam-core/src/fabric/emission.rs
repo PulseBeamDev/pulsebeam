@@ -135,6 +135,7 @@ impl Emission {
         self.profile
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn fits(self, kind: crate::identity::TrackKind) -> bool {
         use crate::identity::TrackKind;
         match kind {
