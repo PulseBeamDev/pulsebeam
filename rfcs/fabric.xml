@@ -475,7 +475,7 @@
         direction.</t>
       <t>Every peer terminates protection and controls congestion on its own links. Edges
         enforce client permissions. The fabric understands namespaces and key expressions.
-        Rooms, participants, presence, retained application values and SDK delivery modes
+        Rooms, participants, presence, retained application values and SDK preferences
         have no special relay semantics.</t>
         <t>Every router, including a gateway or a router colocated with an edge,
         MUST base distribution solely on authenticated authority, topology and
@@ -485,7 +485,7 @@
         feedback, admission, repair and pacing. Neither control nor forwarding
         may depend on individual readers, application revisions, message
         completeness or decoder state. Given identical inputs above, a change
-        of endpoint delivery policy alone MUST leave every relay decision unchanged.</t>
+        of application policy alone MUST leave every relay decision unchanged.</t>
       <t>Six control records serve two purposes. Hello establishes
   a neighbor session, Alive checks idle control connectivity and
   Links describes the topology. The remaining three express
@@ -588,17 +588,10 @@
           or explicit termination of the instance. A temporary absence is
           insufficient. Independent consumers require separately identified
           instances. Handles and local fanout alone never create them.</t>
-        <t>Within the admitted resource limits, independent consumers MUST
-          retain independent delivery cursors, gap decisions, deadlines,
-          supersession decisions and snapshots. The receiving endpoint MAY
-          share packet admission, immutable bytes and completeness checks
-          where the inputs and lifetimes agree. A shared check cannot bypass
-          a consumer's authority, admission history or dependencies.
-          An ordered consumer waiting for repair MUST NOT delay another
-          consumer's immediate delivery. A Latest consumer skipping a prefix
-          MUST NOT discard bytes still needed by another admitted consumer.
-          On exhaustion apply the affected context's loss or termination
-          rules. No consumer identity or delivery policy travels in Demand.</t>
+        <t>Shared packet storage MUST preserve each continuing admission
+          history and its authority checks. Reclaiming payload bytes cannot
+          reopen a committed position. Local fanout adds no reader identity
+          or application policy to Demand.</t>
         <t>Resume a context across a reconnect only when its history remains
           intact. Otherwise signal loss of continuity before starting a new
           context. Reject callbacks and queued outputs for an ended context.
@@ -612,60 +605,36 @@
           boundary. Network transmission alone proves no client delivery.</t>
       </section>
       <section anchor="data-service">
-        <name>Events, live values and client intent</name>
-        <t>The SDK can expose observation, publication, subscription and changes of
-          preference independently. Each publication in a wildcard result remains
-          distinguishable, even with identical keys. Application-facing operations can be
-          typed and composable across imperative and declarative clients. API spelling,
-          callback order and transport negotiation are outside this protocol.</t>
-        <t>Events report occurrences. They do not implicitly become current values. Some
-          events tolerate loss and others justify a recovery attempt. Link feedback cannot
-          promise ordered application delivery. An endpoint claiming additional modes must specify its ordering, gap and recovery semantics.</t>
-        <t>Message delivery is live and best effort. An endpoint MUST establish
-        completeness under <xref target="message-unit"/> before delivery.
-        Within P, order complete messages by their first original position N.
-        Gaps between messages can reflect selection. They do not prove loss.
-        An event profile can deliver immediately or wait within a finite
-        reorder budget. An ordered receiver MUST skip unresolved gaps on
-        expiry and discard predecessors of committed output. A lost final
-        event may remain undetected.</t>
-        <t>Latest is the newest complete independent value accepted by one
-        authorized receiving context for P. The receiver MUST start without
-        a value and replace its snapshot only on a greater starting N.
-        Install the snapshot before dispatch. An empty value is distinct
-        from absence. A late repair cannot roll back the snapshot.
-        An overlapping handle sharing that context may read its snapshot
-        without another delivery. A fresh context on a quiet publication
-        may have no value indefinitely, even with unchanged upstream demand.</t>
-        <t>Preserve that context and its high-water mark through temporary
-        path loss while authority and history remain intact. Clear access
-        on final release, revocation, confirmed end or context termination.
-        A new P starts empty. A lost final update can leave an older value
-        visible. This service provides no convergence, retained publisher
-        copy, application acknowledgment, current read, periodic validation
-        or replay. Never synthesize Demand to initialize a reader.</t>
-        <t>Before rewriting positions at a client boundary, the receiving edge
-        MUST prove completeness and either commit the required ordering decision
-        or preserve verifiable source order through the mapping. If the final
-        leg can reorder, an ordered or Latest client MUST still reject stale
-        output using the order preserved on that leg. A new mapping cannot
-        reset the comparison. If proof is lost, apply <xref target="contexts"/>.
-        A profile unable to establish the required order MUST decline that mode.
-        No extra application sequence field is required by the fabric.</t>
-        <t>Only endpoints know the selected policy. If discovery promises it
-        for idle sources, resolve it by authorized metadata bound to P before
-        delivery. Report unknown or unsupported when unavailable. Never infer
-        a mode from PT, silence, a repair permission or a first packet.
-        Packet-only clients need no message API or assembly.</t>
-        <t>Presence and metadata can use ordinary Latest publications without automatic
-          publication, special permissions or a presence registry. Applications decide
-          freshness, absence and interpretation. Network arrival time alone cannot
-          establish production time.</t>
-        <t>Imperative JavaScript and declarative React clients are intended to express
-          equivalent authorized operations. A useful proposed API distinguishes refusal,
-          incompatibility, interruption, recovery, sustained backpressure and terminal
-          closure. Bound queues and report failures without exposing hidden matches. None
-          of these states requires an extra relay control record.</t>
+        <name>Packet deadlines and retransmission permission</name>
+        <t>Audio, video and application data use the same forwarding,
+          pacing, expiry and repair rules. Payload profiles define valid
+          framing, dependency evidence and permitted feedback. They do
+          not select a delivery policy. The fabric provides best-effort
+          packet delivery with duplicate suppression under <xref target="merge"/>.</t>
+        <t>Control local delay with finite budgets for queue residence,
+          repair and, where required at an edge, unit assembly. Use a
+          monotonic clock. Measure queue residence from local admission
+          to that queue, repair age from local admission of the original
+          and assembly time from the first retained fragment. An
+          implementation MAY impose an earlier cutoff. Requeuing work,
+          receiving another fragment or changing a path MUST NOT extend
+          an existing deadline for that work.</t>
+        <t>At send or assembly commit, discard work at or beyond its
+          applicable deadline. An expired queue entry does not by itself
+          expire a separately retained repair entry. An earlier known
+          usefulness deadline bounds both. A relay MUST NOT wait for a
+          repair window to close before forwarding an eligible primary.
+          Version 0 carries no per-reader delay request or end-to-end
+          deadline. An RTP timestamp alone cannot establish packet age.</t>
+        <t>Independently, Declare.retransmittable grants permission for
+          hop repair. A nonzero RTX mapping and the checks in
+          <xref target="repair"/> are also required. A longer budget
+          cannot enable a forbidden repair. Permission cannot extend
+          a deadline or guarantee recovery. A final loss can go undetected.</t>
+        <t>For PT 98, <xref target="message-unit"/> defines completeness
+          before a client mapping that could conceal a gap. Packet-only
+          clients need no message API. Application ordering, retention,
+          replay and interpretation are outside this protocol.</t>
       </section>
     </section>
     <section anchor="standards">
@@ -1207,7 +1176,7 @@ offset   size   purpose
           imports, parent changes, withdrawals and reappearance. Apply the same retained-evidence
           check to this flag. A change requires a new P. The flag grants
           permission for hop repair. It neither requests repair nor identifies
-          a delivery mode. It cannot affect selection, primary forwarding,
+          an application policy. It cannot affect selection, primary forwarding,
           duplicate suppression, congestion feedback or permitted picture requests.</t>
         <t>Export one Declare with present true per P to each eligible child while a valid
           declaration is available. Assign a strictly increasing nonzero 64-bit
@@ -1383,7 +1352,7 @@ offset   size   purpose
             <tr>
               <td>Receiving endpoint, change path</td>
               <td>Unverifiable partial units and obsolete path work</td>
-              <td>Continuing history, Latest snapshot, valid media state, original delivery deadlines and verifiable assembly</td>
+              <td>Continuing admission history, valid media state, original deadlines and verifiable assembly</td>
             </tr>
             <tr>
               <td>Receiving edge, suspend a viewer</td>
@@ -2884,11 +2853,11 @@ withdraw  0000000432020801</artwork>
               Signal continuity loss before starting over.</td>
             <td>Define the client delivery boundary, cancellation and resume
               evidence. Without it, scope the guarantee to edge admission.</td></tr>
-          <tr><td>Data service</td>
-            <td>Events have no implicit replay. Latest is scoped to the continuing
-            receiver under <xref target="data-service"/>.</td>
-            <td>Qualify message bounds, order, empty values, quiet joins, final loss
-            and history cutoffs. Decline unsupported modes.</td></tr>
+          <tr><td>Packet delivery</td>
+            <td>Apply <xref target="data-service"/> to all payloads.
+              Enforce local deadlines independently of repair permission.</td>
+            <td>Vary delay and repair eligibility independently. Verify
+              expiry, bounded memory and admission across route changes.</td></tr>
           <tr><td>Client adapters</td>
             <td>Enforce protected public size and negotiated compatibility.
               Preserve verified source time for related tracks.</td>
@@ -3862,20 +3831,21 @@ R       A=30 E=10         RE then RAE</artwork>
           forced history loss, cancellation, independent matches and preservation of state
           across transit rerouting. Inventory client-facing duplicate checks separately
           from router admission.</t>
-        <t>Give three independent consumers of P the same complete message
-          10, a partial message 11 and complete independent message 12.
-          Admit enough capacity for all three. While ordered delivery waits
-          for 11, immediate delivery can emit 12 and Latest can install 12.
-          Repair 11 before the ordered deadline. The ordered consumer can
-          now deliver 11 then 12. Latest stays at 12. Repeat with the repair
-          after expiry. The ordered consumer skips 11 and cannot reopen the gap.</t>
-        <t>Keep aggregate Demand unchanged and join a fresh receiver after a value.
-        It starts empty. An overlapping handle on the earlier context sees its
-        cached bytes with no repeated dispatch. Lose the final update and every
-        repair. The prior snapshot remains. Accept a newer empty value, then
-        deliver an older repair and a duplicate. Neither changes the snapshot.
-        Revoke access while output is pending. Replace P under the same name
-        and verify that no value crosses the lifetime boundary.</t>
+        <t>Repeat with audio, video and PT 98. Use valid primaries and
+          loss reports for each profile. With all other checks satisfied,
+          vary the local budget while keeping the grant fixed. Schedule
+          eligible work just before, exactly at and just after its deadline.
+          Only the first case permits a send. Requeue before expiry and
+          verify the original cutoff. A longer repair window must not
+          delay an eligible primary.</t>
+        <t>With time remaining, test a false grant and zero RTX mapping,
+          a true grant and zero mapping, then a true grant and active
+          mapping. Only the last case permits RTX. Reject a false grant
+          with a nonzero mapping. Compare primary forwarding and feedback
+          under identical link conditions before any repair is sent.
+          A quiet join generates no replay. Distinguish silence from
+          one marked, DD-free empty PT 98 packet. Lose the final packet
+          and all repair attempts. No receipt can be inferred.</t>
         <t>At B = 1232 a first DD of 17 octets leaves 1170 repairable
         payload octets. A later DD of 4 octets leaves 1182. For a
         2352-octet message these two packets suffice. One more octet
@@ -3892,7 +3862,7 @@ R       A=30 E=10         RE then RAE</artwork>
         and check one RTX per primary. Repeat with a wrap from 65535 to 65536, a lost first and only
         packet, no report, late feedback, an expired cache entry,
         retired bindings and simultaneous quiet branches. Check the aggregate
-        budget. Repeat with disabled repair. Changing only the endpoint
+        budget. Repeat with disabled repair. Changing only the application
         policy with fixed wire inputs MUST leave relay output unchanged.</t>
         <t>Queue a NACK repair and arm an idle pass. Replace the parent
           while retaining the child binding, then run both old callbacks
@@ -5249,7 +5219,7 @@ current.first_N - previous.first_N &lt;= 65535
           </tr>
           <tr>
             <td>DATA01 DATA02 DATA03 DATA04</td>
-            <td>Live events and receiver-local values</td>
+            <td>Unified packet delivery and application boundaries</td>
             <td>
               <xref target="data-service"/>
             </td>
@@ -5379,7 +5349,7 @@ current.first_N - previous.first_N &lt;= 65535
         service requirements whose detailed acceptance criteria still need confirmation.
         N27 establishes history-independent forwarding correctness as the fundamental relay
         requirement. The remaining N entries record established constraints and engineering principles.</t>
-      <t>Application ownership, room scope, ordinary presence data, the event and Latest distinction, access isolation and deployment independence are established outcomes. APP04, SDK01 through SDK05, DATA03 and DATA04, AUTH02 through AUTH04, CLIENT01 and CLIENT02, ADAPT01 and ADAPT02, and OPS02 are directions. SDK06, ADAPT03 and OPS04 are proposals. OPS03 is a goal. See <xref target="questions"/> for decisions still outstanding.</t>
+      <t>Application ownership, room scope, ordinary presence data, unified packet delivery, access isolation and deployment independence are established outcomes. APP04, SDK01 through SDK05, DATA03 and DATA04, AUTH02 through AUTH04, CLIENT01 and CLIENT02, ADAPT01 and ADAPT02, and OPS02 are directions. SDK06, ADAPT03 and OPS04 are proposals. OPS03 is a goal. See <xref target="questions"/> for decisions still outstanding.</t>
     </section>
     <section anchor="requirements-doc">
       <name>PulseBeam system requirements</name>
@@ -5454,7 +5424,7 @@ current.first_N - previous.first_N &lt;= 65535
             <dt anchor="req-app02">APP02 / Agreed</dt>
             <dd>Rooms are namespaces. Each publication belongs to one room at the application boundary. An authorized client can subscribe across rooms without joining another session. Reading from a room grants no right to publish there.</dd>
             <dt anchor="req-app03">APP03 / Agreed</dt>
-            <dd>Applications can express presence and metadata through ordinary latest-value data. They choose the schema, update rules and meaning of absence or staleness. PulseBeam requires no automatic presence publication, special permission or presence registry.</dd>
+            <dd>Applications can express presence and metadata through ordinary data publications. They choose the schema, update rules and meaning of absence or staleness. PulseBeam requires no automatic presence publication, special permission or presence registry.</dd>
             <dt anchor="req-app04">APP04 / Direction</dt>
             <dd>Applications can address resources by project, room, participant and publication. Preserve distinct publications under the same key. Applications choose how to present or arbitrate equivalent sources.</dd>
           </dl>
@@ -5481,19 +5451,17 @@ current.first_N - previous.first_N &lt;= 65535
             <strong>Open.</strong> Whether subscribers can send application-defined feedback independently of transport reports. Native language and platform coverage, exact public API, subscription-to-receiver sharing, self-delivery, callback ordering, cancellation races and continuity across reconnection. A transit reroute alone leaves the client subscription intact (F25).</t>
         </section>
         <section anchor="req-data-delivery">
-          <name>Data delivery</name>
+          <name>Application data on the common packet path</name>
           <dl newline="true">
             <dt anchor="req-data01">DATA01 / Agreed</dt>
-            <dd>Distinguish events from a receiver-local snapshot. Events never initialize that snapshot. Applications own payload interpretation.</dd>
+            <dd>Applications own payload interpretation. Routers use the same delivery rules for audio, video and data.</dd>
             <dt anchor="req-data02">DATA02 / Agreed</dt>
-            <dd>Latest exposes only the newest complete independent value observed in source order by a continuing authorized receiver. A fresh quiet join may remain empty indefinitely. A lost update need never be recovered.</dd>
+            <dd>Revision 01 removes the revision 00 convergence requirement. A quiet publication need not produce traffic on join. The fabric supplies no retained application value or replay.</dd>
             <dt anchor="req-data03">DATA03 / Direction</dt>
-            <dd>Expose the latest value per publication. A late older update cannot displace a newer one. A new publication under the same key cannot inherit the old value. The application decides freshness. Reception alone does not establish when a value was produced.</dd>
+            <dd>Control latency with bounded local work under <xref target="data-service"/>. Network arrival alone cannot establish production time.</dd>
             <dt anchor="req-data04">DATA04 / Direction</dt>
-            <dd>Support loss-tolerant events and events for which recovery is worth attempting. Preserve the best-effort, at-most-once objective in <xref target="req-correctness-guarantees"/>. A link report cannot promise that a client application processed an event.</dd>
+            <dd>Permit bounded repair independently of payload type and delay budget. A link report cannot prove application receipt. Preserve the best-effort, at-most-once scope in <xref target="req-correctness-guarantees"/>.</dd>
           </dl>
-          <t>
-            <strong>Revision 01 decision.</strong> Receiver-local observation replaces revision 00 convergence. A quiet source supplies no evidence of its last value to a new receiver. Guaranteed convergence would require a separate state service. Endpoint profiles define mode names, defaults, message bounds and gap reporting.</t>
         </section>
         <section anchor="req-endpoint-and-access-control">
           <name>Endpoint and access control</name>
@@ -5534,7 +5502,7 @@ current.first_N - previous.first_N &lt;= 65535
             <dt>Audio and video adapters / Direction</dt>
             <dd>Preserve timing and source structure. Distinguish one scalable input from independent encodings. Expose available quality choices without assuming every input can be filtered or switched safely.</dd>
             <dt>Data adapter / Direction</dt>
-            <dd>Preserve message boundaries, publication identity and the selected delivery semantics. Never expose partial data as a complete application message.</dd>
+            <dd>Preserve message boundaries, publication identity and verified source positions. Never expose partial data as a complete application message.</dd>
             <dt>All client adapters / Agreed</dt>
             <dd>Enforce modern client protection and reject legacy-only clients independently of relay protection. Carry optional dependency information for any supported content type where available.</dd>
           </dl>
@@ -5621,7 +5589,7 @@ current.first_N - previous.first_N &lt;= 65535
               <strong>F18</strong> - Keep individual client preferences, codec state and presentation decisions outside transit. <xref target="req-common-client-and-edge-responsibilities"/> identifies the client and edge responsibilities.</li>
             <li>
               <strong>F15, F17</strong> - A relay can decide selection from an individual packet and current downstream requests, even on the first packet after rerouting. It may read canonical metadata. Filtering must require no prior media packet, codec inspection, complete dependency template, refresh request or wait for a keyframe.</li>
-            <li><strong>Repair permission.</strong> Apply <xref target="repair"/> independently per hop. A repair grant permits but does not require a mapping. With identical grant, mapping and other fabric inputs, two application modes yield identical relay behavior.</li>
+            <li><strong>Repair permission.</strong> Apply <xref target="repair"/> independently per hop. A repair grant permits but does not require a mapping. With identical grant, mapping and other fabric inputs, application policy changes leave relay behavior unchanged.</li>
             <li>
               <strong>F16</strong> - Pruning is an efficiency optimization. Preserve necessary dependencies. Uncertainty permits conservative extra traffic to authorized receivers. Demonstrate effective pruning for low-resolution WAN demand and high fanout.</li>
           </ul>
@@ -6051,8 +6019,8 @@ current.first_N - previous.first_N &lt;= 65535
             <dd>On one connection subscribe to an allowed remote namespace and try to publish there without permission. Match permitted and restricted publications with one wildcard, including a new arrival. Verify only permitted operations and visibility.</dd>
             <dt>Shared receivers / SDK03-05, F01, F07</dt>
             <dd>Match two same-key publications with exact and wildcard requests. Cancel one request during reconnect. Check identities, surviving intent and absence of stale demand. Repeat with imperative and declarative clients.</dd>
-            <dt>Quiet publisher / APP03, DATA01-03</dt>
-            <dd>Join a quiet publication with unchanged upstream demand. Distinguish an absent value from a received empty value. Lose a final update and its repair. Preserve the earlier observation. Reject older completions after a newer value and clear access on revocation. Repeat with events and check that joining does not replay them.</dd>
+            <dt>Quiet publisher / APP03, DATA01-04</dt>
+            <dd>Join a quiet publication without changing aggregate demand. Check that no synthetic traffic appears. Send an empty PT 98 unit and verify its boundaries. Expire a later repair and verify that neither the deadline nor the publication identity changes on rerouting.</dd>
             <dt>Identity and renewal / AUTH01-03</dt>
             <dd>Try a second connection under the same identity. Apply the declared admission policy. Renew or close one connection and check that no unrelated grants or resources transfer.</dd>
             <dt>Mixed clients / CLIENT01-02, ADAPT01-03</dt>
