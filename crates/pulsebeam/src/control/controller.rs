@@ -1798,19 +1798,10 @@ impl ControllerActor {
         let accepted = self
             .native_resource_lease(request.connection_id)
             .ok_or(ControllerError::GrantGone)?;
-        if request.principal.project_id() != accepted.authority.project_id
-            || request.principal.participant_id() != &accepted.authority.participant_id
-        {
-            return Err(ControllerError::AuthorizationRejected);
-        }
-        let authorization = request
+        request
             .principal
             .authorize_existing(&accepted.authority)
-            .map_err(|_| ControllerError::AuthorizationRejected)?;
-        if !accepted.matches_identity(&authorization) {
-            return Err(ControllerError::AuthorizationRejected);
-        }
-        Ok(authorization)
+            .map_err(|_| ControllerError::AuthorizationRejected)
     }
 
     fn begin_native_delete(
@@ -1921,10 +1912,6 @@ impl ControllerActor {
         let connection_id = request.connection_id;
         let mut lease = AuthorizationLease::from_verified(verified, wall_now, runtime_now)
             .map_err(|_| ControllerError::AuthorizationExpired)?;
-        lease.revision = previous
-            .revision()
-            .checked_add(1)
-            .ok_or(ControllerError::ServiceUnavailable)?;
         let changed = (lease.authority != previous.authority)
             .then_some((lease.authority.project_id, lease.authority.token_id));
         let previous_deadline = previous.deadline();
@@ -3995,7 +3982,7 @@ mod replacement_tests {
                     participant,
                     claim: connection_id(u8::try_from(index + 1).unwrap()),
                     authorization: AuthorizationLease::from_verified(
-                        principals[index].clone().authorize_room(room_id).unwrap(),
+                        principals[index].clone().into_authorization(Some(room_id)),
                         wall,
                         Instant::now(),
                     )
@@ -5922,7 +5909,7 @@ mod replacement_tests {
                 (room, connection),
                 (RoomId::new("other-room").unwrap(), other_connection),
             ] {
-                let authorized = principal.clone().authorize_room(room).unwrap();
+                let authorized = principal.clone().into_authorization(Some(room));
                 let runtime_now = pulsebeam_runtime::time::Instant::now();
                 let lease =
                     AuthorizationLease::from_verified(authorized, now, runtime_now).unwrap();
@@ -5955,7 +5942,7 @@ mod replacement_tests {
             }
             let _endpoint = native_endpoint(&mut actor, connection, participant, room);
             let mut finish = |token: &str| {
-                let verified = authenticate(token).authorize_room(room).unwrap();
+                let verified = authenticate(token).into_authorization(Some(room));
                 let _ = actor.replace_authorization(
                     ReplaceAuthorization {
                         authorization: verified,
@@ -5969,7 +5956,7 @@ mod replacement_tests {
             finish(&rejected.token);
             finish(&renewed.token);
             finish(&renewed.token);
-            let verified = authenticate(&renewed.token).authorize_room(room).unwrap();
+            let verified = authenticate(&renewed.token).into_authorization(Some(room));
             actor
                 .replace_authorization(
                     ReplaceAuthorization {
@@ -6187,21 +6174,6 @@ mod replacement_tests {
             actor.replace_authorization(expired, now, pulsebeam_runtime::time::Instant::now()),
             Err(ControllerError::AuthorizationExpired)
         ));
-        let mut exhausted = current.clone();
-        exhausted.revision = u64::MAX;
-        actor
-            .core
-            .registry
-            .update_authorization(&participant_id, connection, exhausted);
-        assert!(matches!(
-            replace(&mut actor, narrowed.clone(), u64::MAX),
-            Err(ControllerError::ServiceUnavailable)
-        ));
-        assert!(endpoint.grant_update().is_none());
-        actor
-            .core
-            .registry
-            .update_authorization(&participant_id, connection, current.clone());
         let mut stale = request();
         stale.connection_id = connection_id(2);
         assert!(matches!(

@@ -1,6 +1,6 @@
 //! Authentication keys and the shared public key registry.
 
-use crate::identity::{ApiKeyId, ParticipantId, ProjectId, RoomId};
+use crate::identity::{ApiKeyId, ParticipantId, ProjectId};
 use data_encoding::BASE64URL_NOPAD;
 use ed25519_dalek::{Signature, VerifyingKey};
 pub use pulsebeam_auth::api_key::{ApiKey, ApiKeyError};
@@ -48,11 +48,8 @@ mod projection;
 pub use projection::{AuthorizationExpiry, GrantRequest, VerifiedAuthorization, VerifiedPrincipal};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
-pub enum RoomAuthorizationError {
-    #[error("authorization does not permit the selected room")]
-    Denied,
-}
+#[error("credential does not match the connection principal")]
+pub struct PrincipalMismatch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -100,18 +97,6 @@ fn decode_json<T: serde::de::DeserializeOwned>(segment: &str) -> Result<T, Token
             TokenError::Malformed
         }
     })
-}
-
-pub fn verify_participant_token(
-    registry: &KeyRegistry,
-    token: &str,
-    room: RoomId,
-    now: u64,
-) -> Result<VerifiedAuthorization, TokenError> {
-    let principal = authenticate_participant_token(registry, token, now)?;
-    principal
-        .authorize_room(room)
-        .map_err(|_| TokenError::Invalid)
 }
 
 /// Verify the current credential profile without materializing a room incarnation.
@@ -273,14 +258,7 @@ mod tests {
 
     use super::*;
 
-    fn verify_participant_token(
-        registry: &KeyRegistry,
-        token: &str,
-        now: u64,
-    ) -> Result<VerifiedAuthorization, TokenError> {
-        super::verify_participant_token(registry, token, RoomId::new("general").unwrap(), now)
-    }
-
+    use crate::identity::RoomId;
     fn development_registry() -> KeyRegistry {
         KeyRegistry::new(
             *DEVELOPMENT_PROJECT_ID,
@@ -351,7 +329,7 @@ mod tests {
                 DEVELOPMENT_PROJECT_ID.as_str()
             );
             let token = signed_token(&header, &claims, &DEVELOPMENT_API_SIGNING_KEY);
-            verify_participant_token(&registry, &token, 1000)
+            authenticate_participant_token(&registry, &token, 1000)
         };
         assert_eq!(
             verify(&format!(r#", "jti":"{VALID}""#))
@@ -441,7 +419,7 @@ mod tests {
         ] {
             let registry = KeyRegistry::new(project, registry_keys(keys)).unwrap();
             for (token, accepted) in [&old, &new].into_iter().zip(accepted) {
-                let result = verify_participant_token(&registry, token, 1000);
+                let result = authenticate_participant_token(&registry, token, 1000);
                 if accepted {
                     assert_eq!(result.unwrap().project_id, project);
                 } else {
@@ -500,28 +478,19 @@ mod tests {
         );
         let token = profile_token("", "");
         let token = token.as_str();
-        let authorization =
-            verify_participant_token(&development_registry(), token, 1_999).unwrap();
+        let principal =
+            authenticate_participant_token(&development_registry(), token, 1_999).unwrap();
+        let authorization = principal.clone().into_authorization(Some(room));
         assert_eq!(authorization.project_id, *DEVELOPMENT_PROJECT_ID);
         assert_eq!(authorization.room_id, Some(room));
         assert_eq!(authorization.participant_id, participant);
         assert_eq!(authorization.expiry.unix_seconds(), 2_000);
         assert!(!format!("{authorization:?}").contains(token));
 
-        let principal =
-            authenticate_participant_token(&development_registry(), token, 1_999).unwrap();
         assert_eq!(principal.project_id(), authorization.project_id);
         assert_eq!(principal.participant_id(), &participant);
         assert_eq!(principal.expiry(), authorization.expiry);
         assert!(!format!("{principal:?}").contains(token));
-        assert_eq!(
-            principal.clone().authorize_room(room).unwrap(),
-            authorization
-        );
-        assert_eq!(
-            principal.authorize_room(RoomId::new("other").unwrap()),
-            Err(RoomAuthorizationError::Denied)
-        );
         assert_eq!(
             authenticate_participant_token(&development_registry(), token, 2_000),
             Err(TokenError::Expired)
@@ -543,7 +512,7 @@ mod tests {
         let padded_header = format!("{}{header}", " ".repeat(header_bytes - header.len()));
         let at_limit = signed_token(&padded_header, &claims, &DEVELOPMENT_API_SIGNING_KEY);
         assert_eq!(at_limit.len(), 8192);
-        assert!(verify_participant_token(&development_registry(), &at_limit, 1_000).is_ok());
+        assert!(authenticate_participant_token(&development_registry(), &at_limit, 1_000).is_ok());
         let oversized = signed_token(
             &format!(" {padded_header}"),
             &claims,
@@ -551,7 +520,7 @@ mod tests {
         );
         assert!(oversized.len() > 8192);
         assert_eq!(
-            verify_participant_token(&development_registry(), &oversized, 1_000),
+            authenticate_participant_token(&development_registry(), &oversized, 1_000),
             Err(TokenError::Malformed)
         );
     }
@@ -589,7 +558,7 @@ mod tests {
                 &DEVELOPMENT_API_SIGNING_KEY,
             ),
         ] {
-            assert!(verify_participant_token(&registry, token, 1_000).is_err());
+            assert!(authenticate_participant_token(&registry, token, 1_000).is_err());
         }
     }
 
@@ -697,7 +666,7 @@ mod tests {
             ),
         ];
         for token in cases {
-            assert!(verify_participant_token(&registry, &token, 1_000).is_err());
+            assert!(authenticate_participant_token(&registry, &token, 1_000).is_err());
         }
 
         let valid = profile_token("", "");
@@ -711,7 +680,7 @@ mod tests {
             BASE64URL_NOPAD.encode(&signature)
         );
         assert_eq!(
-            verify_participant_token(&registry, &tampered, 1_000),
+            authenticate_participant_token(&registry, &tampered, 1_000),
             Err(TokenError::Invalid)
         );
     }
@@ -730,12 +699,12 @@ mod tests {
             &DEVELOPMENT_API_SIGNING_KEY,
         );
         let authorization =
-            verify_participant_token(&development_registry(), &token, 1_000).unwrap();
+            authenticate_participant_token(&development_registry(), &token, 1_000).unwrap();
         assert_eq!(authorization.project_id, *DEVELOPMENT_PROJECT_ID);
     }
 
     #[test]
-    fn selected_room_and_existing_resource_have_distinct_grant_checks() {
+    fn renewal_preserves_default_address_but_replaces_grants() {
         let header = format!(
             "{{\"alg\":\"EdDSA\",\"kid\":\"{}\",\"typ\":\"pb+jwt\"}}",
             DEVELOPMENT_API_KEY_ID.as_str()
@@ -754,22 +723,10 @@ mod tests {
         let credential = token(r#"[{"rooms":["Team_Main"],"allow":["join"]}]"#, 2000);
         let principal = authenticate_participant_token(&registry, &credential, 1000).unwrap();
         let room = RoomId::new("Team_Main").unwrap();
-        let accepted = principal.clone().authorize_room(room).unwrap();
-        for denied in ["team", "team_main", "elsewhere"] {
-            assert_eq!(
-                principal
-                    .clone()
-                    .authorize_room(RoomId::new(denied).unwrap()),
-                Err(RoomAuthorizationError::Denied)
-            );
-        }
+        let accepted = principal.clone().into_authorization(Some(room));
         let credential = token("[]", 3000);
         let revoked = authenticate_participant_token(&registry, &credential, 1000).unwrap();
-        assert_eq!(
-            revoked.clone().authorize_room(room),
-            Err(RoomAuthorizationError::Denied)
-        );
-        let unjoined = revoked.clone().authorize_presence(None).unwrap();
+        let unjoined = revoked.clone().into_authorization(None);
         assert!(unjoined.room_id.is_none());
         assert_eq!(unjoined.participant_id, accepted.participant_id);
         let unjoined_renewal = principal.authorize_existing(&unjoined).unwrap();
@@ -782,10 +739,7 @@ mod tests {
         assert_eq!(replacement.expiry.unix_seconds(), 3000);
         let mut other = accepted;
         other.participant_id = ParticipantId::new("other").unwrap();
-        assert_eq!(
-            revoked.authorize_existing(&other),
-            Err(RoomAuthorizationError::Denied)
-        );
+        assert_eq!(revoked.authorize_existing(&other), Err(PrincipalMismatch));
     }
 
     #[test]
@@ -842,13 +796,13 @@ mod tests {
     fn jwt_expiry_is_strictly_later_than_admission() {
         let token = profile_token("", "");
         let registry = development_registry();
-        assert!(verify_participant_token(&registry, &token, 1_999).is_ok());
+        assert!(authenticate_participant_token(&registry, &token, 1_999).is_ok());
         assert_eq!(
-            verify_participant_token(&registry, &token, 2_000),
+            authenticate_participant_token(&registry, &token, 2_000),
             Err(TokenError::Expired)
         );
         assert_eq!(
-            verify_participant_token(&registry, &token, 2_001),
+            authenticate_participant_token(&registry, &token, 2_001),
             Err(TokenError::Expired)
         );
     }

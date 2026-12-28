@@ -1,9 +1,17 @@
 //! Preflight checks for declared operations. Only an owner can issue a binding.
 use crate::{Address, SubscriptionSelector, grant_kind};
 use pulsebeam_core::{
-    auth::grants::{Action, GrantSet},
+    auth::{
+        VerifiedAuthorization,
+        grants::{Action, GrantSet},
+    },
     identity::{ProjectId, RoomId, TrackId, TrackKind},
 };
+
+pub fn may_publish(authority: &VerifiedAuthorization, address: Address) -> bool {
+    address.participant == authority.participant_id
+        && address.permitted(&authority.grants, Action::Publish)
+}
 
 pub enum Operation {
     Publish { kind: TrackKind, track: TrackId },

@@ -193,7 +193,7 @@ mod tests {
     use clap::Parser;
     use pulsebeam_core::auth::{
         DEVELOPMENT_API_KEY_ID, DEVELOPMENT_API_PUBLIC_KEY, DEVELOPMENT_PROJECT_ID,
-        KeyRegistryEntry, verify_participant_token,
+        KeyRegistryEntry, authenticate_participant_token,
     };
 
     fn development_registry() -> KeyRegistry {
@@ -225,13 +225,11 @@ mod tests {
         };
         let token = development_token_at(config, 1_000).unwrap();
         let registry = development_registry();
-        let verified =
-            verify_participant_token(&registry, &token, RoomId::new("general").unwrap(), 1_999)
-                .unwrap();
-        assert_eq!(verified.participant_id.as_str(), "alice");
-        assert_eq!(verified.expiry.unix_seconds(), 2_000);
+        let verified = authenticate_participant_token(&registry, &token, 1_999).unwrap();
+        assert_eq!(verified.participant_id().as_str(), "alice");
+        assert_eq!(verified.expiry().unix_seconds(), 2_000);
         assert_eq!(
-            serde_json::to_value(verified.grants).unwrap(),
+            serde_json::to_value(verified.grants()).unwrap(),
             serde_json::json!([
                 {"rooms":["general"],"allow":["join","publish","discover","subscribe"]}
             ])

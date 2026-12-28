@@ -22,12 +22,12 @@ ASSERTIONS = (
     "scoped grants are not discarded",
 )
 COVERS = (
-    "fresh join denied",
+    "default without join",
     "existing identity denied",
     "renewal removes join",
-    "roomless presence",
-    "bound non-join allowed",
-    "room binding decisive",
+    "no default room",
+    "default room operation allowed",
+    "authorized non-default room",
     "expiry boundary decisive",
 )
 FLAGS = ("--exact", "-Z", "unstable-options")

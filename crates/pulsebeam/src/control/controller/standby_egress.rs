@@ -3,7 +3,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use pulsebeam_core::auth::grants::Action;
 use pulsebeam_link::{LinkTime, PeerControl};
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
@@ -194,14 +193,13 @@ impl ControllerActor {
             .meta()
             .track_id
             .ok_or(ControllerError::SourceUnavailable)?;
-        let kind = pulsebeam_app::grant_kind(track.kind());
-        if !authorization.grants.allows(
-            Action::Publish,
-            room.as_str(),
-            None,
-            Some(kind),
-            Some(label.as_str()),
-        ) {
+        let address = pulsebeam_app::Address {
+            room,
+            participant: requester.participant,
+            kind: track.kind(),
+            track: label,
+        };
+        if !pulsebeam_app::policy::may_publish(&authorization, address) {
             return Err(ControllerError::AuthorizationRejected);
         }
         let issuer = trust.issuer();
@@ -213,12 +211,7 @@ impl ControllerActor {
             .ok_or(ControllerError::GrantGone)?;
         let lease = &meta.authorization;
         if lease.is_expired_at(wall_now)
-            || !lease
-                .permissions()
-                .permits(pulsebeam_app::policy::Operation::Publish {
-                    kind: track.kind(),
-                    track: label,
-                })
+            || !pulsebeam_app::policy::may_publish(&lease.authority, address)
         {
             return Err(ControllerError::AuthorizationRejected);
         }

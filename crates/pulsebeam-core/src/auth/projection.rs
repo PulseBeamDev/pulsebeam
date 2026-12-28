@@ -1,4 +1,4 @@
-use super::{RoomAuthorizationError, TokenId, grants};
+use super::{PrincipalMismatch, TokenId, grants};
 use crate::identity::{ParticipantId, ProjectId, RoomId};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedPrincipal {
@@ -30,34 +30,13 @@ impl VerifiedPrincipal {
         &self.grants
     }
 
-    pub fn authorize_room(
-        self,
-        room: RoomId,
-    ) -> Result<VerifiedAuthorization, RoomAuthorizationError> {
-        self.authorize_presence(Some(room))
-    }
-
-    pub fn authorize_presence(
-        self,
-        room: Option<RoomId>,
-    ) -> Result<VerifiedAuthorization, RoomAuthorizationError> {
-        if room.as_ref().is_some_and(|room| {
-            !self
-                .grants
-                .allows(grants::Action::Join, room.as_str(), None, None, None)
-        }) {
-            return Err(RoomAuthorizationError::Denied);
-        }
-        Ok(self.into_authorization(room))
-    }
-
     pub fn authorize_existing(
         self,
         accepted: &VerifiedAuthorization,
-    ) -> Result<VerifiedAuthorization, RoomAuthorizationError> {
+    ) -> Result<VerifiedAuthorization, PrincipalMismatch> {
         if self.project_id != accepted.project_id || self.participant_id != accepted.participant_id
         {
-            return Err(RoomAuthorizationError::Denied);
+            return Err(PrincipalMismatch);
         }
         Ok(self.into_authorization(accepted.room_id))
     }
@@ -117,19 +96,14 @@ pub struct GrantRequest<'a> {
 }
 
 impl VerifiedAuthorization {
-    /// Test a resolved operation against this projection's project, subject,
-    /// optional room binding, expiry, and grants. A roomless projection tests
-    /// the credential's room patterns, without implying room admission.
+    /// A default publishing address neither admits nor restricts an operation.
+    /// Evaluate the exact project, subject, expiry and requested room.
     ///
     /// This predicate does not authenticate a credential or check other
     /// point-of-use requirements such as resource ownership and budgets.
     pub fn allows_scoped(&self, request: &GrantRequest<'_>, now: u64) -> bool {
         self.project_id == request.project_id
             && self.participant_id == *request.subject
-            && self
-                .room_id
-                .as_ref()
-                .is_none_or(|room| room == request.room)
             && !self.expiry.is_expired_at(now)
             && self.grants.allows(
                 request.action,

@@ -2,6 +2,7 @@
 use super::{
     Address, SubscriptionSelector,
     interest::{Interest, Pattern, TrackRefusal},
+    policy::may_publish,
 };
 use pulsebeam_core::{
     auth::{VerifiedAuthorization, grants::Action},
@@ -22,11 +23,6 @@ pub enum Refusal {
     Stale,
     Exhausted,
     Revoked,
-}
-
-fn may_publish(authority: &VerifiedAuthorization, address: Address) -> bool {
-    address.participant == authority.participant_id
-        && address.permitted(&authority.grants, Action::Publish)
 }
 
 /// A receiver is an independent negotiated consumer, not a subscription handle.
@@ -365,6 +361,23 @@ impl Drop for Owner {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+#[test]
+fn exhausted_revision_preserves_the_current_authority() {
+    let connection = ConnectionId::new();
+    let authority = crate::tests::credential(ProjectId::new(), vec![Action::Publish], 10);
+    let mut owner = Owner::bind(connection, authority.clone(), 1).unwrap();
+    owner.revision = u64::MAX;
+    let guard = owner.admission(1).unwrap();
+    let next = crate::tests::credential(authority.project_id, vec![Action::Subscribe], 20);
+    assert_eq!(
+        owner.renew(connection, u64::MAX, next, 2),
+        Err(Refusal::Exhausted)
+    );
+    assert_eq!(owner.authority(), &authority);
+    assert!(guard.current(2));
+    assert!(!guard.current(10));
 }
 
 /// The view can be used across a worker handoff but cannot retain the watch.

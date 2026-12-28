@@ -76,25 +76,8 @@ pub(super) fn check_signed_projection(
         kind: None,
         label: None,
     };
-    let roomless = principal.clone().authorize_presence(None).unwrap();
-    let bound = principal.clone().authorize_room(selected_room);
-    assert_eq!(bound.is_ok(), signed_grant_allows(claims, &join), "{name}");
-    assert_eq!(
-        principal.clone().authorize_room(other_room).is_ok(),
-        signed_grant_allows(
-            claims,
-            &GrantRequest {
-                room: &other_room,
-                ..join
-            }
-        ),
-        "{name}: different room admission",
-    );
-    for (binding, authorization) in std::iter::once((None, roomless)).chain(
-        bound
-            .ok()
-            .map(|authorization| (Some(selected_room), authorization)),
-    ) {
+    for binding in [None, Some(selected_room), Some(other_room)] {
+        let authorization = principal.clone().into_authorization(binding);
         assert_eq!(authorization.project_id, project, "{name}");
         assert_eq!(authorization.participant_id, subject, "{name}");
         assert_eq!(authorization.room_id, binding, "{name}");
@@ -116,7 +99,6 @@ pub(super) fn check_signed_projection(
                 let check = |request: GrantRequest<'_>, now| {
                     let expected = request.project_id == project
                         && *request.subject == subject
-                        && binding.is_none_or(|bound| bound == *request.room)
                         && now < exp
                         && signed_grant_allows(claims, &request);
                     assert_eq!(

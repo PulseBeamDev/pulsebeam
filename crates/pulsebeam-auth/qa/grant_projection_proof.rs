@@ -92,9 +92,7 @@ use projection::{AuthorizationExpiry, GrantRequest, VerifiedAuthorization, Verif
 struct TokenId(u8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RoomAuthorizationError {
-    Denied,
-}
+struct PrincipalMismatch;
 
 #[derive(Clone, Copy, PartialEq, Eq, kani::Arbitrary)]
 enum Projection {
@@ -118,8 +116,8 @@ fn preserves_grant_scope() {
     let (prior_project, prior_subject, prior_token, prior_exp, prior_grants) = kani::any();
     let can_join = |room: RoomId| if room.0 { grants.join_b } else { grants.join_a };
     let (projected, binding, accepted) = match projection {
-        Projection::Fresh(room) => (principal.authorize_room(room), Some(room), can_join(room)),
-        Projection::Roomless => (principal.authorize_presence(None), None, true),
+        Projection::Fresh(room) => (Ok(principal.into_authorization(Some(room))), Some(room), true),
+        Projection::Roomless => (Ok(principal.into_authorization(None)), None, true),
         Projection::Existing(room_id) => (
             principal.authorize_existing(&VerifiedAuthorization {
                 project_id: prior_project,
@@ -135,8 +133,8 @@ fn preserves_grant_scope() {
     };
     assert!(projected.is_ok() == accepted, "projection acceptance");
     kani::cover!(
-        !accepted && matches!(projection, Projection::Fresh(_)),
-        "fresh join denied"
+        accepted && matches!(projection, Projection::Fresh(room) if !can_join(room)),
+        "default without join"
     );
     kani::cover!(
         !accepted && matches!(projection, Projection::Existing(_)),
@@ -158,7 +156,7 @@ fn preserves_grant_scope() {
         );
         kani::cover!(
             matches!(projection, Projection::Roomless),
-            "roomless presence"
+            "no default room"
         );
 
         let (query_project, subject, room, action, target, kind, label, now): (
@@ -192,9 +190,8 @@ fn preserves_grant_scope() {
             false
         };
         let within_identity = query_project == project_id && subject == participant_id;
-        let within_room = binding.is_none() || binding == Some(room);
         let live = now < exp;
-        let expected = within_identity && within_room && live && matching_grant;
+        let expected = within_identity && live && matching_grant;
         let query_time = if cfg!(grant_projection_wrong_scope) {
             now.saturating_sub(1)
         } else {
@@ -202,15 +199,15 @@ fn preserves_grant_scope() {
         };
         let actual = projected.allows_scoped(&request, query_time);
         kani::cover!(
-            expected && matches!(projection, Projection::Fresh(_)) && action != Action::Join,
-            "bound non-join allowed"
+            expected && matches!(projection, Projection::Fresh(r) if r==room) && action != Action::Join,
+            "default room operation allowed"
         );
         kani::cover!(
-            within_identity && !within_room && live && matching_grant,
-            "room binding decisive"
+            expected && action!=Action::Join && binding.is_some() && binding!=Some(room),
+            "authorized non-default room"
         );
         kani::cover!(
-            within_identity && within_room && now == exp && matching_grant,
+            within_identity && now == exp && matching_grant,
             "expiry boundary decisive"
         );
         assert!(!actual || expected, "scope does not widen");

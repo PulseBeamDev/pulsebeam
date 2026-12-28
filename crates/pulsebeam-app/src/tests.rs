@@ -5,7 +5,11 @@ use pulsebeam_core::{
     identity::ConnectionId,
 };
 
-fn credential(project: ProjectId, actions: Vec<Action>, end: u64) -> VerifiedAuthorization {
+pub(super) fn credential(
+    project: ProjectId,
+    actions: Vec<Action>,
+    end: u64,
+) -> VerifiedAuthorization {
     VerifiedAuthorization {
         project_id: project,
         participant_id: address().participant,

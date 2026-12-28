@@ -220,8 +220,8 @@ PROOFS = {
         "crates/pulsebeam-auth/qa/grant_projection_proof.rs", "crates/pulsebeam-core/src/auth/projection.rs"),
         (*KANI_FLAGS, *KANI_TARGET, "preserves_grant_scope"), KANI_TOOLS,
         ("projection acceptance", "projection preserves credential and binding", "scope does not widen",
-         "scoped grants are not discarded", "fresh join denied", "existing identity denied", "renewal removes join",
-         "roomless presence", "bound non-join allowed", "room binding decisive", "expiry boundary decisive")),
+         "scoped grants are not discarded", "default without join", "existing identity denied", "renewal removes join",
+         "no default room", "default room operation allowed", "authorized non-default room", "expiry boundary decisive")),
     "//crates/pulsebeam-clock:affine_time_proof": Proof("rational", tuple(
         f"crates/pulsebeam-clock/{path}" for path in (
             "qa/affine_time_proof.py", "src/domain/affine_time.vectors", "src/domain.rs",

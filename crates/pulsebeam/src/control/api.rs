@@ -277,9 +277,8 @@ fn verify_bearer(
     registry: &KeyRegistry,
     now: u64,
 ) -> Result<VerifiedAuthorization, ApiError> {
-    authenticate_bearer(headers, registry, now)?
-        .authorize_room(pulsebeam_core::identity::RoomId::new("general")?)
-        .map_err(|_| controller::ControllerError::AuthorizationRejected.into())
+    Ok(authenticate_bearer(headers, registry, now)?
+        .into_authorization(Some(pulsebeam_core::identity::RoomId::new("general")?)))
 }
 
 fn authenticate_bearer(
