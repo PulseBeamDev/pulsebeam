@@ -85,24 +85,8 @@ fn wire(payload: &[u8], is_repair: bool) -> Wire<'_> {
     }
 }
 
+type RtpIngress = super::RtpIngress<Instant>;
 impl RtpIngress {
-    // The str0m test sender emits probes on RTX, not on the primary SSRC.
-    pub(crate) fn primary_padding(&self, sequence: u64, arrival: Instant) -> MediaIngress<'static> {
-        let mut padding = wire(&[], false);
-        padding.header.sequence = u16::try_from(sequence & 0xffff).unwrap();
-        padding.header.ssrc = self.binding.primary_ssrc;
-        padding.header.payload_type = self.binding.codec.payload_type;
-        padding.extension_profile = None;
-        padding.padding = 4;
-        let (_, media) = self.normalize_test(padding, []).unwrap().unwrap();
-        MediaIngress {
-            arrival,
-            position: Position::AuthenticatedPrimary(sequence),
-            protected_bytes: None,
-            media,
-        }
-    }
-
     fn normalize_test<'a>(
         &self,
         wire: Wire<'a>,
@@ -242,7 +226,7 @@ fn dd_required_encoding_drops_missing_or_malformed_descriptors() {
                     value: &[9; 16],
                 },
             ],
-            bytes::Bytes::copy_from_slice(payload),
+            payload.to_vec().into(),
         )
         .unwrap();
         assert_eq!(portable.emission().accepts(&image), expected);
@@ -253,14 +237,14 @@ fn dd_required_encoding_drops_missing_or_malformed_descriptors() {
             quality: pulsebeam_clock::domain::Quality::Degraded,
         };
         for rate in [48_000, 90_000] {
-            let emission = crate::fabric::Emission::opaque(pulsebeam_proto::state::DataTrack {
+            let emission = crate::client::datagram::emission(pulsebeam_proto::state::DataTrack {
                 clock_rate: rate,
                 ..facts
             })
             .unwrap();
             let timing = pulsebeam_clock::deadline::PacketTiming::new(
                 3,
-                emission.capture_rate().unwrap(),
+                pulsebeam_clock::time::ClockRate::new(emission.clock_rate).unwrap(),
                 capture,
             )
             .unwrap();
@@ -302,7 +286,7 @@ fn dd_required_encoding_drops_missing_or_malformed_descriptors() {
 }
 
 fn check_optional_message_repair(ingress: &mut RtpIngress) {
-    let start = pulsebeam_runtime::time::Instant::now();
+    let start = std::time::Instant::now();
     for (ms, sequence, bytes, descriptor, marker) in [
         (0, 90, &[3][..], &[0x80, 0, 10, 0x80, 1, 0xfc, 0][..], false),
         (2, 92, &[5], &[0x40, 0, 10], true),
@@ -317,9 +301,9 @@ fn check_optional_message_repair(ingress: &mut RtpIngress) {
             .unwrap()
             .unwrap();
         assert_eq!(osn, sequence);
-        let now = start + Duration::from_millis(ms);
+        let now = start.checked_add(Duration::from_millis(ms)).unwrap();
         let input = MediaIngress {
-            arrival: now.into(),
+            arrival: now,
             position: if repair {
                 Position::LowSequence(osn)
             } else {
@@ -347,7 +331,7 @@ fn check_optional_message_repair(ingress: &mut RtpIngress) {
         );
         assert_eq!(
             packet.image.payload(),
-            &[u8::try_from(sequence - 87).unwrap()]
+            &[u8::try_from(sequence.checked_sub(87).unwrap()).unwrap()]
         );
     }
 }
@@ -617,7 +601,7 @@ fn av1_binding_uses_av1_wire_profile_or_rejects_unbounded_level() {
         .unwrap();
     let now = Instant::now();
     assert!(matches!(
-        ingress.identity.admit_with(now, now, Position::LowSequence(sequence), media.as_input(), |position, image| crate::fabric::Packet::local(image, position, now.into()).into(), |packet| &packet.image),
+        ingress.identity.admit_with(now, now, Position::LowSequence(sequence), media.as_input(), |position, image| Packet::local(image, position, now).into(), |packet| &packet.image),
         Ok(Admission::Media { packet, first: true, .. }) if packet.image.header().profile == Profile::Av1 && packet.image.payload() == b"opaque AV1"
     ));
 }
@@ -696,7 +680,7 @@ fn co_occurring_metadata_is_not_stripped_to_fit() {
             now,
             Position::LowSequence(sequence),
             media.as_input(),
-            |position, image| crate::fabric::Packet::local(image, position, now.into()).into(),
+            |position, image| Packet::local(image, position, now).into(),
             |packet| &packet.image,
         )
         .unwrap()
@@ -710,7 +694,7 @@ fn co_occurring_metadata_is_not_stripped_to_fit() {
 #[test]
 fn endpoint_identity_uses_one_original_across_retry_wrap_and_cutoff() {
     use pulsebeam_core::fabric::media_source::Admission;
-    use pulsebeam_runtime::time::{Duration, Instant as ArrivalTime};
+    use std::time::{Duration, Instant as ArrivalTime};
 
     let mut identity = MediaIdentity::new(
         Profile::H264,
@@ -725,7 +709,7 @@ fn endpoint_identity_uses_one_original_across_retry_wrap_and_cutoff() {
     let now = ArrivalTime::now();
     let input =
         |arrival: ArrivalTime, sequence, payload: &'static [u8], protected_bytes| MediaIngress {
-            arrival: arrival.into(),
+            arrival,
             position: Position::LowSequence(sequence),
             protected_bytes: NonZeroU16::new(protected_bytes),
             media: Normalized {

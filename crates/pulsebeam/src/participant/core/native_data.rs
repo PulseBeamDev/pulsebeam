@@ -654,15 +654,17 @@ impl Connection {
                 )
             })
             .unzip();
-        let Some(publisher) = crate::fabric::Emission::opaque(facts).and_then(|emission| {
-            actor.create_publisher(
-                emission,
-                None,
-                Some(pulsebeam_proto::data_endpoint::SCTP_PUBLISH_INITIAL_SEQUENCE),
-                binding.packet_budget(),
-                signal,
-            )
-        }) else {
+        let Some(publisher) =
+            pulsebeam_endpoint::client::datagram::emission(facts).and_then(|emission| {
+                actor.create_publisher(
+                    emission,
+                    None,
+                    Some(pulsebeam_proto::data_endpoint::SCTP_PUBLISH_INITIAL_SEQUENCE),
+                    binding.packet_budget(),
+                    signal,
+                )
+            })
+        else {
             self.fail_native_data(reference, ExecutionFailureKind::Capacity);
             return;
         };

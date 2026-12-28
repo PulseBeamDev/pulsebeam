@@ -532,6 +532,8 @@ pub mod canonical;
 pub mod cutoff;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod discovery;
+pub mod emission;
+pub mod local;
 pub mod media_source;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod selector;

@@ -90,20 +90,42 @@ pub enum DropReason {
     Admission(Rejected),
 }
 
-pub struct RtpIngress {
+use pulsebeam_core::fabric::local::SharedPacket;
+use pulsebeam_core::fabric::{
+    emission::{Emission, Rejection},
+    local::{LOCAL_POSITIONS, MAX_AGE, Packet},
+};
+
+impl From<Rejection> for DropReason {
+    fn from(reason: Rejection) -> Self {
+        match reason {
+            Rejection::MissingDependencyDescriptor => Self::MissingDependencyDescriptor,
+            Rejection::MissingCaptureTime => Self::MissingCaptureTime,
+            Rejection::ProjectionTooLarge => Self::ProjectionTooLarge,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RtpSourceEncoding {
+    pub primary: super::media::Ssrc,
+    pub rid: Option<super::media::Rid>,
+    pub payload_type: super::media::Pt,
+}
+
+pub struct RtpIngress<T> {
     binding: EndpointBinding,
     selected: ArrayVec<(u8, ExtensionKind), 8>,
     profile: Profile,
-    identity: MediaIdentity<crate::fabric::SharedPacket>,
+    identity: MediaIdentity<SharedPacket<T>>,
     requires_descriptor: bool,
-    pub(crate) datagram: bool,
+    pub datagram: bool,
     read_sps_height: bool,
     refreshable: bool,
-    emission: crate::fabric::Emission,
+    emission: Emission,
 }
 
-impl RtpIngress {
-    pub(crate) fn bind_local_endpoint(
+impl<T: Copy + Ord + From<Instant> + Into<Instant>> RtpIngress<T> {
+    pub fn bind_local_endpoint(
         profile: Profile,
         binding: pulsebeam_rtc::RtpReceiveBinding<'_>,
     ) -> Option<Self> {
@@ -132,7 +154,7 @@ impl RtpIngress {
         .ok()
     }
 
-    pub(crate) fn bind_opaque(
+    pub fn bind_opaque(
         binding: pulsebeam_rtc::RtpReceiveBinding<'_>,
         facts: pulsebeam_proto::state::DataTrack,
     ) -> Option<Self> {
@@ -141,7 +163,7 @@ impl RtpIngress {
         {
             return None;
         }
-        let emission = crate::fabric::Emission::opaque(facts)?;
+        let emission = super::datagram::emission(facts)?;
         let permitted: ArrayVec<_, 2> = [
             ExtensionKind::DependencyDescriptor,
             ExtensionKind::AbsoluteCaptureTime,
@@ -164,16 +186,15 @@ impl RtpIngress {
         ingress.binding.capture_clock_ssrc = Some(binding.primary_ssrc);
         ingress.refreshable = facts.refreshable;
         ingress.requires_descriptor = facts.require_descriptor;
-        ingress.datagram = super::publisher_clock::DatagramClock::applies(facts);
+        ingress.datagram = emission.admission_clock;
         ingress.emission = emission;
         Some(ingress)
     }
 
     /// Bind an encoding that must not deliver media without negotiated DD.
-    pub(crate) fn bind_dd_encoding(binding: pulsebeam_rtc::RtpReceiveBinding<'_>) -> Option<Self> {
+    pub fn bind_dd_encoding(binding: pulsebeam_rtc::RtpReceiveBinding<'_>) -> Option<Self> {
         let form = binding.extension_form();
-        let profile =
-            pulsebeam_endpoint::client::rtp::packet_profile(binding.primary_codec.profile?)?;
+        let profile = super::rtp::packet_profile(binding.primary_codec.profile?)?;
         if !profile.is_video() {
             return None;
         }
@@ -203,10 +224,10 @@ impl RtpIngress {
         true
     }
 
-    pub(crate) fn local_limits() -> Option<Limits> {
+    pub fn local_limits() -> Option<Limits> {
         Some(Limits {
-            positions: std::num::NonZeroU16::new(crate::fabric::LOCAL_POSITIONS)?,
-            max_age: crate::fabric::MAX_AGE,
+            positions: std::num::NonZeroU16::new(LOCAL_POSITIONS)?,
+            max_age: MAX_AGE,
             max_idle: std::time::Duration::from_secs(2),
         })
     }
@@ -214,7 +235,7 @@ impl RtpIngress {
     /// Bind an approved core-only whole source to RTC's negotiated facts. The
     /// owner chooses the profile and allowed extension form before forwarding
     /// and must separately authorize the publication for this MID and SSRC.
-    pub(crate) fn bind_whole(
+    pub fn bind_whole(
         profile: Profile,
         binding: pulsebeam_rtc::RtpReceiveBinding<'_>,
         extension_form: ExtensionForm,
@@ -271,7 +292,7 @@ impl RtpIngress {
         let codec = &binding.codec;
         let profile = codec
             .profile
-            .and_then(pulsebeam_endpoint::client::rtp::packet_profile)
+            .and_then(super::rtp::packet_profile)
             .ok_or(BindError::Codec)?;
         if codec.channels != (profile == Profile::Opus).then_some(2)
             || if profile == Profile::Opaque {
@@ -317,8 +338,7 @@ impl RtpIngress {
                 .map_err(|_| BindError::Extensions)?;
         }
         let extensions: ArrayVec<_, 8> = selected.iter().map(|(_, kind)| *kind).collect();
-        let emission =
-            crate::fabric::Emission::new(profile, &extensions).ok_or(BindError::Extensions)?;
+        let emission = Emission::new(profile, &extensions).ok_or(BindError::Extensions)?;
         let identity = MediaIdentity::new(profile, anchors, limits).ok_or(BindError::Limits)?;
         Ok(Self {
             read_sps_height: profile == Profile::H264
@@ -337,17 +357,17 @@ impl RtpIngress {
         })
     }
 
-    pub(crate) fn declared_height(&self, payload: &[u8]) -> Option<u32> {
+    pub fn declared_height(&self, payload: &[u8]) -> Option<u32> {
         self.read_sps_height
             .then(|| pulsebeam_core::h264::declared_height(payload))
             .flatten()
     }
 
-    pub(crate) fn emission(&self) -> crate::fabric::Emission {
+    pub fn emission(&self) -> Emission {
         self.emission
     }
 
-    pub(crate) fn shares_ssrc(&self, other: &Self) -> bool {
+    pub fn shares_ssrc(&self, other: &Self) -> bool {
         let owns = |ssrc| {
             other.binding.primary_ssrc == ssrc
                 || other
@@ -359,64 +379,61 @@ impl RtpIngress {
             || self.binding.repair.is_some_and(|repair| owns(repair.ssrc))
     }
 
-    pub(crate) fn compatible_sibling(&self, other: &Self) -> bool {
+    pub fn compatible_sibling(&self, other: &Self) -> bool {
         self.binding.mid == other.binding.mid
             && self.binding.codec == other.binding.codec
             && !self.shares_ssrc(other)
             && !matches!((&self.binding.rid, &other.binding.rid), (Some(a), Some(b)) if a == b)
     }
 
-    pub(crate) fn source_encoding(&self) -> Option<crate::fabric::RtpSourceEncoding> {
-        Some(crate::fabric::RtpSourceEncoding {
+    pub fn source_encoding(&self) -> Option<RtpSourceEncoding> {
+        Some(RtpSourceEncoding {
             primary: self.binding.primary_ssrc.into(),
             rid: self
                 .binding
                 .rid
                 .as_deref()
-                .map(crate::media::Rid::new)
+                .map(super::media::Rid::new)
                 .transpose()
                 .ok()?,
             payload_type: self.binding.codec.payload_type.into(),
         })
     }
 
-    pub(crate) fn mid(&self) -> Option<crate::media::Mid> {
-        crate::media::Mid::new(&self.binding.mid).ok()
+    pub fn mid(&self) -> Option<super::media::Mid> {
+        super::media::Mid::new(&self.binding.mid).ok()
     }
 
-    pub(crate) fn repairable(&self) -> bool {
+    pub fn repairable(&self) -> bool {
         self.binding.repair.is_some() && self.binding.codec.feedback.nack
     }
 
-    pub(crate) fn refreshable(&self) -> bool {
+    pub fn refreshable(&self) -> bool {
         self.refreshable
     }
 
-    pub(crate) fn permits_fir(&self) -> bool {
+    pub fn permits_fir(&self) -> bool {
         self.profile.is_video() && self.binding.codec.feedback.fir
     }
 
-    pub(crate) const fn primary_ssrc(&self) -> u32 {
+    pub const fn primary_ssrc(&self) -> u32 {
         self.binding.primary_ssrc
     }
 
-    pub(crate) fn is_fenced(&self) -> bool {
+    pub fn is_fenced(&self) -> bool {
         self.identity.is_fenced()
     }
 
-    pub(crate) fn can_replay(&self, position: u64, now: Instant) -> bool {
+    pub fn can_replay(&self, position: u64, now: Instant) -> bool {
         self.identity.can_replay(position, now)
     }
 
-    pub(crate) fn admit(
+    pub fn admit(
         &mut self,
         input: &MediaIngress<'_>,
-        now: pulsebeam_runtime::time::Instant,
-        assign_timestamp: impl FnOnce(pulsebeam_runtime::time::Instant, u32) -> u32,
-    ) -> Result<
-        pulsebeam_core::fabric::media_source::Admission<crate::fabric::SharedPacket>,
-        Rejected,
-    > {
+        now: T,
+        assign_timestamp: impl FnOnce(T, u32) -> u32,
+    ) -> Result<pulsebeam_core::fabric::media_source::Admission<SharedPacket<T>>, Rejected> {
         input.admit(&mut self.identity, now, |arrival, sample| {
             // Optional DD frames carry one publisher sample, even when
             // fragments are admitted in different turns or recovered by RTX.
@@ -428,7 +445,7 @@ impl RtpIngress {
         })
     }
 
-    pub(crate) fn prepare<'a>(
+    pub fn prepare<'a>(
         &self,
         packet: AuthenticatedRtp<'a>,
     ) -> Result<Option<MediaIngress<'a>>, DropReason> {
@@ -538,33 +555,7 @@ impl RtpIngress {
     }
 }
 
-impl crate::fabric::Emission {
-    pub(crate) fn check_packet(
-        self,
-        required_dd: bool,
-        payload: usize,
-        descriptor: bool,
-        capture: Option<usize>,
-    ) -> Result<(), DropReason> {
-        if payload != 0 && required_dd && !descriptor {
-            return Err(DropReason::MissingDependencyDescriptor);
-        }
-        if payload != 0 && self.require_capture_time && capture.is_none() {
-            return Err(DropReason::MissingCaptureTime);
-        }
-        if let Some(limit) = self.portable_bytes
-            && pulsebeam_core::rtp_wire::channel::projected_payload_budget(
-                limit, descriptor, capture,
-            )
-            .is_none_or(|n| payload > n)
-        {
-            return Err(DropReason::ProjectionTooLarge);
-        }
-        Ok(())
-    }
-}
-
-pub(crate) struct MediaIngress<'a> {
+pub struct MediaIngress<'a> {
     arrival: Instant,
     position: Position,
     protected_bytes: Option<NonZeroU16>,
@@ -572,37 +563,34 @@ pub(crate) struct MediaIngress<'a> {
 }
 
 impl MediaIngress<'_> {
-    pub(crate) fn is_repair(&self) -> bool {
+    pub fn is_repair(&self) -> bool {
         self.media.is_repair
     }
 
-    pub(crate) fn input(&self) -> Input<'_> {
+    pub fn input(&self) -> Input<'_> {
         self.media.as_input()
     }
 
-    fn admit(
+    fn admit<T: Copy + Ord + From<Instant> + Into<Instant>>(
         &self,
-        identity: &mut MediaIdentity<crate::fabric::SharedPacket>,
-        now: pulsebeam_runtime::time::Instant,
-        assign_timestamp: impl FnOnce(pulsebeam_runtime::time::Instant, u32) -> u32,
-    ) -> Result<
-        pulsebeam_core::fabric::media_source::Admission<crate::fabric::SharedPacket>,
-        Rejected,
-    > {
+        identity: &mut MediaIdentity<SharedPacket<T>>,
+        now: T,
+        assign_timestamp: impl FnOnce(T, u32) -> u32,
+    ) -> Result<pulsebeam_core::fabric::media_source::Admission<SharedPacket<T>>, Rejected> {
         identity.admit_with(
             now.into(),
             self.arrival,
             self.position,
             self.input(),
             |sequence, packet| {
-                let arrival = pulsebeam_runtime::time::Instant::from_std(self.arrival);
+                let arrival = T::from(self.arrival);
                 let timestamp = assign_timestamp(arrival, packet.header().timestamp);
                 let packet = packet.with_admitted_media_timestamp(timestamp);
                 let packet = match self.protected_bytes {
                     Some(bytes) => packet.with_source_protected_bytes(bytes),
                     None => packet,
                 };
-                crate::fabric::Packet::local(packet, sequence, arrival).into()
+                Packet::local(packet, sequence, arrival).into()
             },
             |packet| &packet.image,
         )
@@ -776,7 +764,7 @@ fn normalize<'a>(
     )))
 }
 
-pub(crate) const AUDIO_LEVEL_URI: &str = "urn:ietf:params:rtp-hdrext:ssrc-audio-level";
+pub const AUDIO_LEVEL_URI: &str = "urn:ietf:params:rtp-hdrext:ssrc-audio-level";
 
 pub(super) fn extension_kind(uri: &str) -> Option<ExtensionKind> {
     if pulsebeam_core::dd::URIS.contains(&uri) {
@@ -795,5 +783,40 @@ pub(super) fn extension_kind(uri: &str) -> Option<ExtensionKind> {
     }
 }
 
+#[cfg(feature = "test-utils")]
+impl<T: Copy + Ord + From<Instant> + Into<Instant>> RtpIngress<T> {
+    // The str0m test sender emits probes on RTX, not on the primary SSRC.
+    pub fn primary_padding(&self, sequence: u64, arrival: Instant) -> MediaIngress<'static> {
+        let mut padding = Wire {
+            header: RtpHeader {
+                sequence: 0,
+                ssrc: 0,
+                payload_type: 0,
+                timestamp: 100,
+                marker: true,
+            },
+            padding: 0,
+            first_csrc: None,
+            extension_profile: None,
+            is_repair: false,
+            payload: &[],
+        };
+        padding.header.sequence = u16::try_from(sequence & 0xffff).unwrap();
+        padding.header.ssrc = self.binding.primary_ssrc;
+        padding.header.payload_type = self.binding.codec.payload_type;
+        padding.extension_profile = None;
+        padding.padding = 4;
+        let (_, media) = self
+            .normalize_encoding(padding, std::iter::empty())
+            .unwrap()
+            .unwrap();
+        MediaIngress {
+            arrival,
+            position: Position::AuthenticatedPrimary(sequence),
+            protected_bytes: None,
+            media,
+        }
+    }
+}
 #[cfg(test)]
 mod tests;

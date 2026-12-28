@@ -14,7 +14,15 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-utils = []
+
+[dev-dependencies]
+pulsebeam-clock = { path = "../pulsebeam-clock" }
+
 [dependencies]
+arrayvec = "0.7.6"
+bytes.workspace = true
 thiserror.workspace = true
 pulsebeam-core = { path = "../pulsebeam-core" }
 pulsebeam-app = { path = "../pulsebeam-app" }

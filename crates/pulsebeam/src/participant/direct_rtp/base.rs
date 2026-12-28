@@ -1,7 +1,8 @@
 //! Whole H.264 outputs can receive a protected temporal base without the
 //! enhancement pictures. Only client sequence numbers may hide these gaps.
-use crate::{fabric::Delivery, rtp::fabric_egress::Compaction};
+use crate::fabric::Delivery;
 use pulsebeam_core::dd::DependencyDescriptor;
+use pulsebeam_endpoint::client::egress::Compaction;
 
 #[derive(Clone, Copy, Default)]
 pub(in crate::participant) struct BaseTimeline {

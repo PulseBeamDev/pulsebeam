@@ -27,7 +27,7 @@ use std::{
 type Shared<T> = std::sync::Arc<T>;
 type SharedOrigin = Shared<Origin>;
 
-pub const MAX_AGE: std::time::Duration = std::time::Duration::from_millis(120);
+pub use pulsebeam_core::fabric::local::MAX_AGE;
 
 /// A publishing endpoint can be assigned once. Neither a closed queue nor a
 /// retired registration can redirect its packets into another publication.

@@ -963,7 +963,7 @@ async fn check_ranked_feedback(starts: &[Option<u64>], bound: u32) {
             height: 360,
         },
         starts,
-        crate::rtp::fabric_ingress::RtpIngress::local_limits().unwrap(),
+        pulsebeam_endpoint::client::ingress::RtpIngress::<Instant>::local_limits().unwrap(),
         Budget::new(512).unwrap(),
         Waker::noop().clone(),
     )
@@ -1081,7 +1081,7 @@ async fn picture_reserves_every_fragment_and_freezes_the_recipient_frontier() {
             height: 360,
         },
         &[None; 3],
-        crate::rtp::fabric_ingress::RtpIngress::local_limits().unwrap(),
+        pulsebeam_endpoint::client::ingress::RtpIngress::<Instant>::local_limits().unwrap(),
         Budget::new(512).unwrap(),
         Waker::noop().clone(),
     )
@@ -1491,8 +1491,7 @@ fn member_data_accepts_a_reordered_first_prefix_only_for_the_original_audience()
             bytes::Bytes::from_static(b"fragment"),
         )
         .unwrap();
-        let mut original = Packet::local(image, n.into(), at);
-        original.remote = true;
+        let original = Packet::member(image, n.into(), at);
         let mut frontier = Frontier {
             issued: audience,
             applied: audience,
@@ -1545,7 +1544,7 @@ async fn ordered_import_can_start_after_a_missing_prefix_without_extending_the_g
     let key = crate::entity::fixture_publication(ConnectionId::new(), TrackKind::Data, "topic");
     let (control, actor, driver) = Control::fixture(key);
     let mut service = ManagedService::without_socket(driver);
-    let emission = Emission::opaque(DataTrack {
+    let emission = pulsebeam_endpoint::client::datagram::emission(DataTrack {
         dependency_descriptor: true,
         ..DataTrack::topic(DataDelivery::Ordered)
     })
@@ -1596,8 +1595,7 @@ async fn ordered_import_can_start_after_a_missing_prefix_without_extending_the_g
             data.into(),
         )
         .unwrap();
-        let mut packet = Packet::local(image, n.into(), Instant::now());
-        packet.remote = true;
+        let packet = Packet::member(image, n.into(), Instant::now());
         publisher.publish(packet.into());
     };
     send(5);
@@ -1638,7 +1636,7 @@ fn check_datagram_fanout(layered: bool) {
     } else {
         DataTrack::topic(DataDelivery::Ordered)
     };
-    let emission = Emission::opaque(facts).unwrap();
+    let emission = pulsebeam_endpoint::client::datagram::emission(facts).unwrap();
     let publisher = actor.publisher(emission, None).unwrap();
     let source = publisher.source();
     let (sink, mut receiver) = control.subscriber(ConnectionId::new(), None).unwrap();

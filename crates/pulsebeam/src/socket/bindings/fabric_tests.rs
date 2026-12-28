@@ -543,7 +543,7 @@ impl FabricRtpFixture {
     pub(crate) fn install_stock(
         &mut self,
         publication: PublicationKey,
-        ingress: crate::rtp::fabric_ingress::RtpIngress,
+        ingress: pulsebeam_endpoint::client::ingress::RtpIngress<pulsebeam_runtime::time::Instant>,
     ) -> (
         pulsebeam_runtime::rt::ManagedService<crate::fabric::Driver>,
         Option<crate::fabric::Subscriber>,

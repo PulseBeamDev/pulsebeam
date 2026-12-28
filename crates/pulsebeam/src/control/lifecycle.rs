@@ -8,6 +8,8 @@ use pulsebeam_app::{SubscriptionSelector, policy::ResourcePermissions};
 use pulsebeam_runtime::sync::oneshot;
 use vstd::prelude::*;
 
+#[cfg(test)]
+use crate::fabric::Emission;
 use crate::{
     control::{
         controller::SignalingProtocol,
@@ -17,7 +19,6 @@ use crate::{
     entity::{
         ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey, SourceName,
     },
-    fabric::Emission,
     fabric::{
         RtpSourceEncoding,
         subscriber::{Subscriber as Grant, Target},
@@ -339,7 +340,7 @@ impl TrackLifecycle {
             TrackKind::Audio => emission.profile() == Profile::Opus,
             TrackKind::Video => emission.profile().is_video(),
             TrackKind::Data => {
-                matches!(track, Track::Data(data) if Emission::opaque(data.facts) == Some(emission))
+                matches!(track, Track::Data(data) if pulsebeam_endpoint::client::datagram::emission(data.facts) == Some(emission))
                     && track
                         .fabric_data_source()
                         .is_none_or(|id| id == incarnation)
@@ -1621,13 +1622,14 @@ mod tests {
         use pulsebeam_core::fabric::{Extension, ExtensionKind, FabricPacket, Header, Profile};
         use pulsebeam_runtime::{rt::ManagedService, sync::CancellationToken, time::Instant};
         use std::num::NonZeroU64;
-        let layered = Emission::opaque(pulsebeam_proto::state::DataTrack {
-            clock_rate: 90_000,
-            dependency_descriptor: true,
-            require_descriptor: true,
-            ..Default::default()
-        })
-        .unwrap();
+        let layered =
+            pulsebeam_endpoint::client::datagram::emission(pulsebeam_proto::state::DataTrack {
+                clock_rate: 90_000,
+                dependency_descriptor: true,
+                require_descriptor: true,
+                ..Default::default()
+            })
+            .unwrap();
         let video = Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
         for (kind, emission) in [(TrackKind::Video, video), (TrackKind::Data, layered)] {
             let directory = tempfile::tempdir().unwrap();

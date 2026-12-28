@@ -3866,7 +3866,10 @@ dependencies = [
 name = "pulsebeam-endpoint"
 version = "0.3.2"
 dependencies = [
+ "arrayvec",
+ "bytes",
  "pulsebeam-app",
+ "pulsebeam-clock",
  "pulsebeam-core",
  "pulsebeam-proto",
  "pulsebeam-rtc",

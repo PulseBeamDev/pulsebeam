@@ -165,7 +165,6 @@ async fn sctp_snapshot_uses_member_repair_without_readmitting_duplicates() {
 }
 
 async fn exercise_channel_pressure(descriptor: bool, described: bool, route: Route) {
-    use crate::fabric::Emission;
     use crate::fabric::{
         RtpSourceEncoding,
         subscriber::{Interests, Target},
@@ -233,7 +232,7 @@ async fn exercise_channel_pressure(descriptor: bool, described: bool, route: Rou
         [(FIRST_RESOURCE, publication, true)]
     );
     let (fabric, actor, driver) = fabric::Control::fixture(publication);
-    let emission = Emission::opaque(facts).unwrap();
+    let emission = pulsebeam_endpoint::client::datagram::emission(facts).unwrap();
     let publisher = actor
         .create_publisher(
             emission,
@@ -682,7 +681,7 @@ fn protected_data_rtp_crosses_exact_fabric_match_and_settles_its_sctp_writer() {
     let mut tx = Endpoint::new(Direction::SendOnly, input);
     let mut rx = Endpoint::new(Direction::RecvOnly, output);
     use crate::participant::direct_rtp::{admit_channel, whole};
-    use crate::rtp::fabric_egress::Projection;
+    use pulsebeam_endpoint::client::egress::Projection;
     use pulsebeam_endpoint::client::timeline::Timeline;
     let mut projection = Projection::new(Timeline::new(u16::MAX, 1_500, 90_000, 64).unwrap());
     let incoming = tx.connect(input);

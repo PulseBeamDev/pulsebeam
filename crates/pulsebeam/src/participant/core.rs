@@ -30,8 +30,10 @@ use crate::participant::{
     transport::{RtcDriver, SdpSender, TransportPollOutput},
     upstream::{MAX_UPSTREAM_SLOT_PER_TYPE, Upstream, UpstreamSlotKey},
 };
-use crate::rtp::fabric_egress::{AdmissionError, CandidatePacket, SenderLeg, SourceMetadata};
-use crate::rtp::fabric_ingress::RtpIngress;
+use pulsebeam_endpoint::client::egress::{
+    AdmissionError, CandidatePacket, SenderLeg, SourceMetadata,
+};
+type RtpIngress = pulsebeam_endpoint::client::ingress::RtpIngress<Instant>;
 use crate::track::{self, Track};
 
 const SLOW_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -181,7 +183,7 @@ impl BoundFabricIngress {
     fn admit(
         &mut self,
         now: Instant,
-        input: &crate::rtp::fabric_ingress::MediaIngress<'_>,
+        input: &pulsebeam_endpoint::client::ingress::MediaIngress<'_>,
         clock: Option<&mut crate::clock::reference::MediaClock>,
     ) -> Result<(), pulsebeam_core::fabric::media_source::Rejected> {
         use pulsebeam_core::fabric::{
@@ -852,9 +854,9 @@ impl Connection {
         emission: crate::fabric::Emission,
         requires_dd: bool,
     ) -> bool {
-        use crate::rtp::fabric_egress::{EndpointHints, Mapping, OutputLeg, Vad};
-        use crate::rtp::fabric_ingress::AUDIO_LEVEL_URI;
         use pulsebeam_core::fabric::ExtensionKind;
+        use pulsebeam_endpoint::client::egress::{EndpointHints, Mapping, OutputLeg, Vad};
+        use pulsebeam_endpoint::client::ingress::AUDIO_LEVEL_URI;
         // A direct packet sender cannot validate a splice or re-packetize
         // an independent picture, even when the client codec is identical.
         if emission.independent_pictures() {
@@ -1041,7 +1043,9 @@ impl Connection {
             let Some(timeline) = self.output_timeline(emission.clock_rate) else {
                 return false;
             };
-            let mut projection = Box::new(crate::rtp::fabric_egress::Projection::new(timeline));
+            let mut projection = Box::new(pulsebeam_endpoint::client::egress::Projection::new(
+                timeline,
+            ));
             let described = emission.selects_dd_encoding();
             let descriptors =
                 emission.includes(pulsebeam_core::fabric::ExtensionKind::DependencyDescriptor);
@@ -1418,7 +1422,7 @@ impl Connection {
         &self,
         mid: Mid,
         sender: pulsebeam_rtc::SenderId,
-    ) -> Option<crate::rtp::fabric_egress::OutputLeg> {
+    ) -> Option<pulsebeam_endpoint::client::egress::OutputLeg> {
         let leg = &self.media_egress.get(&mid)?.leg;
         (leg.sender() == Some(sender)).then(|| leg.output())
     }
@@ -1618,7 +1622,7 @@ impl Connection {
         for ingress in inputs {
             let emission = ingress.emission();
             let encoding = ingress.source_encoding()?;
-            let rate = emission.capture_rate()?;
+            let rate = pulsebeam_clock::time::ClockRate::new(emission.clock_rate)?;
             let mid = ingress.mid()?;
             let refresh = if ingress.refreshable() {
                 Some(crate::fabric::FabricRefresh::new(
@@ -2753,8 +2757,8 @@ mod upstream_route_table_tests {
         );
 
         let configured = |primary_ssrc, rid: &str, dd: bool, repair: Option<u32>, level| {
-            use crate::rtp::fabric_ingress::{EndpointBinding, ExtensionForm};
             use pulsebeam_core::fabric::media_source::{Anchors, Limits};
+            use pulsebeam_endpoint::client::ingress::{EndpointBinding, ExtensionForm};
             RtpIngress::new(
                 EndpointBinding {
                     mid: mid.as_str().into(),
@@ -2774,7 +2778,7 @@ mod upstream_route_table_tests {
                             level_asymmetry_allowed: false,
                         }),
                     },
-                    repair: repair.map(|ssrc| crate::rtp::fabric_ingress::RepairBinding {
+                    repair: repair.map(|ssrc| pulsebeam_endpoint::client::ingress::RepairBinding {
                         ssrc,
                         payload_type: 97,
                     }),

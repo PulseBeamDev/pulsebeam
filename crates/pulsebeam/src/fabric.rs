@@ -48,16 +48,13 @@ pub(crate) use picture::PicturePublisher;
 pub(crate) mod subscriber;
 pub(crate) mod target_demand;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RtpSourceEncoding {
-    pub primary: crate::media::Ssrc,
-    pub rid: Option<crate::media::Rid>,
-    pub payload_type: crate::media::Pt,
-}
+pub(crate) use pulsebeam_endpoint::client::ingress::RtpSourceEncoding;
 
 pub(crate) mod datagram;
-mod emission;
-pub(crate) use emission::Emission;
+pub(crate) use pulsebeam_core::fabric::emission::Emission;
+#[cfg(test)]
+#[path = "fabric/emission/tests.rs"]
+mod emission_tests;
 mod history;
 mod repair;
 #[cfg(test)]
@@ -82,9 +79,9 @@ fn publication_ring(publication: PublicationKey) -> NonZeroUsize {
 }
 
 pub(crate) const MAX_BRANCHES: usize = 64;
-pub(crate) const LOCAL_POSITIONS: u16 = 64;
-pub(crate) use crate::cluster::fabric::provision::MAX_AGE;
-pub(crate) const MAX_REPAIR_LIFETIME: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(test)]
+pub(crate) use pulsebeam_core::fabric::local::MAX_REPAIR_LIFETIME;
+pub(crate) use pulsebeam_core::fabric::local::{LOCAL_POSITIONS, MAX_AGE};
 pub(crate) const REORDER_WAIT: std::time::Duration = std::time::Duration::from_millis(40);
 // Reserve most of the SDK record lifetime for downstream delivery and
 // continuity reporting. A multi-hop repair can outlast the ingress queue.
@@ -525,8 +522,11 @@ impl crate::cluster::fabric::provision::Endpoint for Source {
             && let Some(slot) = IngressSlot::acquire(self)
         {
             let position = image.header().position.get();
-            let mut admitted = Packet::local(image, position, arrival);
-            admitted.remote = self.is_imported();
+            let admitted = if self.is_imported() {
+                Packet::member(image, position, arrival)
+            } else {
+                Packet::local(image, position, arrival)
+            };
             let packet = admitted.into();
             let _ = lifecycle.ingress.try_send(Ingress::Media(Media {
                 slot,
@@ -1177,89 +1177,9 @@ impl RefreshInbox {
     }
 }
 
-#[allow(
-    clippy::disallowed_types,
-    reason = "one immutable primary shared across all outputs"
-)]
-pub(crate) type SharedPacket = Arc<Packet>;
+pub(crate) type SharedPacket = pulsebeam_core::fabric::local::SharedPacket<Instant>;
 
-#[derive(Clone, Debug)]
-pub(crate) struct Packet {
-    pub image: OwnedPacket,
-    pub position: u64,
-    pub arrival: Instant,
-    remote: bool,
-}
-
-impl Packet {
-    pub(crate) fn local(image: OwnedPacket, position: u64, arrival: Instant) -> Self {
-        Self {
-            image,
-            position,
-            arrival,
-            remote: false,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn member(image: OwnedPacket, position: u64, arrival: Instant) -> Self {
-        Self {
-            image,
-            position,
-            arrival,
-            remote: true,
-        }
-    }
-    pub(crate) fn remote(&self) -> bool {
-        self.remote
-    }
-
-    fn selection(&self) -> Option<Selection> {
-        self.image.dependencies().ok().map(Dependencies::selection)
-    }
-
-    pub(crate) fn deadline(&self, age: std::time::Duration) -> Option<Instant> {
-        self.arrival.checked_add(age)
-    }
-    // A missing primary can outlive the queue residence of the packet exposing it.
-    pub(crate) fn repair_deadline(&self) -> Option<Instant> {
-        self.deadline(MAX_REPAIR_LIFETIME)
-    }
-
-    pub(crate) fn live_deadline(&self) -> Option<Instant> {
-        self.deadline(MAX_AGE)
-    }
-
-    // Queue residence ends at admission. An admitted message can span many
-    // pacing turns, but cannot outlive its first fragment's repair window.
-    pub(crate) fn assembly_deadline(&self) -> Option<Instant> {
-        self.deadline(self.assembly_budget())
-    }
-
-    pub(crate) fn assembly_budget(&self) -> std::time::Duration {
-        if self.image.header().profile == Profile::Opaque
-            && self
-                .image
-                .extensions()
-                .any(|ext| ext.kind == pulsebeam_core::fabric::ExtensionKind::DependencyDescriptor)
-        {
-            MAX_REPAIR_LIFETIME
-        } else {
-            MAX_AGE
-        }
-    }
-
-    pub(crate) fn usable(&self, now: Instant) -> bool {
-        now >= self.arrival
-            && self
-                .assembly_deadline()
-                .is_some_and(|expires| now < expires)
-    }
-
-    pub(crate) fn live(&self, now: Instant) -> bool {
-        now >= self.arrival && self.live_deadline().is_some_and(|expires| now < expires)
-    }
-}
+pub(crate) type Packet = pulsebeam_core::fabric::local::Packet<Instant>;
 
 #[derive(Clone)]
 #[allow(
@@ -2316,7 +2236,10 @@ impl Driver {
         // selection was authenticated for the routed subscription.
         let selection = packet.selection();
         if packet.remote() && source.emission().datagram_limit().is_some() {
-            let Some(client) = source.emission().client_image(&packet.image) else {
+            let Some(client) = pulsebeam_endpoint::client::datagram::client_image(
+                source.emission(),
+                &packet.image,
+            ) else {
                 return;
             };
             SharedPacket::make_mut(&mut media.packet).image = client;
@@ -2424,7 +2347,9 @@ impl Driver {
         let needs_proof = !packet.remote() && selection.is_none();
         let mut datagram = None;
         if !packet.remote() && emission.datagram_limit().is_some() {
-            let Some(client) = emission.client_image(&packet.image) else {
+            let Some(client) =
+                pulsebeam_endpoint::client::datagram::client_image(emission, &packet.image)
+            else {
                 return;
             };
             let original =

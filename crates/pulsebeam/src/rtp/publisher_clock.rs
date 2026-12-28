@@ -48,14 +48,6 @@ pub(crate) struct DatagramClock {
 }
 
 impl DatagramClock {
-    pub(crate) fn applies(facts: pulsebeam_proto::state::DataTrack) -> bool {
-        // SDK records and layered pictures have client-defined fragment
-        // boundaries and a shared sample time. Neither is a Fabric datagram.
-        facts.clock_rate == pulsebeam_core::fabric::Profile::Opaque.clock_rate()
-            && facts.topic_delivery.is_none()
-            && !facts.require_descriptor
-    }
-
     pub(crate) fn new(source: &crate::fabric::Source) -> Self {
         // The low 32 bits of the server-minted UUIDv7 are random per publication.
         let [.., a, b, c, d] = *source.publication().as_bytes();

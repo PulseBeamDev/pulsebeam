@@ -14,21 +14,21 @@ use pulsebeam_core::dd::{
 use pulsebeam_core::fabric::{ExtensionKind, FabricPacket, OwnedPacket, Profile};
 use pulsebeam_rtc::MediaScope;
 
-use super::fabric_ingress::{ExtensionForm, extension_kind};
+use super::ingress::{ExtensionForm, extension_kind};
 
-use pulsebeam_endpoint::client::timeline;
+use super::timeline;
 
 /// Count only proved exclusions. Missing inputs and refused writes retain
 /// their positions on every carrier.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Compaction(u64);
+pub struct Compaction(u64);
 
 impl Compaction {
-    pub(crate) fn project(self, input: u64) -> Option<u64> {
+    pub fn project(self, input: u64) -> Option<u64> {
         input.checked_sub(self.0)
     }
 
-    pub(crate) fn skip(self, count: usize) -> Option<Self> {
+    pub fn skip(self, count: usize) -> Option<Self> {
         self.0.checked_add(u64::try_from(count).ok()?).map(Self)
     }
 }
@@ -82,16 +82,16 @@ pub enum InvalidMapping {
 
 #[derive(Clone, Copy)]
 pub struct OutputLeg {
-    pub mid: crate::media::Mid,
+    pub mid: super::media::Mid,
     pub primary: Option<u32>,
     pub max_wire_bytes: usize,
 }
 
-pub(crate) struct WriteLayout<'a> {
-    pub(crate) output: timeline::Projected,
+pub struct WriteLayout<'a> {
+    pub output: timeline::Projected,
     replace_queued: bool,
-    pub(crate) dd: Option<&'a [u8]>,
-    pub(crate) marker: bool,
+    pub dd: Option<&'a [u8]>,
+    pub marker: bool,
 }
 
 /// RTP projection for one negotiated sender. The scope labels projection history;
@@ -106,7 +106,7 @@ pub struct SenderLeg {
 }
 
 #[derive(Clone)]
-pub(crate) struct Projection {
+pub struct Projection {
     timeline: timeline::Timeline<MediaScope>,
     dd: Option<OutputMapper<MediaScope>>,
     dd_reset: Option<(MediaScope, u64)>,
@@ -120,11 +120,11 @@ pub struct OutputEvidence {
     pub entry: bool,
     pub reset_after: Option<u64>,
     pub dd: Option<(u64, Qualified)>,
-    pub(crate) output_position: u64,
-    pub(crate) marker: bool,
+    pub output_position: u64,
+    pub marker: bool,
 }
 
-pub(crate) type CandidatePacket<'a> = (u64, &'a OwnedPacket, OutputEvidence);
+pub type CandidatePacket<'a> = (u64, &'a OwnedPacket, OutputEvidence);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdmissionError {
@@ -149,21 +149,21 @@ impl SenderLeg {
     }
 
     /// Select only for a qualified whole-source video leg and applied answer FID.
-    pub(crate) fn with_answer_fid(mut self, pair: [u32; 2]) -> Self {
+    pub fn with_answer_fid(mut self, pair: [u32; 2]) -> Self {
         self.answer_fid = Some(pair);
         self
     }
 
-    pub(crate) fn with_required_dd_evidence(mut self, initial_frame: u16) -> Self {
+    pub fn with_required_dd_evidence(mut self, initial_frame: u16) -> Self {
         self.projection.strict_dd = true;
         self.with_dependency_descriptors(initial_frame)
     }
 
-    pub(crate) fn output(&self) -> OutputLeg {
+    pub fn output(&self) -> OutputLeg {
         self.output
     }
 
-    pub(crate) fn bind_sender(
+    pub fn bind_sender(
         &mut self,
         rtc: &pulsebeam_rtc::RtcConnection,
     ) -> Option<pulsebeam_rtc::RtpEgressProgress> {
@@ -178,11 +178,11 @@ impl SenderLeg {
         Some(progress)
     }
 
-    pub(crate) fn sender(&self) -> Option<pulsebeam_rtc::SenderId> {
+    pub fn sender(&self) -> Option<pulsebeam_rtc::SenderId> {
         self.sender
     }
 
-    pub(crate) fn has_dependency_descriptors(&self) -> bool {
+    pub fn has_dependency_descriptors(&self) -> bool {
         self.projection.dd.is_some()
     }
 
@@ -197,16 +197,16 @@ impl SenderLeg {
         self
     }
 
-    pub(crate) fn admit(
+    pub fn admit<const MEASURE: bool>(
         &mut self,
         rtc: &mut pulsebeam_rtc::RtcConnection,
         at: std::time::Instant,
         scope: MediaScope,
         source: SourceMetadata,
         packet: CandidatePacket<'_>,
-    ) -> Result<(), AdmissionError> {
+    ) -> Result<BatchStats, AdmissionError> {
         if self.hints.profile == Profile::Av1 {
-            return self.admit_batch(rtc, at, scope, source, std::iter::once(packet));
+            return self.admit_batch::<MEASURE>(rtc, at, scope, source, std::iter::once(packet));
         }
         let OutputLeg { mid, primary, .. } = self.output;
         let answer_fid = self.answer_fid;
@@ -222,7 +222,7 @@ impl SenderLeg {
         if result != Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::RtpTooLarge))
             || self.hints.profile != Profile::H264
         {
-            return result;
+            return result.map(|()| BatchStats::default());
         }
         let mut staged = self.clone();
         let mut writes = Vec::new();
@@ -230,17 +230,16 @@ impl SenderLeg {
         rtc.write_fabric_rtp_batch(at, mid.as_str(), primary, writes, answer_fid)
             .map_err(AdmissionError::Rtc)?;
         *self = staged;
-        Ok(())
+        Ok(BatchStats::default())
     }
-
-    pub(crate) fn admit_batch<'p>(
+    pub fn admit_batch<'p, const MEASURE: bool>(
         &mut self,
         rtc: &mut pulsebeam_rtc::RtcConnection,
         at: std::time::Instant,
         scope: MediaScope,
         source: SourceMetadata,
         packets: impl ExactSizeIterator<Item = CandidatePacket<'p>>,
-    ) -> Result<(), AdmissionError> {
+    ) -> Result<BatchStats, AdmissionError> {
         if !(self.projection.strict_dd
             || self.hints.profile == Profile::Av1
             || self.hints.profile == Profile::Opaque && self.has_dependency_descriptors())
@@ -252,11 +251,9 @@ impl SenderLeg {
         let mut staged = self.clone();
         let mut writes = Vec::with_capacity(packets.len());
         let can_split = matches!(self.hints.profile, Profile::H264 | Profile::Av1);
-        #[cfg(feature = "sim")]
         let (mut av1_dd, mut av1_wan) = (0_usize, 0_usize);
         for (position, image, evidence) in packets {
             let candidate = (position, image, evidence);
-            #[cfg(feature = "sim")]
             let before = writes.len();
             let result =
                 staged.project_write(rtc, at, scope, source, &candidate, |rtc, write, policy| {
@@ -279,8 +276,7 @@ impl SenderLeg {
             } else {
                 result?;
             }
-            #[cfg(feature = "sim")]
-            if self.hints.profile == Profile::Av1 {
+            if MEASURE && self.hints.profile == Profile::Av1 {
                 for (write, _) in writes.iter().skip(before) {
                     if write
                         .extensions
@@ -304,15 +300,7 @@ impl SenderLeg {
         )
         .map_err(AdmissionError::Rtc)?;
         *self = staged;
-        #[cfg(feature = "sim")]
-        for _ in 0..av1_dd {
-            crate::sim_metrics::record_routing_counter("fabric_rtp_av1_dd_enqueued");
-        }
-        #[cfg(feature = "sim")]
-        for _ in 0..av1_wan {
-            crate::sim_metrics::record_routing_counter("fabric_rtp_av1_wan_enqueued");
-        }
-        Ok(())
+        Ok(BatchStats { av1_dd, av1_wan })
     }
 
     #[allow(
@@ -449,22 +437,22 @@ impl SenderLeg {
         }
     }
 
-    pub(crate) fn projected_epoch(&self) -> Option<MediaScope> {
+    pub fn projected_epoch(&self) -> Option<MediaScope> {
         self.projection.timeline.committed_source()
     }
 
-    pub(crate) fn changes_epoch(&self, scope: MediaScope) -> bool {
+    pub fn changes_epoch(&self, scope: MediaScope) -> bool {
         self.projection.changes_epoch(scope)
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_wire_budget(&mut self, max_wire_bytes: usize) {
+    #[cfg(feature = "test-utils")]
+    pub fn set_wire_budget(&mut self, max_wire_bytes: usize) {
         self.output.max_wire_bytes = max_wire_bytes;
     }
 }
 
 impl Projection {
-    pub(crate) fn new(timeline: timeline::Timeline<MediaScope>) -> Self {
+    pub fn new(timeline: timeline::Timeline<MediaScope>) -> Self {
         Self {
             timeline,
             dd: None,
@@ -473,7 +461,7 @@ impl Projection {
         }
     }
 
-    pub(crate) fn enable_message_descriptors(&mut self) {
+    pub fn enable_message_descriptors(&mut self) {
         self.dd
             .get_or_insert_with(OutputMapper::preserve_first_frame);
     }
@@ -483,12 +471,12 @@ impl Projection {
             .get_or_insert_with(|| OutputMapper::new(initial_frame));
     }
 
-    pub(crate) fn require_descriptors(&mut self, initial_frame: u16) {
+    pub fn require_descriptors(&mut self, initial_frame: u16) {
         self.strict_dd = true;
         self.enable_descriptors(initial_frame);
     }
 
-    pub(crate) fn active(&self, scope: MediaScope) -> bool {
+    pub fn active(&self, scope: MediaScope) -> bool {
         self.timeline.committed_source() == Some(scope)
     }
 
@@ -498,7 +486,7 @@ impl Projection {
             .is_some_and(|previous| previous != scope)
     }
 
-    pub(crate) fn admit(
+    pub fn admit(
         &mut self,
         at: std::time::Instant,
         scope: MediaScope,
@@ -777,3 +765,9 @@ impl EndpointHints {
 
 #[cfg(test)]
 mod tests;
+
+#[derive(Default)]
+pub struct BatchStats {
+    pub av1_dd: usize,
+    pub av1_wan: usize,
+}

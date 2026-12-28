@@ -83,6 +83,7 @@ zeroize = "1.9.2"
 tonic-prost-build = { version = "0.14.9", default-features = false, features = ["transport"] }
 
 [dev-dependencies]
+pulsebeam-endpoint = { path = "../pulsebeam-endpoint", features = ["test-utils"] }
 rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 tempfile = "3.24"
 pulsebeam-agent-core = { path = "../../agents/pulsebeam-agent-core" }

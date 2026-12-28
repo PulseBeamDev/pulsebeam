@@ -707,7 +707,8 @@ rust_test(
     rustc_flags = ["-Copt-level=1", "-Cdebug-assertions=yes", "-Coverflow-checks=yes"],
     lint_config = ":lints",
     aliases = aliases(normal = True, normal_dev = True, proc_macro_dev = True),
-    deps = _SIM_DEPS + all_crate_deps(normal_dev = True) + [
+    deps = [dep for dep in _SIM_DEPS if dep != "//crates/pulsebeam-endpoint"] + all_crate_deps(normal_dev = True) + [
+        "//crates/pulsebeam-endpoint:test_utils",
         "//agents/pulsebeam-agent-core",
         "//crates/pulsebeam-sim-net",
         "//crates/pulsebeam-runtime:pulsebeam-runtime-sim",

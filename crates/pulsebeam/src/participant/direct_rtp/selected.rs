@@ -12,8 +12,8 @@ use crate::{
     fabric::RtpSourceEncoding,
     fabric::{Dd, Delivery, final_spatial},
     participant::Connection,
-    rtp::fabric_egress::{AdmissionError, OutputEvidence},
 };
+use pulsebeam_endpoint::client::egress::{AdmissionError, OutputEvidence};
 
 use super::{Match, Output, VideoOutput, admit_channel, scope};
 
@@ -1222,7 +1222,7 @@ async fn one_publication_projects_independent_targets_across_wrap() {
         };
         let (emission, kind) = if profile == Profile::Opaque {
             (
-                Emission::opaque(pulsebeam_proto::state::DataTrack {
+                pulsebeam_endpoint::client::datagram::emission(pulsebeam_proto::state::DataTrack {
                     clock_rate: 90_000,
                     dependency_descriptor: true,
                     require_descriptor: true,
@@ -1761,8 +1761,8 @@ async fn wan_av1_entry_waits_for_the_selected_picture_end() {
         .unwrap();
     // The same repaired picture can bootstrap a cold receiver. Only its
     // first packet proves the active target; a gap erased inherited activity.
-    use crate::rtp::fabric_egress::Projection;
     use pulsebeam_core::dd::DependencyDescriptorReader;
+    use pulsebeam_endpoint::client::egress::Projection;
     use pulsebeam_endpoint::client::timeline::Timeline;
     pending.continuation = None;
     let (_, projected) = pending.project(low, None).unwrap();

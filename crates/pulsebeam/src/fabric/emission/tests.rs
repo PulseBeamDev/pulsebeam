@@ -6,7 +6,8 @@ use pulsebeam_core::{
 };
 use pulsebeam_runtime::time::Instant;
 
-use super::*;
+use super::Emission;
+use pulsebeam_core::fabric::{ExtensionKind, OwnedPacket, Profile};
 
 fn emission() -> Emission {
     Emission::new(Profile::H264, &[]).unwrap()
@@ -282,14 +283,30 @@ fn whole_datagrams_preserve_client_clock_and_capture_time_at_the_edges() {
         capture_time: true,
         ..Default::default()
     };
-    assert!(Emission::opaque(facts).unwrap().supports_wan_rtp());
+    assert!(
+        pulsebeam_endpoint::client::datagram::emission(facts)
+            .unwrap()
+            .supports_wan_rtp()
+    );
     facts.clock_rate = 48_000;
-    assert!(Emission::opaque(facts).unwrap().supports_wan_rtp());
+    assert!(
+        pulsebeam_endpoint::client::datagram::emission(facts)
+            .unwrap()
+            .supports_wan_rtp()
+    );
     facts.require_capture_time = true;
-    assert!(Emission::opaque(facts).unwrap().supports_wan_rtp());
+    assert!(
+        pulsebeam_endpoint::client::datagram::emission(facts)
+            .unwrap()
+            .supports_wan_rtp()
+    );
     facts.dependency_descriptor = true;
     facts.require_descriptor = true;
-    assert!(Emission::opaque(facts).unwrap().supports_wan_rtp());
+    assert!(
+        pulsebeam_endpoint::client::datagram::emission(facts)
+            .unwrap()
+            .supports_wan_rtp()
+    );
 }
 
 #[test]

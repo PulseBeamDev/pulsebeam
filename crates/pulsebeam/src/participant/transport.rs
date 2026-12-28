@@ -790,7 +790,7 @@ impl RtcDriver {
         &self,
         mid: Mid,
         primary: u32,
-    ) -> Option<crate::rtp::fabric_ingress::ExtensionForm> {
+    ) -> Option<pulsebeam_endpoint::client::ingress::ExtensionForm> {
         self.rtc
             .rtp_egress_extension_form(mid.as_str(), Some(primary))
     }
@@ -806,7 +806,7 @@ impl RtcDriver {
 
     pub(super) fn bind_fabric_sender(
         &self,
-        leg: &mut crate::rtp::fabric_egress::SenderLeg,
+        leg: &mut pulsebeam_endpoint::client::egress::SenderLeg,
     ) -> Option<pulsebeam_rtc::SenderId> {
         leg.bind_sender(&self.rtc).map(|progress| progress.sender)
     }
@@ -844,38 +844,60 @@ impl RtcDriver {
         }
     }
 
+    fn record_batch(_stats: pulsebeam_endpoint::client::egress::BatchStats) {
+        #[cfg(feature = "sim")]
+        for _ in 0.._stats.av1_dd {
+            crate::sim_metrics::record_routing_counter("fabric_rtp_av1_dd_enqueued");
+        }
+        #[cfg(feature = "sim")]
+        for _ in 0.._stats.av1_wan {
+            crate::sim_metrics::record_routing_counter("fabric_rtp_av1_wan_enqueued");
+        }
+    }
     pub(super) fn queue_fabric_rtp(
         &mut self,
-        leg: &mut crate::rtp::fabric_egress::SenderLeg,
+        leg: &mut pulsebeam_endpoint::client::egress::SenderLeg,
         scope: pulsebeam_rtc::MediaScope,
-        source: crate::rtp::fabric_egress::SourceMetadata,
-        packet: crate::rtp::fabric_egress::CandidatePacket<'_>,
-    ) -> Result<(), crate::rtp::fabric_egress::AdmissionError> {
-        use crate::rtp::fabric_egress::AdmissionError;
+        source: pulsebeam_endpoint::client::egress::SourceMetadata,
+        packet: pulsebeam_endpoint::client::egress::CandidatePacket<'_>,
+    ) -> Result<(), pulsebeam_endpoint::client::egress::AdmissionError> {
+        use pulsebeam_endpoint::client::egress::AdmissionError;
 
         // Let already protected UDP datagrams cross the adapter before
         // committing a cut. At this point they cannot be scoped by sender.
         if leg.changes_epoch(scope) && !self.udp_packets.is_empty() {
             return Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::WouldBlock));
         }
-        leg.admit(&mut self.rtc, self.rtc_clock.into(), scope, source, packet)?;
+        Self::record_batch(leg.admit::<{ cfg!(feature = "sim") }>(
+            &mut self.rtc,
+            self.rtc_clock.into(),
+            scope,
+            source,
+            packet,
+        )?);
         self.state.wake();
         Ok(())
     }
 
     pub(super) fn queue_fabric_rtp_batch<'p>(
         &mut self,
-        leg: &mut crate::rtp::fabric_egress::SenderLeg,
+        leg: &mut pulsebeam_endpoint::client::egress::SenderLeg,
         scope: pulsebeam_rtc::MediaScope,
-        source: crate::rtp::fabric_egress::SourceMetadata,
-        packets: impl ExactSizeIterator<Item = crate::rtp::fabric_egress::CandidatePacket<'p>>,
-    ) -> Result<(), crate::rtp::fabric_egress::AdmissionError> {
+        source: pulsebeam_endpoint::client::egress::SourceMetadata,
+        packets: impl ExactSizeIterator<Item = pulsebeam_endpoint::client::egress::CandidatePacket<'p>>,
+    ) -> Result<(), pulsebeam_endpoint::client::egress::AdmissionError> {
         if leg.changes_epoch(scope) && !self.udp_packets.is_empty() {
-            return Err(crate::rtp::fabric_egress::AdmissionError::Rtc(
+            return Err(pulsebeam_endpoint::client::egress::AdmissionError::Rtc(
                 pulsebeam_rtc::WriteError::WouldBlock,
             ));
         }
-        leg.admit_batch(&mut self.rtc, self.rtc_clock.into(), scope, source, packets)?;
+        Self::record_batch(leg.admit_batch::<{ cfg!(feature = "sim") }>(
+            &mut self.rtc,
+            self.rtc_clock.into(),
+            scope,
+            source,
+            packets,
+        )?);
         self.state.wake();
         Ok(())
     }

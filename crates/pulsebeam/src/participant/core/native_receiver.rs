@@ -61,7 +61,7 @@ impl Receiver {
 struct PausedChannel {
     owner: crate::fabric::subscriber::Subscriber,
     writer: pulsebeam_rtc::RtpDataChannel,
-    projection: Box<crate::rtp::fabric_egress::Projection>,
+    projection: Box<pulsebeam_endpoint::client::egress::Projection>,
 }
 
 enum ReceiveTransport {
@@ -723,7 +723,7 @@ impl Connection {
         &mut self,
         grant: &crate::fabric::subscriber::Subscriber,
         writer: pulsebeam_rtc::RtpDataChannel,
-        projection: &mut Box<crate::rtp::fabric_egress::Projection>,
+        projection: &mut Box<pulsebeam_endpoint::client::egress::Projection>,
     ) -> bool {
         let Some(slot) = self.paused_channel(grant) else {
             return false;
@@ -753,7 +753,7 @@ impl Connection {
         &mut self,
         grant: &crate::fabric::subscriber::Subscriber,
         writer: pulsebeam_rtc::RtpDataChannel,
-        projection: Box<crate::rtp::fabric_egress::Projection>,
+        projection: Box<pulsebeam_endpoint::client::egress::Projection>,
     ) {
         // A new supply gets a new Match, but the SCTP stream and client
         // sequence space belong to the continuing controller grant.

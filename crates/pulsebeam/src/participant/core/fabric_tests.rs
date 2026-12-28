@@ -17,7 +17,7 @@ use str0m::{
 
 use super::*;
 use crate::participant::transport::IngressResult;
-use crate::rtp::fabric_ingress::ExtensionForm;
+use pulsebeam_endpoint::client::ingress::ExtensionForm;
 
 struct RtpLoss {
     primary: u32,
@@ -995,7 +995,7 @@ async fn exercise_native_channel(
     assert_eq!(source.incarnation(), track.fabric_data_source().unwrap());
     assert_eq!(
         source.emission(),
-        crate::fabric::Emission::opaque(data.facts).unwrap()
+        pulsebeam_endpoint::client::datagram::emission(data.facts).unwrap()
     );
     let mut service =
         pulsebeam_runtime::rt::ManagedService::without_socket(captured.try_recv().unwrap());

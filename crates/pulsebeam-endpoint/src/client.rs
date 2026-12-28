@@ -4,6 +4,9 @@ use pulsebeam_core::auth::{
 
 use media::{Direction, MediaKind, Mid};
 use pulsebeam_rtc::{AcceptError, LocalCandidate};
+pub mod datagram;
+pub mod egress;
+pub mod ingress;
 pub mod media;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignalingProtocol {

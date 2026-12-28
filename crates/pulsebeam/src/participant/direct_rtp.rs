@@ -13,8 +13,8 @@ use crate::{
     entity::PublicationKey,
     fabric::{Delivery, InstallState, Match, Sink, Subscriber},
     media::Mid,
-    rtp::fabric_egress::{AdmissionError, OutputEvidence, Projection},
 };
+use pulsebeam_endpoint::client::egress::{AdmissionError, OutputEvidence, Projection};
 
 use super::downstream::VideoOutput;
 
