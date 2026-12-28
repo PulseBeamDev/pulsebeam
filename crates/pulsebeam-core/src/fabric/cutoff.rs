@@ -48,7 +48,47 @@ impl State {
     }
 }
 
+/// Application references share ownership only at attachment and release.
+/// Packet workers borrow Guards, so queued work never counts as demand.
+pub struct Share(Arc<Lease>);
+pub struct Association(Weak<Lease>);
+
+impl Share {
+    pub fn guard(&self) -> Guard {
+        self.0.guard()
+    }
+    pub fn owns(&self, guard: &Guard) -> bool {
+        self.0.owns(guard)
+    }
+}
+
+impl Association {
+    pub fn acquire(&self, now: u64) -> Option<Share> {
+        self.0
+            .upgrade()
+            .filter(|lease| lease.current(now))
+            .map(Share)
+    }
+    pub fn active(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+    pub fn revoke(&self) {
+        if let Some(lease) = self.0.upgrade() {
+            lease.revoke();
+        }
+    }
+    pub fn renew(&self, expiry: AuthorizationExpiry) -> bool {
+        self.0.upgrade().is_some_and(|lease| lease.renew(expiry))
+    }
+}
+
 impl Lease {
+    pub fn share(self) -> (Share, Association) {
+        let lease = Arc::new(self);
+        let weak = Arc::downgrade(&lease);
+        (Share(lease), Association(weak))
+    }
+
     pub fn current(&self, now: u64) -> bool {
         self.0.current(now)
     }

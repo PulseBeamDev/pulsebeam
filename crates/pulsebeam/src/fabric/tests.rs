@@ -342,7 +342,7 @@ fn losing_subscription_owner_fences_final_write_without_explicit_release() {
             crate::entity::fixture_authorization_expiry(),
         );
         let owner = lease.control();
-        let mut issued = Some(lease);
+        let mut issued = Some(lease.share().0);
         let grant = interests
             .replace_range(key, .., &[connection.into()].into(), |_| issued.take())
             .opened

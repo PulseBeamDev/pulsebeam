@@ -103,14 +103,11 @@ fn renewal_fences_pending_work_and_removed_rights_only() {
     let id = publication.binding().publication();
     assert!(
         pending
-            .resolve(&mut owner, ProjectId::new(), address(), id, 2)
+            .resolve(&owner, ProjectId::new(), address(), id, 2)
             .is_err()
     );
-    let subscription = pending
-        .resolve(&mut owner, project, address(), id, 2)
-        .unwrap();
+    let remove = pending.resolve(&owner, project, address(), id, 2).unwrap();
     let keep = publication.binding().guard();
-    let remove = subscription.guard();
     let next = credential(project, vec![Action::Publish], 20);
     assert_eq!(
         owner.renew(ConnectionId::new(), 1, next.clone(), 3),
@@ -124,7 +121,7 @@ fn renewal_fences_pending_work_and_removed_rights_only() {
     assert_eq!(owner.renew(connection, 1, next, 4), Ok(2));
     assert!(!remove.current(4));
     assert!(matches!(
-        pending.resolve(&mut owner, project, address(), id, 4),
+        pending.resolve(&owner, project, address(), id, 4),
         Err(Refusal::Stale)
     ));
     assert!(keep.current(19));
@@ -138,8 +135,8 @@ fn renewal_fences_pending_work_and_removed_rights_only() {
         ),
         Err(Refusal::Expired)
     );
-    subscription.release();
-    subscription.release();
+    pending.release();
+    pending.release();
     assert!(!remove.current(4));
 }
 
@@ -155,7 +152,7 @@ fn independent_watch_and_overlapping_pending_subscriptions_release_locally() {
     let project = ProjectId::new();
     let connection = ConnectionId::new();
     let auth = credential(project, vec![Action::Discover, Action::Subscribe], 100);
-    let mut owner = Owner::bind(connection, auth.clone(), 1).unwrap();
+    let owner = Owner::bind(connection, auth.clone(), 1).unwrap();
     let watch = owner
         .observe(address().room, Pattern::default(), 1)
         .unwrap();
@@ -171,24 +168,40 @@ fn independent_watch_and_overlapping_pending_subscriptions_release_locally() {
         )
         .unwrap();
     let publication = PublicationKey::Audio(PublicationId::mint());
-    let mut reused = Owner::bind(connection, auth, 1).unwrap();
+    let reused = Owner::bind(connection, auth, 1).unwrap();
     assert!(matches!(
-        first.resolve(&mut reused, project, address(), publication, 2),
+        first.resolve(&reused, project, address(), publication, 2),
         Err(Refusal::Denied)
     ));
     let a = first
-        .resolve(&mut owner, project, address(), publication, 2)
+        .resolve(&owner, project, address(), publication, 2)
         .unwrap();
     let b = exact
-        .resolve(&mut owner, project, address(), publication, 2)
+        .resolve(&owner, project, address(), publication, 2)
         .unwrap();
-    let queued = a.guard();
+    let other = reused
+        .delivery(project, address(), publication, None, 2)
+        .unwrap();
+    let independent = owner
+        .delivery(project, address(), publication, Some(7), 2)
+        .unwrap();
+    assert!(!independent.owns(&a));
+    assert!(!other.owns(&a));
+    let held = owner
+        .delivery(project, address(), publication, None, 2)
+        .unwrap();
+    assert!(held.owns(&a) && held.owns(&b));
+    drop(held);
     first.release();
     first.release();
-    assert!(!queued.current(2));
-    assert!(b.guard().current(2));
+    assert!(a.current(2) && b.current(2));
+    let next = PublicationKey::Audio(PublicationId::mint());
+    let replacement = exact.resolve(&owner, project, address(), next, 2).unwrap();
+    exact.detach(publication);
+    assert!(!a.current(2) && !b.current(2));
+    assert!(independent.guard().current(2) && other.guard().current(2) && replacement.current(2));
     drop(exact);
-    assert!(!b.guard().current(2));
+    assert!(!replacement.current(2));
     assert!(callback.current(2));
     watch.release();
     assert!(!callback.current(2));

@@ -7,12 +7,12 @@ use pulsebeam_core::{
     auth::{VerifiedAuthorization, grants::Action},
     fabric::{
         Profile,
-        cutoff::{Control, Guard, Lease},
+        cutoff::{Association, Control, Guard, Lease, Share},
         discovery::Snapshot,
     },
     identity::{ConnectionId, ProjectId, PublicationId, PublicationKey, RoomId},
 };
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::HashMap};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -23,23 +23,13 @@ pub enum Refusal {
     Exhausted,
 }
 
-#[derive(Clone, Copy)]
-enum Right {
-    Publish(Address),
-    Subscribe(Address),
+fn may_publish(authority: &VerifiedAuthorization, address: Address) -> bool {
+    address.participant == authority.participant_id
+        && address.permitted(&authority.grants, Action::Publish)
 }
 
-impl Right {
-    fn allowed(self, auth: &VerifiedAuthorization) -> bool {
-        match self {
-            Self::Publish(address) => {
-                address.participant == auth.participant_id
-                    && address.permitted(&auth.grants, Action::Publish)
-            }
-            Self::Subscribe(address) => address.permitted(&auth.grants, Action::Subscribe),
-        }
-    }
-}
+/// A receiver is an independent negotiated consumer, not a subscription handle.
+type Deliveries = HashMap<(PublicationKey, Option<u64>), (Address, Association)>;
 
 /// The controller retains the binding while Fabric and the worker borrow its guard.
 /// A queued guard cannot extend the lifetime of the resource.
@@ -137,7 +127,8 @@ pub struct Owner {
     authority: VerifiedAuthorization,
     revision: u64,
     epoch: Lease,
-    resources: RefCell<Vec<(Right, Control)>>,
+    publications: RefCell<Vec<(Address, Control)>>,
+    deliveries: RefCell<Deliveries>,
 }
 
 impl Owner {
@@ -154,7 +145,8 @@ impl Owner {
             epoch: Lease::new(authority.expiry),
             authority,
             revision: 1,
-            resources: RefCell::default(),
+            publications: RefCell::default(),
+            deliveries: RefCell::default(),
         })
     }
 
@@ -200,8 +192,16 @@ impl Owner {
         }
         let revision = expected.checked_add(1).ok_or(Refusal::Exhausted)?;
         self.epoch.revoke();
-        self.resources.get_mut().retain(|(right, lease)| {
-            if right.allowed(&next) {
+        self.deliveries.get_mut().retain(|_, (address, lease)| {
+            if address.permitted(&next.grants, Action::Subscribe) {
+                lease.renew(next.expiry)
+            } else {
+                lease.revoke();
+                false
+            }
+        });
+        self.publications.get_mut().retain(|(address, lease)| {
+            if may_publish(&next, *address) {
                 lease.renew(next.expiry)
             } else {
                 lease.revoke();
@@ -214,38 +214,43 @@ impl Owner {
         Ok(revision)
     }
 
-    fn attach(&self, right: Right, publication: PublicationKey) -> Binding {
-        let lease = Lease::new(self.authority.expiry);
-        let mut resources = self.resources.borrow_mut();
-        if resources.len() == resources.capacity() {
-            resources.retain(|(_, control)| control.active());
-        }
-        resources.push((right, lease.control()));
-        Binding { lease, publication }
-    }
-
     /// Bind the exact publication resolved by Fabric, never a name supplied by the peer.
     pub fn delivery(
         &self,
         project: ProjectId,
         address: Address,
         publication: PublicationKey,
+        receiver: Option<u64>,
         now: u64,
-    ) -> Result<Binding, Refusal> {
+    ) -> Result<Share, Refusal> {
         self.admission(now)?;
-        let right = Right::Subscribe(address);
         if self.authority.project_id != project
             || publication.kind() != address.kind
-            || !right.allowed(&self.authority)
+            || !address.permitted(&self.authority.grants, Action::Subscribe)
         {
             return Err(Refusal::Denied);
         }
-        Ok(self.attach(right, publication))
+        let mut deliveries = self.deliveries.borrow_mut();
+        let key = (publication, receiver);
+        if let Some((bound, weak)) = deliveries.get(&key)
+            && let Some(lease) = weak.acquire(now)
+        {
+            if *bound != address {
+                return Err(Refusal::Denied);
+            }
+            return Ok(lease);
+        }
+        if deliveries.len() == deliveries.capacity() {
+            deliveries.retain(|_, (_, lease)| lease.active());
+        }
+        let (lease, association) = Lease::new(self.authority.expiry).share();
+        deliveries.insert(key, (address, association));
+        Ok(lease)
     }
 
     pub fn publisher(&self, address: Address, now: u64) -> Result<Publisher, Refusal> {
         let epoch = self.admission(now)?;
-        if !Right::Publish(address).allowed(&self.authority) {
+        if !may_publish(&self.authority, address) {
             return Err(Refusal::Denied);
         }
         Ok(Publisher {
@@ -260,14 +265,19 @@ impl Owner {
     /// Only exportable profiles also have a Fabric wire key.
     pub fn prepare_publication(&self, address: Address, now: u64) -> Result<Binding, Refusal> {
         self.admission(now)?;
-        let right = Right::Publish(address);
-        if !right.allowed(&self.authority) {
+        if !may_publish(&self.authority, address) {
             return Err(Refusal::Denied);
         }
-        Ok(self.attach(
-            right,
-            PublicationKey::new(address.kind, PublicationId::mint()),
-        ))
+        let lease = Lease::new(self.authority.expiry);
+        let mut publications = self.publications.borrow_mut();
+        if publications.len() == publications.capacity() {
+            publications.retain(|(_, control)| control.active());
+        }
+        publications.push((address, lease.control()));
+        Ok(Binding {
+            lease,
+            publication: PublicationKey::new(address.kind, PublicationId::mint()),
+        })
     }
 
     pub fn publish(
@@ -328,7 +338,7 @@ impl Owner {
             return Err(Refusal::Denied);
         }
         Ok(Subscription {
-            bindings: Vec::new(),
+            bindings: HashMap::new(),
             selector,
             guard,
             lease: Lease::new(self.authority.expiry),
@@ -337,7 +347,10 @@ impl Owner {
 
     pub fn close(&mut self) {
         self.epoch.revoke();
-        for (_, control) in self.resources.get_mut().drain(..) {
+        for (_, (_, weak)) in self.deliveries.get_mut().drain() {
+            weak.revoke();
+        }
+        for (_, control) in self.publications.get_mut().drain(..) {
             control.revoke();
         }
     }
@@ -403,7 +416,7 @@ impl Watch {
 
 /// Pending interest is not an authorization to install any particular publication.
 pub struct Subscription {
-    bindings: Vec<Control>,
+    bindings: HashMap<PublicationKey, Share>,
     selector: SubscriptionSelector,
     guard: Guard,
     lease: Lease,
@@ -421,30 +434,30 @@ impl Subscription {
     }
     pub fn release(&mut self) {
         self.lease.revoke();
-        for control in self.bindings.drain(..) {
-            control.revoke();
-        }
+        self.bindings.clear();
     }
     pub fn resolve(
         &mut self,
-        owner: &mut Owner,
+        owner: &Owner,
         project: ProjectId,
         address: Address,
         publication: PublicationKey,
         now: u64,
-    ) -> Result<Binding, Refusal> {
+    ) -> Result<Guard, Refusal> {
         if !self.current(now) {
             return Err(Refusal::Stale);
         }
         if !owner.epoch.owns(&self.guard) || !self.selector.matches(project, address) {
             return Err(Refusal::Denied);
         }
-        let binding = owner.delivery(project, address, publication, now)?;
-        if self.bindings.len() == self.bindings.capacity() {
-            self.bindings.retain(Control::active);
-        }
-        self.bindings.push(binding.lease.control());
-        Ok(binding)
+        let lease = owner.delivery(project, address, publication, None, now)?;
+        let guard = lease.guard();
+        self.bindings.insert(publication, lease);
+        Ok(guard)
+    }
+
+    pub fn detach(&mut self, publication: PublicationKey) {
+        self.bindings.remove(&publication);
     }
 }
 

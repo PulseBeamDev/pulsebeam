@@ -993,9 +993,14 @@ impl TrackLifecycle {
                         .in_project(identity.room_id.project)
                         .address();
                     owner
-                        .delivery(identity.room_id.project, address, publication_id, now)
+                        .delivery(
+                            identity.room_id.project,
+                            address,
+                            publication_id,
+                            target.receiver,
+                            now,
+                        )
                         .ok()
-                        .map(pulsebeam_app::owner::Binding::into_lease)
                 });
         let active = self.fabric_subscribers.has_viewers(publication_id);
         let native_origin = origin.is_some_and(ParticipantMeta::is_native);

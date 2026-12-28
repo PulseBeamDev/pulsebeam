@@ -3,7 +3,7 @@ use crate::cluster::fabric::{
     provision::{InterestLease, LocalSubscription, PreparedInterest, Registrar, Registration},
 };
 use pulsebeam_core::fabric::{
-    cutoff::{Guard, Lease},
+    cutoff::{Guard, Share},
     selector::Selector,
 };
 use std::{
@@ -393,7 +393,7 @@ impl Subscriber {
 }
 
 struct Installed {
-    _authority: Lease,
+    _authority: Share,
     _lifetime: OutputLifetime,
     member: OnceCell<InterestLease>,
     subscriber: Subscriber,
@@ -507,7 +507,13 @@ impl Interests {
         targets: &BTreeSet<Target>,
     ) -> Change {
         self.replace_range(publication, .., targets, |_| {
-            Some(Lease::new(crate::entity::fixture_authorization_expiry()))
+            Some(
+                pulsebeam_core::fabric::cutoff::Lease::new(
+                    crate::entity::fixture_authorization_expiry(),
+                )
+                .share()
+                .0,
+            )
         })
     }
 
@@ -520,7 +526,7 @@ impl Interests {
         publication: PublicationKey,
         range: impl std::ops::RangeBounds<Target>,
         authorized: &BTreeSet<Target>,
-        mut bind: impl FnMut(Target) -> Option<Lease>,
+        mut bind: impl FnMut(Target) -> Option<Share>,
     ) -> Change {
         debug_assert!(authorized.iter().all(|target| range.contains(target)));
         let previous = self.active.entry(publication).or_default();
