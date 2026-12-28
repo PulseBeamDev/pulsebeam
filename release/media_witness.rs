@@ -3,10 +3,12 @@ use std::{cell::RefCell, fs, io, path::Path, time::Duration};
 use anyhow::{Context, Result, bail, ensure};
 use pulsebeam_agent_native::agent_core::{
     AgentConfig, ConnectionState, LogLevel, VideoObservation,
+    ffi::{VideoCodec, VideoPublishOptions},
 };
 use pulsebeam_agent_native::{
-    Agent, Config, DecodedVideoObserver, Host, I420Frame, InputFrame, MediaStreamUpdate,
-    OutputFrame, ReceiveMode, RemoteMedia, Subscription,
+    Agent, AsyncHttpClient, Config, DecodedVideoObserver, Host, HttpRequest, HttpResult, I420Frame,
+    InputFrame, MediaStreamUpdate, NativeStatistics, OutputFrame, ReceiveMode, RemoteMedia,
+    Subscription,
 };
 use serde_json::{Value, json};
 use tokio::{sync::mpsc, task::JoinSet, time::Instant};
@@ -23,6 +25,8 @@ const FIRST_DECODE_BUDGET: Duration = Duration::from_secs(35);
 struct Clients {
     tokens: Vec<String>,
     recovery: Option<Recovery>,
+    codec: Option<String>,
+    transport: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -41,8 +45,15 @@ async fn main() -> Result<()> {
     ensure!(source != destination, "expected distinct server endpoints");
     let sample = Duration::from_secs(seconds.parse()?);
     let clients: Clients = serde_json::from_reader(io::stdin().lock())?;
+    let transport = clients.transport.as_deref();
     let mut tokens = clients.tokens.into_iter();
-    let publisher = agent(&source, tokens.next().context("missing publisher token")?).await?;
+    let publisher = agent(
+        &source,
+        tokens.next().context("missing publisher token")?,
+        None,
+        transport,
+    )
+    .await?;
     if let Some(recovery) = clients.recovery {
         let [affected, direct]: [String; 2] = tokens
             .collect::<Vec<_>>()
@@ -54,8 +65,8 @@ async fn main() -> Result<()> {
         );
         let (mut timing, [routed_observer, direct_observer]) = RecoveryTiming::new();
         let viewers = [
-            agent_with_observer(&destination, affected, Some(routed_observer)).await?,
-            agent_with_observer(&recovery.direct, direct, Some(direct_observer)).await?,
+            agent(&destination, affected, Some(routed_observer), None).await?,
+            agent(&recovery.direct, direct, Some(direct_observer), None).await?,
         ];
         let report = tokio::time::timeout(
             Duration::from_secs(100),
@@ -73,27 +84,71 @@ async fn main() -> Result<()> {
         println!("{report}");
         return Ok(());
     }
+    let (codec, mime) = match clients.codec.as_deref() {
+        Some("h264") => (None, "video/h264"),
+        Some("av1") => (Some(VideoCodec::Av1), "video/av1"),
+        _ => bail!("unsupported profile codec"),
+    };
     let mut viewers = Vec::new();
+    let mut timings = Vec::new();
     for token in tokens {
-        viewers.push(agent(&destination, token).await?);
+        let (observer, callbacks) = ProfileCallbacks::new();
+        viewers.push(agent(&destination, token, Some(observer), transport).await?);
+        timings.push(callbacks);
     }
     ensure!(!viewers.is_empty(), "missing viewer tokens");
-    let report = tokio::time::timeout(
+    let (source, reports) = tokio::time::timeout(
         FIRST_DECODE_BUDGET + sample + Duration::from_secs(3),
-        decoded(&publisher, &viewers, &publisher_id, &metrics, sample),
+        decoded(
+            &publisher,
+            &viewers,
+            timings,
+            &publisher_id,
+            &metrics,
+            sample,
+            codec,
+        ),
     )
     .await
     .context("cross-node decode deadline")??;
     disconnect(viewers.into_iter().chain([publisher])).await?;
-    let successful = report.iter().all(|viewer| viewer["outcome"] == "decoded");
     println!(
         "{}",
-        json!({"viewers": report, "sample_seconds": sample.as_secs()})
+        json!({"publisher": source, "viewers": reports, "sample_seconds": sample.as_secs()})
     );
     ensure!(
-        successful,
-        "not all viewers received and sustained decoded output"
+        source["publication"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+            && source["format"]["mime_type"] == mime
+            && source["format"]["clock_rate"] == 90_000,
+        "publisher did not admit the requested format"
     );
+    check_video_stats(&source, &source["format"], transport).context("publisher")?;
+    for viewer in reports {
+        let index = &viewer["viewer"];
+        ensure!(
+            viewer["outcome"] == "decoded",
+            "viewer {index} did not sustain decoded output"
+        );
+        ensure!(
+            viewer["source"] == source["publication"],
+            "viewer {index} decoded the wrong publication"
+        );
+        let callbacks = &viewer["native_callbacks"];
+        ensure!(
+            callbacks["count"].as_u64().is_some_and(|n| n > 0)
+                && callbacks["errors"] == 0
+                && callbacks["at_capacity"] == false,
+            "viewer {index} had missing or incomplete native decode observations"
+        );
+        ensure!(
+            callbacks["gaps_over_350_ms"] == 0,
+            "viewer {index} exceeded the native decode gap budget"
+        );
+        check_video_stats(&viewer, &source["format"], transport)
+            .with_context(|| format!("viewer {index}"))?;
+    }
     Ok(())
 }
 
@@ -112,14 +167,54 @@ async fn disconnect(agents: impl IntoIterator<Item = Agent>) -> Result<()> {
     .context("clients did not disconnect")?
 }
 
-async fn agent(endpoint: &str, token: String) -> Result<Agent> {
-    agent_with_observer(endpoint, token, None).await
+// Restrict the client's ICE choices without changing the installed server or
+// inventing candidates. The selected pair is checked separately on live RTP.
+struct ProfileHttp {
+    client: reqwest::Client,
+    transport: String,
 }
 
-async fn agent_with_observer(
+impl AsyncHttpClient for ProfileHttp {
+    fn execute(&self, request: HttpRequest) -> HttpResult<'_> {
+        Box::pin(async move {
+            let offer =
+                request.method() == "POST" && request.uri().path() == "/api/v1/native/webrtc";
+            let mut response = AsyncHttpClient::execute(&self.client, request).await?;
+            if offer && response.status().is_success() {
+                let mut body: Value = serde_json::from_slice(response.body())?;
+                let answer = body["answer"].as_str().context("missing Native answer")?;
+                let mut found = false;
+                let mut filtered = String::new();
+                for line in answer.split_inclusive('\n') {
+                    if line.starts_with("a=candidate:") {
+                        let protocol = line
+                            .split_ascii_whitespace()
+                            .nth(2)
+                            .context("missing candidate protocol")?;
+                        if !protocol.eq_ignore_ascii_case(&self.transport) {
+                            continue;
+                        }
+                        found = true;
+                    }
+                    filtered.push_str(line);
+                }
+                if !found {
+                    return Err(format!("no {} candidate in Native answer", self.transport).into());
+                }
+                body["answer"] = Value::String(filtered);
+                *response.body_mut() = serde_json::to_vec(&body)?;
+                response.headers_mut().remove("content-length");
+            }
+            Ok(response)
+        })
+    }
+}
+
+async fn agent(
     endpoint: &str,
     token: String,
     observer: Option<DecodedVideoObserver>,
+    transport: Option<&str>,
 ) -> Result<Agent> {
     let mut config = Config::new(AgentConfig {
         endpoint: endpoint.into(),
@@ -129,7 +224,14 @@ async fn agent_with_observer(
     });
     config.decoded_video_observer = observer;
     let http = reqwest::Client::builder().no_proxy().build()?;
-    Ok(Agent::spawn(config, Host::new(Box::new(http)).with_loopback_interfaces()).await?)
+    let client: Box<dyn AsyncHttpClient> = match transport {
+        Some(protocol) => Box::new(ProfileHttp {
+            client: http,
+            transport: protocol.into(),
+        }),
+        None => Box::new(http),
+    };
+    Ok(Agent::spawn(config, Host::new(client).with_loopback_interfaces()).await?)
 }
 
 async fn joined(agent: &Agent) -> Result<()> {
@@ -153,39 +255,86 @@ async fn joined(agent: &Agent) -> Result<()> {
     }
 }
 
+// Sample before SDK polling, not at UI presentation. A 10 fps
+// source produces fewer than 1024 frames even over the full 98 s profile deadline.
+struct ProfileCallbacks(mpsc::Receiver<Option<Instant>>);
+
+impl ProfileCallbacks {
+    fn new() -> (DecodedVideoObserver, Self) {
+        let (tx, rx) = mpsc::channel(1024);
+        let observer = DecodedVideoObserver::new(move |event| {
+            let at = Instant::from_std(event.observed_at);
+            let _ = tx.try_send(event.frame.is_ok().then_some(at));
+        });
+        (observer, Self(rx))
+    }
+
+    fn report(mut self, start: Instant) -> Value {
+        let count = self.0.len();
+        let mut errors = 0;
+        let mut late = 0;
+        let mut peak = (Duration::ZERO, Duration::ZERO);
+        let mut previous = None;
+        for _ in 0..count {
+            let Ok(Some(at)) = self.0.try_recv() else {
+                errors += 1;
+                continue;
+            };
+            if let Some(last) = previous.replace(at) {
+                peak = peak.max((at - last, at - start));
+                late += u32::from(at - last > DECODE_GAP);
+            }
+        }
+        json!({
+            "count": count, "errors": errors, "at_capacity": count == self.0.max_capacity(),
+            "peak_gap_ms": peak.0.as_millis(), "peak_gap_end_ms": peak.1.as_millis(),
+            "gaps_over_350_ms": late,
+        })
+    }
+}
+
 async fn decoded(
     publisher: &Agent,
     viewers: &[Agent],
+    timings: Vec<ProfileCallbacks>,
     publisher_id: &str,
     metrics: &str,
     sample: Duration,
-) -> Result<Vec<Value>> {
+    codec: Option<VideoCodec>,
+) -> Result<(Value, Vec<Value>)> {
     let camera = publisher.create_video_input(Default::default()).await?;
     let publication = publisher
         .video(CAMERA.into())?
-        .publish(Default::default())?;
+        .publish(VideoPublishOptions {
+            codec,
+            ..Default::default()
+        })?;
     let _pipe = camera.pipe_to(&publication)?;
     let start = Instant::now();
     publisher.join(ROOM.into())?;
     let mut playback = JoinSet::new();
-    for (index, viewer) in viewers.iter().enumerate() {
+    ensure!(viewers.len() == timings.len(), "missing viewer timing");
+    for (index, (viewer, callbacks)) in viewers.iter().zip(timings).enumerate() {
         let subscription = subscribe(viewer, publisher_id)?;
         let snapshots = viewer.snapshots();
+        let statistics = viewer.statistics();
         playback.spawn(async move {
             let attach = async {
                 let remote = subscription.observe(ReceiveMode::Decoded).await?;
-                next_frame(&remote).await?;
-                anyhow::Ok(remote)
+                let stamp = next_frame(&remote).await?;
+                anyhow::Ok((remote, stamp))
             };
-            let mut report =
-                match tokio::time::timeout_at(start + FIRST_DECODE_BUDGET, attach).await {
-                    Ok(Ok(remote)) => observe(remote, start, sample).await,
-                    Ok(Err(error)) => json!({
-                        "outcome": "failed", "error": error.to_string(),
-                        "failed_after_ms": start.elapsed().as_millis(),
-                    }),
-                    Err(_) => json!({"outcome": "first_decode_timeout"}),
-                };
+            let mut report = match tokio::time::timeout_at(start + FIRST_DECODE_BUDGET, attach)
+                .await
+            {
+                Ok(Ok((remote, stamp))) => observe(remote, stamp, start, sample, statistics).await,
+                Ok(Err(error)) => json!({
+                    "outcome": "failed", "error": error.to_string(),
+                    "failed_after_ms": start.elapsed().as_millis(),
+                }),
+                Err(_) => json!({"outcome": "first_decode_timeout"}),
+            };
+            report["native_callbacks"] = callbacks.report(start);
             report["viewer"] = json!(index);
             report["connection"] = json!(
                 snapshots
@@ -199,25 +348,26 @@ async fn decoded(
     }
     joined(publisher).await?;
     publication.ready().await?;
+    let peak_submit_gap = std::cell::Cell::new((Duration::ZERO, Duration::ZERO));
     let frames = async {
+        let mut previous = None;
         let mut ticker = tokio::time::interval(Duration::from_millis(100));
-        loop {
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        for sequence in 1..RESTORED_STAMP {
             ticker.tick().await;
-            let mut data = vec![180; LUMA];
-            data.resize(LUMA * 5 / 4, 90);
-            data.resize(LUMA * 3 / 2, 180);
+            // Gray code changes one block per picture. During binary carries,
+            // lossy AV1 can preserve only part of the transition (47 to 48
+            // decoded as 40), which looks like an unrelated earlier picture.
+            let gray = sequence ^ (sequence >> 1);
             camera
-                .submit(InputFrame::I420 {
-                    frame: I420Frame {
-                        width: WIDTH,
-                        height: HEIGHT,
-                        timestamp_us: camera.capture_time_us().await?,
-                        data,
-                        rotation_degrees: 0,
-                    },
-                })
+                .submit(stamp_frame(gray, camera.capture_time_us().await?))
                 .await?;
+            let at = start.elapsed();
+            if let Some(last) = previous.replace(at) {
+                peak_submit_gap.set(peak_submit_gap.get().max((at - last, at)));
+            }
         }
+        bail!("stamp range exhausted");
     };
     let collect = async {
         let mut reports = Vec::with_capacity(viewers.len());
@@ -228,7 +378,28 @@ async fn decoded(
             subscriptions.push(subscription);
         }
         check_single_session(metrics).await?;
-        anyhow::Ok(reports)
+        let admission = publication.state().admission;
+        let format = admission.effective_format.map(|format| {
+            let parameters: std::collections::BTreeMap<_, _> = format
+                .parameters
+                .into_iter()
+                .map(|p| (p.name, p.value))
+                .collect();
+            json!({
+                "mime_type": format.mime_type,
+                "clock_rate": format.clock_rate,
+                "parameters": parameters,
+            })
+        });
+        let source = json!({
+            "publication": admission.publication_id,
+            "peak_submit_gap_ms": peak_submit_gap.get().0.as_millis(),
+            "peak_submit_gap_end_ms": peak_submit_gap.get().1.as_millis(),
+            "generation": admission.connection_generation,
+            "format": format,
+            "rtc": video_stats(publisher.statistics().borrow().as_ref(), "outbound-rtp", "framesEncoded"),
+        });
+        anyhow::Ok((source, reports))
     };
     tokio::select! {
         result = frames => result,
@@ -661,19 +832,124 @@ async fn installed_recovery(
     result
 }
 
-async fn observe(remote: RemoteMedia, start: Instant, sample: Duration) -> Value {
+// A client can negotiate several idle transceivers. Only the unique stream
+// with actual frame progress identifies the codec used by this one-camera run.
+fn video_stats(stats: Option<&NativeStatistics>, direction: &str, frames: &str) -> Value {
+    let Some(stats) = stats else {
+        return Value::Null;
+    };
+    let Ok(records) = serde_json::from_slice::<Vec<Value>>(&stats.report_json) else {
+        return json!({"error": "invalid RTC statistics"});
+    };
+    let mut streams = records.iter().filter(|record| {
+        record["type"] == direction
+            && record["kind"] == "video"
+            && record[frames].as_u64().is_some_and(|count| count > 0)
+    });
+    let (Some(stream), None) = (streams.next(), streams.next()) else {
+        return json!({"error": "expected one active video stream"});
+    };
+    let lookup = |kind: &str, id: &Value| {
+        let id = id.as_str()?;
+        records
+            .iter()
+            .find(|record| record["type"] == kind && record["id"] == id)
+    };
+    let Some(codec) = lookup("codec", &stream["codecId"]) else {
+        return json!({"error": "missing active video codec"});
+    };
+    // Follow the active RTP stream, not a nominated pair on another transport.
+    // Keep addresses and credentials out of the profile.
+    let path = lookup("transport", &stream["transportId"]).and_then(|transport| {
+        let pair = lookup("candidate-pair", &transport["selectedCandidatePairId"])?;
+        let local = lookup("local-candidate", &pair["localCandidateId"])?;
+        let remote = lookup("remote-candidate", &pair["remoteCandidateId"])?;
+        Some(json!({
+            "local_protocol": local["protocol"],
+            "remote_protocol": remote["protocol"],
+            "remote_tcp_type": remote["tcpType"],
+            "ice": pair["state"],
+            "dtls": transport["dtlsState"],
+            "srtp": transport["srtpCipher"],
+        }))
+    });
+    json!({"generation": stats.generation, "codec": codec, "stream": stream, "path": path})
+}
+
+fn check_video_stats(client: &Value, format: &Value, transport: Option<&str>) -> Result<()> {
+    let rtc = &client["rtc"];
+    ensure!(
+        rtc["generation"].is_u64() && rtc["generation"] == client["generation"],
+        "missing or stale video statistics: {rtc}"
+    );
+    let path = &rtc["path"];
+    ensure!(
+        path["ice"] == "succeeded"
+            && path["dtls"] == "connected"
+            && path["srtp"]
+                .as_str()
+                .is_some_and(|cipher| !cipher.is_empty())
+            && path["local_protocol"] == path["remote_protocol"]
+            && path["local_protocol"].as_str().is_some_and(|actual| {
+                (actual == "udp" || (actual == "tcp" && path["remote_tcp_type"] == "passive"))
+                    && transport.is_none_or(|expected| actual == expected)
+            }),
+        "expected protected {} video path, got {path}",
+        transport.unwrap_or("UDP or TCP")
+    );
+    let codec = &rtc["codec"];
+    let mime = format["mime_type"]
+        .as_str()
+        .context("missing admitted MIME type")?;
+    let parameters = format["parameters"]
+        .as_object()
+        .context("missing admitted parameters")?;
+    let fmtp = codec["sdpFmtpLine"]
+        .as_str()
+        .context("missing negotiated fmtp")?;
+    ensure!(
+        codec["mimeType"]
+            .as_str()
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(mime))
+            && codec["clockRate"] == format["clock_rate"]
+            && parameters.iter().all(|(name, value)| {
+                fmtp.split(';')
+                    .filter_map(|field| field.trim().split_once('='))
+                    .any(|(key, actual)| key == name && value == actual)
+            }),
+        "expected admitted format {format}, got {codec}"
+    );
+    Ok(())
+}
+
+async fn observe(
+    remote: RemoteMedia,
+    first_stamp: u32,
+    start: Instant,
+    sample: Duration,
+    statistics: tokio::sync::watch::Receiver<Option<NativeStatistics>>,
+) -> Value {
     let first = Instant::now();
     let mut error = None;
     let stop = first + sample;
     let mut last = first;
-    let (mut frames, mut late_gaps, mut peak_gap) = (1, 0, Duration::ZERO);
+    let mut last_stamp = first_stamp;
+    let (mut frames, mut late_gaps) = (1u32, 0);
+    let mut peak_gap = (Duration::ZERO, Duration::ZERO);
     while Instant::now() < stop {
         let update = tokio::time::timeout_at(stop, next_frame(&remote)).await;
-        let gap = Instant::now() - last;
-        peak_gap = peak_gap.max(gap);
+        let at = Instant::now();
+        let gap = at - last;
+        peak_gap = peak_gap.max((gap, at - start));
         late_gaps += u64::from(gap > DECODE_GAP);
         match update {
-            Ok(Ok(())) => {}
+            Ok(Ok(stamp)) if stamp > last_stamp => last_stamp = stamp,
+            Ok(Ok(stamp)) => {
+                error = Some(format!(
+                    "decoded stamp {stamp} did not advance past {last_stamp}"
+                ));
+                break;
+            }
             Ok(Err(failed)) => {
                 error = Some(failed.to_string());
                 break;
@@ -686,35 +962,44 @@ async fn observe(remote: RemoteMedia, start: Instant, sample: Duration) -> Value
     json!({
         "outcome": if error.is_some() { "failed" } else if late_gaps > 0 { "deadline_miss" } else { "decoded" },
         "error": error,
+        "source": remote.source_track_id(),
+        "generation": remote.generation(),
+        "rtc": video_stats(statistics.borrow().as_ref(), "inbound-rtp", "framesDecoded"),
         "first_decode_ms": (first - start).as_millis(),
         "decoded_frames": frames,
+        "first_stamp": first_stamp,
+        "last_stamp": last_stamp,
+        "skipped_stamps": last_stamp - first_stamp + 1 - frames,
         "gaps_over_350_ms": late_gaps,
-        "peak_gap_ms": peak_gap.as_millis(),
+        "peak_gap_ms": peak_gap.0.as_millis(),
+        "peak_gap_end_ms": peak_gap.1.as_millis(),
     })
 }
 
-async fn next_frame(remote: &RemoteMedia) -> Result<()> {
+async fn next_frame(remote: &RemoteMedia) -> Result<u32> {
     loop {
         match remote.next().await {
             MediaStreamUpdate::Frame { frame } => {
                 let OutputFrame::I420 { frame } = frame.frame else {
                     bail!("native output was not decoded I420");
                 };
+                // Undo the Gray code before comparing source ordinals.
+                let mut stamp = read_stamp(&frame)?;
+                for shift in [1, 2, 4, 8] {
+                    stamp ^= stamp >> shift;
+                }
                 ensure!(
-                    (frame.width, frame.height) == (WIDTH, HEIGHT),
-                    "wrong decoded size"
+                    (1..RESTORED_STAMP).contains(&stamp),
+                    "invalid profile stamp {stamp}"
                 );
+                // Check the flat background below the stamp, away from block edges.
                 ensure!(
-                    frame.data.len() == LUMA * 3 / 2,
-                    "invalid decoded I420 layout"
-                );
-                ensure!(
-                    frame.data[..LUMA]
+                    frame.data[LUMA - WIDTH as usize * 16..LUMA]
                         .iter()
-                        .all(|sample| sample.abs_diff(180) <= 12),
-                    "decoded pixels did not match the publisher"
+                        .all(|sample| sample.abs_diff(128) <= 12),
+                    "decoded background did not match the publisher"
                 );
-                return Ok(());
+                return Ok(stamp);
             }
             MediaStreamUpdate::Closed => bail!("video closed before decode"),
             _ => {}

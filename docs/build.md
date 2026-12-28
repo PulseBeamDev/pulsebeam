@@ -281,21 +281,48 @@ Local archive tests do not establish release readiness.
 
 ## Profile installed-binary media
 
-Run the release contract with a viewer sweep to compare revisions on the same
-Linux runner. Disable the test-result cache to take a new sample:
+Use the release configuration for timing comparisons. Run each revision on
+the same Linux runner with the test-result cache disabled:
 
 ```sh
-./bazel test //release:regional_media_contract --nocache_test_results --test_output=all \
+./bazel test --config=release //release:regional_media_contract \
+  --nocache_test_results --test_output=all \
   --test_arg=--profile-viewers --test_arg=1 --test_arg=4 \
   --test_arg=--profile-seconds --test_arg=4
 ```
 
-Each load point uses fresh, room-scoped identities for the publisher and viewers.
+The default publisher uses H.264. To profile AV1 instead, append
+`--test_arg=--profile-codec --test_arg=av1` to the command. To measure only
+ICE-TCP, append `--test_arg=--profile-transport=tcp`. Use `udp`
+instead for UDP only. Without this option, clients choose among the server's
+advertised candidates. This setting does not change the inter-node path.
+
+Each load point uses fresh, room-scoped identities. The check matches each
+viewer's decoded source to the admitted publication and verifies the active
+WebRTC codec, selected transport and media protection on both client legs.
+Client payload numbers are local to each connection.
+
 The `release-profile.json` test output contains first-decode latency, gaps between
 decoded frames, server CPU and resident memory, aggregate loopback bytes, and
-participant cleanup time. The sweep stops at the first point that misses its
-playback checks. Keep the raw report, including any incomplete point, with the
-binary digest and runner information.
+participant cleanup time. To investigate a stall, compare the publisher's
+`peak_submit_gap_ms` with each viewer's `peak_gap_ms` (SDK delivery) and
+`native_callbacks.peak_gap_ms` (decoded frames before polling). Check the end
+times too: the largest gaps may occur at different times. None of these fields
+measure screen presentation.
+
+The publisher and viewer `rtc` fields are cumulative WebRTC snapshots, not
+deltas over the playback window. Retransmission packet counts can include
+padding and do not establish successful repairs.
+
+The sweep stops at the first point that misses its playback checks. For
+ICE-TCP, check `ice_tcp_admission_refusals` before interpreting timeouts.
+Viewers share a loopback address and can reach the per-IP limit. The counter
+measures refused attempts, not distinct viewers.
+
+Keep the raw report, including any incomplete point. It records the Bazel
+compilation mode and the server and client binary digests. Save the command
+too: `opt` alone does not identify the release configuration. Do not use
+`fastbuild` playback gaps to estimate release capacity.
 
 The fixture runs two server processes and all clients on one host, with a
 single regional path and one low-motion 160 × 96 source at 10 FPS. It does not

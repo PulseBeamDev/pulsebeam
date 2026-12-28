@@ -51,8 +51,9 @@ def wait_for_cleanup(nodes, specs):
         wait_for(node, participants_gone, "publisher or viewer state did not return to baseline")
 
 
-def fabric_totals(specs):
+def path_totals(specs):
     # The process and interface counters include client traffic as well.
+    tcp_refusals = 0
     totals = dict.fromkeys(("udp_bytes_total", "primary_packets_total", "sessions_closed_total",
                            "feedback_age_seconds_count", "feedback_age_seconds_sum",
                            "pacing_delay_seconds_count", "pacing_delay_seconds_sum"), 0)
@@ -61,11 +62,12 @@ def fabric_totals(specs):
         assert status == 200
         for key in totals:
             totals[key] += sum(metric_values(metrics, "pulsebeam_fabric_" + key))
-    return totals
+        tcp_refusals += sum(metric_values(metrics, 'ice_tcp_rejected{reason="admission"}'))
+    return totals, tcp_refusals
 
 
 def run_profile(command, clients, nodes, specs, fanout, seconds, env):
-    initial_fabric = fabric_totals(specs)
+    initial_fabric, initial_refusals = path_totals(specs)
     before = [process_usage(node) for node in nodes]
     wire_before = loopback_received_bytes()
     start = time.monotonic()
@@ -74,8 +76,10 @@ def run_profile(command, clients, nodes, specs, fanout, seconds, env):
     elapsed = time.monotonic() - start
     wire_bytes = loopback_received_bytes() - wire_before
     after = [process_usage(node) for node in nodes]
-    fabric = {key: value - initial_fabric[key] for key, value in fabric_totals(specs).items()}
+    totals, refusals = path_totals(specs)
+    fabric = {key: value - initial_fabric[key] for key, value in totals.items()}
     sample = {"fabric": fabric, "fanout": fanout, "wall_seconds": elapsed, "loopback_received_bytes": wire_bytes,
+              "ice_tcp_admission_refusals": refusals - initial_refusals,
               "processes": [{"baseline_resident_kib": initial["resident_kib"],
                              **{**final, "cpu_seconds": final["cpu_seconds"] - initial["cpu_seconds"]}}
                             for initial, final in zip(before, after)], "exit": result.returncode}
@@ -99,7 +103,7 @@ def run_profile(command, clients, nodes, specs, fanout, seconds, env):
 
 
 def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
-                           fanouts, profile_seconds):
+                           fanouts, profile_seconds, profile_codec, profile_transport, compilation_mode):
     directory.mkdir()
     recovery = not profile_seconds
     fixture = json.loads(subprocess.check_output(
@@ -166,12 +170,16 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
         with serve(index):
             pass
     ids = [state(index, "membership-state.json")["node_id"] for index in range(len(paths))]
+    # Interest capacity counts selectors per handle, not distinct publications.
+    # Budget concurrent discovery, lookup and receiver preparation for the
+    # largest wave, including overlap while handles are being replaced.
+    interests = 64 if recovery else max(64, 8 * max(fanouts))
     roster = f'''[cluster.deployment.fabric.roster]
     ceiling = 1232
     namespaces = ["{fixture['registry']['projectId']}/release-roster"]
     normal_bps = 100000000
     failover_bps = 100000000
-    interests = 64
+    interests = {interests}
     declarations = 16
     repair = true
     gateways = []
@@ -330,18 +338,24 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
                 str(profile_seconds),
             ]
             report = {
+                "compilation_mode": compilation_mode,
                 "binary_sha256": sha256(binary),
+                "media_witness_sha256": sha256(media_tool),
                 "host": {"kernel": platform.release(), "architecture": platform.machine(),
                          "available_logical_cpus": len(os.sched_getaffinity(0))},
                 "topology": "two processes, one routed loopback path, clients on the same host",
-                "workload": "one low-motion 160x96 I420 source at 10 FPS, native SDK encoding",
+                "workload": "one numbered 160x96 I420 source at 10 FPS, native SDK encoding",
+                "requested_codec": profile_codec,
+                "requested_transport": profile_transport,
+                "interest_capacity": interests,
                 "sample_seconds": profile_seconds,
                 "samples": [],
             }
             output = Path(env["TEST_UNDECLARED_OUTPUTS_DIR"]) / "release-profile.json"
             print("release profile:", json.dumps(report), flush=True)
             for fanout, wave in zip(fanouts, fixture["waves"], strict=True):
-                sample = run_profile([*command, wave["publisher"]], {"tokens": wave["tokens"]},
+                clients = {"tokens": wave["tokens"], "codec": profile_codec, "transport": profile_transport}
+                sample = run_profile([*command, wave["publisher"]], clients,
                                      [first, restarted], specs, fanout, profile_seconds, env)
                 report["samples"].append(sample)
                 output.write_text(json.dumps(report, indent=2) + "\n")
@@ -430,13 +444,16 @@ def main():
     parser.add_argument("--local", required=True, type=Path)
     parser.add_argument("--auth-fixture", required=True, type=Path)
     parser.add_argument("--media-witness", required=True, type=Path)
+    parser.add_argument("--compilation-mode", required=True)
     parser.add_argument("--profile-viewers", type=int, nargs="+", default=[1])
     parser.add_argument("--profile-seconds", type=int, default=0)
+    parser.add_argument("--profile-codec", choices=("h264", "av1"))
+    parser.add_argument("--profile-transport", choices=("udp", "tcp"))
     args = parser.parse_args()
     if not (0 <= args.profile_seconds <= 60 and all(1 <= n <= 128 for n in args.profile_viewers)):
         parser.error("profile supports 1..128 viewers per point and up to 60 seconds per sample")
-    if not args.profile_seconds and args.profile_viewers != [1]:
-        parser.error("a viewer sweep needs a nonzero profiling interval")
+    if not args.profile_seconds and (args.profile_viewers != [1] or args.profile_codec or args.profile_transport):
+        parser.error("a viewer sweep, codec or transport selection needs a nonzero profiling interval")
 
     # The installed CLI binds the RTC listener to a wildcard. Run it in the
     # test sandbox's private network so that wildcard can only reach loopback.
@@ -451,7 +468,8 @@ def main():
         receipt["binary_sha256"] = archive_binary(archive, out=binary)
         recovery = smoke_enrolled_restart(
             binary, args.auth_fixture.resolve(), args.media_witness.resolve(), root / "runtime", loopback_env(root),
-            args.profile_viewers, args.profile_seconds,
+            args.profile_viewers, args.profile_seconds, args.profile_codec or "h264", args.profile_transport,
+            args.compilation_mode,
         )
     if recovery is not None:
         receipt["installed_recovery"] = recovery

@@ -177,6 +177,7 @@ py_test(
         "--local", "$(rootpath :local)",
         "--auth-fixture", "$(rootpath :auth_fixture)",
         "--media-witness", "$(rootpath :media_witness)",
+        "--compilation-mode", "$(COMPILATION_MODE)",
     ],
     data = [":local", ":auth_fixture", ":media_witness"],
     tags = ["block-network", "no-remote-exec"],
