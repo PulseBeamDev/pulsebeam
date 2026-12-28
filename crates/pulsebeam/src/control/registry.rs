@@ -1,8 +1,7 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 #[cfg(test)]
 use crate::entity::RoomId;
-use std::ops::Bound::{Excluded, Unbounded};
 
 use crate::{
     SocketBinding,
@@ -51,12 +50,6 @@ impl ParticipantMeta {
     }
 }
 
-#[derive(Default)]
-struct RoomParticipants {
-    version: u64,
-    ordered: BTreeMap<String, ParticipantId>,
-}
-
 pub(super) struct Registered {
     owner: pulsebeam_app::owner::Owner,
     pub(super) meta: ParticipantMeta,
@@ -66,8 +59,6 @@ pub(super) struct Registered {
 pub struct RoomRegistry {
     connections: HashMap<ConnectionId, Registered>,
     endpoints: HashMap<EndpointKey, ConnectionId>,
-    participants_by_room: HashMap<ProjectRoomKey, RoomParticipants>,
-    catalog_version: u64,
 }
 
 impl RoomRegistry {
@@ -75,14 +66,13 @@ impl RoomRegistry {
         Self {
             connections: HashMap::new(),
             endpoints: HashMap::new(),
-            participants_by_room: HashMap::new(),
-            catalog_version: 0,
         }
     }
 
     #[cfg(test)]
     pub(super) fn has_room(&self, room: &ProjectRoomKey) -> bool {
-        self.participants_by_room.contains_key(room)
+        self.connections()
+            .any(|meta| meta.scope.joined_room().as_ref() == Some(room))
     }
     #[cfg(test)]
     pub fn add_participant(
@@ -169,75 +159,6 @@ impl RoomRegistry {
     }
 
     #[cfg(test)]
-    pub fn local_participant_ids_in_room(&self, room_id: &ProjectRoomKey) -> Vec<ParticipantId> {
-        self.ordered_participants_in_room(room_id, None)
-            .map(|(_, participant, _)| participant)
-            .collect()
-    }
-
-    pub fn ordered_participants_in_room<'a>(
-        &'a self,
-        room_id: &ProjectRoomKey,
-        after: Option<&'a str>,
-    ) -> impl Iterator<Item = (&'a str, ParticipantId, &'a ParticipantMeta)> + 'a {
-        let room = *room_id;
-        self.participants_by_room
-            .get(room_id)
-            .into_iter()
-            .flat_map(move |participants| {
-                participants
-                    .ordered
-                    .range::<str, _>((after.map_or(Unbounded, Excluded), Unbounded))
-            })
-            .filter_map(move |(canonical, participant)| {
-                self.get_endpoint(EndpointKey {
-                    room,
-                    participant: *participant,
-                })
-                .map(|meta| (canonical.as_str(), *participant, meta))
-            })
-    }
-
-    pub(super) fn catalog_version(&self) -> u64 {
-        self.catalog_version
-    }
-
-    pub(super) fn room_catalog_version(&self, room: ProjectRoomKey) -> u64 {
-        self.participants_by_room
-            .get(&room)
-            .map_or(0, |room| room.version)
-    }
-
-    fn touch_catalog(&mut self, room: ProjectRoomKey) {
-        self.catalog_version = self
-            .catalog_version
-            .checked_add(1)
-            .unwrap_or_else(|| pulsebeam_runtime::fatal!("registry catalog version exhausted"));
-        if let Some(participants) = self.participants_by_room.get_mut(&room) {
-            participants.version = self.catalog_version;
-        }
-    }
-
-    fn index_participant(&mut self, room: ProjectRoomKey, participant: ParticipantId) {
-        self.participants_by_room
-            .entry(room)
-            .or_default()
-            .ordered
-            .insert(participant.to_string(), participant);
-        self.touch_catalog(room);
-    }
-
-    fn unindex_participant(&mut self, room: ProjectRoomKey, participant: ParticipantId) {
-        if let Some(participants) = self.participants_by_room.get_mut(&room) {
-            participants.ordered.remove(&participant.to_string());
-            if participants.ordered.is_empty() {
-                self.participants_by_room.remove(&room);
-            }
-            self.touch_catalog(room);
-        }
-    }
-
-    #[cfg(test)]
     pub fn commit_candidate(
         &mut self,
         participant_id: ParticipantId,
@@ -296,10 +217,6 @@ impl RoomRegistry {
                 claim: Some(claim),
             },
         );
-        if previous.is_some() {
-            self.unindex_participant(room_id, participant_id);
-        }
-        self.index_participant(room_id, participant_id);
         Ok(previous)
     }
 
@@ -372,7 +289,6 @@ impl RoomRegistry {
         let meta = self.connections.remove(&connection_id)?.meta;
         if let Some(endpoint) = meta.endpoint() {
             self.endpoints.remove(&endpoint);
-            self.unindex_participant(endpoint.room, *participant_id);
         }
         Some(meta)
     }
@@ -400,9 +316,6 @@ impl RoomRegistry {
             && meta.participant_id == *participant_id
         {
             meta.authorization = authorization;
-            if let Some(room) = meta.scope.joined_room() {
-                self.touch_catalog(room);
-            }
         }
     }
 }
@@ -418,14 +331,13 @@ mod tests {
     use crate::{SocketId, entity::RoomId};
 
     #[test]
-    fn unjoined_commit_and_remove_leave_the_joined_catalog_unchanged() {
+    fn unjoined_commit_and_remove_preserve_another_connection() {
         let mut registry = RoomRegistry::new();
         let participant = crate::entity::fixture_participant_id();
         let room = room_id("stage");
         let joined = ProjectRoomKey::fixture(room);
         let socket = SocketId::new(0);
         registry.add_participant(participant, room, transport(0, 0));
-        let version = registry.catalog_version();
         let endpoint = EndpointKey {
             room: joined,
             participant,
@@ -488,7 +400,6 @@ mod tests {
             registry.get_endpoint(endpoint).unwrap().connection_id,
             joined_connection
         );
-        assert_eq!(registry.catalog_version(), version);
     }
 
     fn room_id(s: &str) -> RoomId {
@@ -508,7 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn identical_room_ids_in_different_projects_do_not_share_presence() {
+    fn identical_room_ids_in_different_projects_are_independent() {
         let mut registry = RoomRegistry::new();
         let first = ProjectRoomKey::fixture(room_id("stage"));
         let second = ProjectRoomKey {
@@ -527,12 +438,6 @@ mod tests {
                 SignalingProtocol::State,
             )
             .unwrap();
-        assert_eq!(
-            registry.local_participant_ids_in_room(&first),
-            vec![participant]
-        );
-        assert!(registry.local_participant_ids_in_room(&second).is_empty());
-        assert_eq!(registry.room_catalog_version(second), 0);
         assert!(!registry.has_room(&second));
         assert!(
             registry
@@ -571,10 +476,6 @@ mod tests {
                 .is_none()
         );
         assert_eq!(
-            registry.local_participant_ids_in_room(&second),
-            vec![participant]
-        );
-        assert_eq!(
             registry
                 .get_connection(connection)
                 .unwrap()
@@ -604,11 +505,6 @@ mod tests {
                 .unwrap(),
             first
         );
-        assert!(registry.local_participant_ids_in_room(&first).is_empty());
-        assert_eq!(
-            registry.local_participant_ids_in_room(&second),
-            vec![participant]
-        );
         assert_eq!(
             registry
                 .get_connection(other_connection)
@@ -619,126 +515,6 @@ mod tests {
                 .unwrap(),
             second
         );
-    }
-
-    #[test]
-    fn ordered_presence_seeks_are_scoped_and_follow_registry_lifetimes() {
-        let mut registry = RoomRegistry::new();
-        let room = room_id("catalog");
-        let other = room_id("other");
-        let mut expected = Vec::new();
-        for (slot, name) in (0..).zip(["zulu", "alpha", "bravo", "echo"]) {
-            let participant = ParticipantId::new(name).unwrap();
-            registry.add_participant(participant, room, transport(0, slot));
-            expected.push(participant.to_string());
-        }
-        expected.sort();
-        let first: Vec<_> = registry
-            .ordered_participants_in_room(&ProjectRoomKey::fixture(room), None)
-            .take(2)
-            .map(|(canonical, _, meta)| {
-                assert_eq!(meta.scope.room, Some(room));
-                assert!(registry.get_connection(meta.connection_id).is_some());
-                canonical.to_owned()
-            })
-            .collect();
-        assert_eq!(first, expected[..2]);
-        let rest: Vec<_> = registry
-            .ordered_participants_in_room(
-                &ProjectRoomKey::fixture(room),
-                first.last().map(String::as_str),
-            )
-            .map(|(canonical, _, _)| canonical.to_owned())
-            .collect();
-        assert_eq!(rest, expected[2..]);
-        assert_eq!(
-            registry
-                .ordered_participants_in_room(&ProjectRoomKey::fixture(other), None)
-                .count(),
-            0
-        );
-        let moving = registry
-            .ordered_participants_in_room(&ProjectRoomKey::fixture(room), None)
-            .next()
-            .unwrap()
-            .1;
-        registry.remove_participant(&moving).unwrap();
-        registry.add_participant(moving, other, transport(1, 1));
-        assert_eq!(
-            registry
-                .ordered_participants_in_room(&ProjectRoomKey::fixture(room), None)
-                .count(),
-            3
-        );
-        assert_eq!(
-            registry.local_participant_ids_in_room(&ProjectRoomKey::fixture(other)),
-            vec![moving]
-        );
-        let connection = registry.get_participant(&moving).unwrap().connection_id;
-        assert!(registry.remove_incarnation(&moving, connection).is_some());
-        assert_eq!(
-            registry
-                .ordered_participants_in_room(&ProjectRoomKey::fixture(other), None)
-                .count(),
-            0
-        );
-        assert!(
-            !registry
-                .participants_by_room
-                .contains_key(&ProjectRoomKey::fixture(other))
-        );
-    }
-
-    #[test]
-    fn add_participant_creates_room_and_entry() {
-        let mut reg = RoomRegistry::new();
-        let rid = room_id("room-a");
-        let pid = participant_id();
-
-        reg.add_participant(pid, rid, transport(0, 1));
-
-        assert!(reg.has_room(&ProjectRoomKey::fixture(rid)));
-        let meta = reg.get_participant(&pid).expect("participant should exist");
-        assert_eq!(meta.scope.room, Some(rid));
-        assert_eq!(meta.transport, transport(0, 1));
-    }
-
-    #[test]
-    fn add_participant_increments_room_count() {
-        let mut reg = RoomRegistry::new();
-        let rid = room_id("room-b");
-        let pid1 = participant_id();
-        let pid2 = participant_id();
-
-        reg.add_participant(pid1, rid, transport(0, 1));
-        reg.add_participant(pid2, rid, transport(1, 1));
-
-        assert_eq!(
-            reg.local_participant_ids_in_room(&ProjectRoomKey::fixture(rid))
-                .len(),
-            2
-        );
-    }
-
-    #[test]
-    fn removing_and_adding_participant_updates_both_rooms() {
-        let mut reg = RoomRegistry::new();
-        let old_room = room_id("room-b-old");
-        let new_room = room_id("room-b-new");
-        let pid = participant_id();
-
-        reg.add_participant(pid, old_room, transport(0, 1));
-        reg.remove_participant(&pid).unwrap();
-        reg.add_participant(pid, new_room, transport(1, 1));
-
-        assert!(!reg.has_room(&ProjectRoomKey::fixture(old_room)));
-        assert_eq!(
-            reg.local_participant_ids_in_room(&ProjectRoomKey::fixture(new_room)),
-            [pid]
-        );
-        let meta = reg.get_participant(&pid).unwrap();
-        assert_eq!(meta.scope.room, Some(new_room));
-        assert_eq!(meta.transport, transport(1, 1));
     }
 
     #[test]
@@ -756,36 +532,6 @@ mod tests {
         let mut reg = RoomRegistry::new();
         let pid = participant_id();
         assert!(reg.remove_participant(&pid).is_none());
-    }
-
-    #[test]
-    fn room_is_immediately_deleted_after_last_participant_leaves() {
-        let mut reg = RoomRegistry::new();
-        let rid = room_id("room-d");
-        let pid = participant_id();
-
-        reg.add_participant(pid, rid, transport(0, 1));
-        reg.remove_participant(&pid);
-
-        assert!(!reg.has_room(&ProjectRoomKey::fixture(rid)));
-    }
-
-    #[test]
-    fn participant_can_rejoin_a_deleted_room() {
-        let mut reg = RoomRegistry::new();
-        let rid = room_id("room-f");
-        let pid1 = participant_id();
-        let pid2 = participant_id();
-
-        reg.add_participant(pid1, rid, transport(0, 1));
-        reg.remove_participant(&pid1);
-
-        reg.add_participant(pid2, rid, transport(1, 1));
-
-        assert_eq!(
-            reg.local_participant_ids_in_room(&ProjectRoomKey::fixture(rid)),
-            [pid2]
-        );
     }
 
     #[test]

@@ -50,7 +50,7 @@ struct Publication {
 struct RoomTrackTopology {
     catalog_version: u64,
     tracks: std::collections::BTreeMap<PublicationKey, Publication>,
-    by_publisher: HashMap<ParticipantId, BTreeSet<PublicationKey>>,
+    by_publisher: std::collections::BTreeMap<ParticipantId, BTreeSet<PublicationKey>>,
     by_incarnation: HashMap<(ParticipantId, ConnectionId), BTreeSet<PublicationKey>>,
     references: usize,
 }
@@ -215,6 +215,37 @@ impl TrackTopology {
 
     pub(crate) fn room_catalog_version(&self, room: ProjectRoomKey) -> u64 {
         self.rooms.get(&room).map_or(0, |room| room.catalog_version)
+    }
+
+    pub(super) fn next_publisher(
+        &self,
+        room: ProjectRoomKey,
+        after: Option<ParticipantId>,
+    ) -> Option<ParticipantId> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.rooms
+            .get(&room)?
+            .by_publisher
+            .range((after.map_or(Unbounded, Excluded), Unbounded))
+            .next()
+            .map(|(&publisher, _)| publisher)
+    }
+
+    pub(super) fn publisher_authority_changed(
+        &mut self,
+        endpoint: EndpointKey,
+        connection: ConnectionId,
+    ) {
+        if let Some(room) = self.rooms.get_mut(&endpoint.room)
+            && room
+                .by_incarnation
+                .contains_key(&(endpoint.participant, connection))
+        {
+            self.catalog_version = self.catalog_version.checked_add(1).unwrap_or_else(|| {
+                pulsebeam_runtime::fatal!("publication catalog version exhausted")
+            });
+            room.catalog_version = self.catalog_version;
+        }
     }
 
     pub(super) fn sources_by_publisher(
@@ -385,12 +416,13 @@ impl RoomTrackTopology {
             identity.publication_id,
         );
         debug_assert!(removed);
-        let publisher_removed = remove_indexed(
-            &mut self.by_publisher,
-            identity.publisher,
-            identity.publication_id,
-        );
-        debug_assert!(publisher_removed);
+        if let Some(ids) = self.by_publisher.get_mut(&identity.publisher) {
+            let removed = ids.remove(&identity.publication_id);
+            debug_assert!(removed);
+            if ids.is_empty() {
+                self.by_publisher.remove(&identity.publisher);
+            }
+        }
     }
 }
 

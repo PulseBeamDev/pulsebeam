@@ -29,7 +29,7 @@ type WatchKey = (ConnectionId, u64);
 struct CatalogCut {
     connection: ConnectionId,
     authorization: u64,
-    coverage: owner::Revision,
+    coverage: u64,
     member: Option<u64>,
 }
 
@@ -82,7 +82,7 @@ pub(super) struct CatalogRuntime {
     watches: BTreeMap<WatchKey, Watch>,
     member: member::Observations,
     page_cursors: Option<cursor::Codec>,
-    stamp: (u64, u64),
+    stamp: u64,
     reconcile_at: Option<Instant>,
     cursor: Option<WatchKey>,
     active: bool,
@@ -120,9 +120,9 @@ impl CatalogRuntime {
     }
 
     #[cfg(test)]
-    pub(super) fn skip_change_wake(&mut self, presence: u64, publications: u64) {
+    pub(super) fn skip_change_wake(&mut self, publications: u64) {
         assert!(!self.active);
-        self.stamp = (presence, publications);
+        self.stamp = publications;
     }
 
     pub(super) fn service(&mut self, controller: &mut ControllerActor) {
@@ -135,10 +135,7 @@ impl CatalogRuntime {
             self.active = true;
             self.again = true;
         }
-        let stamp = (
-            controller.core.registry.catalog_version(),
-            controller.lifecycle.catalog_version(),
-        );
+        let stamp = controller.lifecycle.catalog_version();
         if stamp != self.stamp {
             self.stamp = stamp;
             self.active = true;
@@ -213,7 +210,7 @@ impl CatalogRuntime {
             viewer: key.0,
             authorization: lease.revision,
         };
-        let mut local = owner::RoomQuery::authorized(controller, read_scope, lease.permissions())?;
+        let mut local = owner::RoomQuery::authorized(controller, read_scope)?;
         let now = Instant::now();
         if now.duration_since(watch.page.started) >= RECONCILE_INTERVAL {
             return Err(wire::FailureCode::ResourceGone);

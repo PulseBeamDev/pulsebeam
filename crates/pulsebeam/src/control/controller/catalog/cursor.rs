@@ -183,9 +183,7 @@ fn transcript(
 
 fn coverage(cut: &CatalogCut) -> [u8; 32] {
     let mut hash = Sha3_256::new();
-    let local = cut.coverage;
-    hash.update(local.presence.to_be_bytes());
-    hash.update(local.publications.to_be_bytes());
+    hash.update(cut.coverage.to_be_bytes());
     if let Some(revision) = cut.member {
         hash.update(revision.to_be_bytes());
     }

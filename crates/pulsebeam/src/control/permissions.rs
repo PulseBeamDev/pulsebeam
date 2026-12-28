@@ -128,31 +128,6 @@ impl ResourcePermissions {
         )
     }
 
-    pub(super) fn allows_source_at_room(
-        &self,
-        action: Action,
-        room: &str,
-        publisher: Option<&str>,
-        track: &Track,
-    ) -> bool {
-        let kind = match track {
-            Track::Audio(_) => TrackKind::Audio,
-            Track::Video(_) => TrackKind::Video,
-            Track::Data(_) => TrackKind::Data,
-        };
-        self.allows_at_room(
-            action,
-            room,
-            publisher,
-            Some(kind),
-            track
-                .meta()
-                .track_id
-                .as_ref()
-                .map(crate::entity::TrackId::as_str),
-        )
-    }
-
     pub(super) fn has_subscription_kind_in_room(&self, room: &str, kind: TrackKind) -> bool {
         match self {
             Self::Denied => false,

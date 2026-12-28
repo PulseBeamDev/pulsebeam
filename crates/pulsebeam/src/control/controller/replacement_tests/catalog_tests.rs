@@ -29,6 +29,17 @@ fn authorize(
     connection: ConnectionId,
     lease: &AuthorizationLease,
 ) {
+    let mut lease = lease.clone();
+    let ResourcePermissions::Grants { grants, .. } = &lease.permissions else {
+        unreachable!()
+    };
+    lease.authority.grants = grants.clone();
+    actor
+        .core
+        .registry
+        .renew(connection, lease.revision - 1, &lease)
+        .unwrap();
+    actor.catalog.revoke_observations(connection);
     actor
         .core
         .registry
@@ -38,12 +49,10 @@ fn authorize(
         .get_mut(&connection)
         .unwrap()
         .handler;
-    assert!(
-        native
-            .model
-            .authorization(i64::MAX, lease.revision, lease.permissions().clone())
-            .unwrap()
-    );
+    native
+        .model
+        .authorization(i64::MAX, lease.revision, lease.permissions().clone())
+        .unwrap();
     assert!(native.handoff.schedule());
 }
 
@@ -73,20 +82,6 @@ fn register_viewer_at(
     let viewer_room = RoomId::new("viewer-room").unwrap();
     let participant = ParticipantId::new("alice").unwrap();
     let transport = actor.core.reserve_transport(SocketId::new(0));
-    actor
-        .core
-        .registry
-        .commit_candidate(
-            participant,
-            ProjectRoomKey {
-                project,
-                room: viewer_room,
-            },
-            transport,
-            connection,
-            SignalingProtocol::State,
-        )
-        .unwrap();
     let mut lease = authorization_lease(
         u64::MAX,
         UNIX_EPOCH,
@@ -97,10 +92,25 @@ fn register_viewer_at(
     );
     lease.authority.project_id = project;
     lease.permissions = source_permissions(&["discover", "subscribe"]);
+    let ResourcePermissions::Grants { grants, .. } = &lease.permissions else {
+        unreachable!()
+    };
+    lease.authority.grants = grants.clone();
     actor
         .core
         .registry
-        .update_authorization(&participant, connection, lease.clone());
+        .commit_ranked_candidate(
+            participant,
+            ProjectRoomKey {
+                project,
+                room: viewer_room,
+            },
+            (transport, EndpointControl::pair().0),
+            ownership::ClaimRank::root(connection),
+            SignalingProtocol::State,
+            lease.clone(),
+        )
+        .unwrap();
     let (controller, endpoint) = handoff::pair(
         connection,
         actor.native_ready_tx.clone(),
@@ -226,10 +236,9 @@ async fn empty_catalog_recovers_a_lost_first_publisher_wake() {
                 assert!(track.is_some());
                 // Consume the changed stamp without scheduling work. For coalescence
                 // the already staged original cut still owns the pending output.
-                actor.catalog.skip_change_wake(
-                    actor.core.registry.catalog_version(),
-                    actor.lifecycle.catalog_version(),
-                );
+                actor
+                    .catalog
+                    .skip_change_wake(actor.lifecycle.catalog_version());
             }
             "initial_page_2" | "query_page_2" => {
                 let (bytes, outcome) = frame.take().expect("staged cut");
@@ -347,80 +356,44 @@ async fn catalog_query_capacity_refuses_only_excess_work() {
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-async fn catalog_paginates_presence_independently_of_known_source_subscription() {
+async fn catalog_paginates_publications_without_exposing_idle_connections() {
     let (mut actor, _receivers) = actor_with_receivers(1);
     // Match the legacy project used by the Native unit-test source-room resolver.
     let project = crate::entity::ProjectId::from_bytes([
         0x01, 0x8f, 0x4f, 0x7c, 0x20, 0x00, 0x70, 0x00, 0x80, 0x00, 0, 0, 0, 0, 0, 1,
     ]);
     let source_room = RoomId::new("catalog-source").unwrap();
-    let mut ordered = Vec::new();
-    for index in 1..=80u8 {
-        let external = crate::entity::ParticipantId::new(&format!("presence-{index}")).unwrap();
-        let participant = external;
-        let transport = actor.core.reserve_transport(SocketId::new(0));
-        actor
-            .core
-            .registry
-            .commit_candidate(
-                participant,
-                ProjectRoomKey {
-                    project,
-                    room: source_room,
-                },
-                transport,
-                connection_id(index),
-                SignalingProtocol::State,
-            )
-            .unwrap();
-        ordered.push(participant.as_str().to_owned());
+    let room = ProjectRoomKey {
+        project,
+        room: source_room,
+    };
+    let mut published = std::collections::BTreeMap::new();
+    for i in 1..=24u8 {
+        let name = format!("publisher-{i}");
+        published.insert(
+            name.clone(),
+            publish_catalog_audio_at(&mut actor, room, &name, connection_id(i)),
+        );
     }
-    ordered.sort();
-    let publisher = ordered.last().unwrap().parse::<ParticipantId>().unwrap();
-    let publisher_connection = actor
-        .core
-        .registry
-        .get_participant(&publisher)
-        .unwrap()
-        .connection_id;
-    let mut publisher_lease = authorization_lease(
-        u64::MAX,
-        UNIX_EPOCH,
-        pulsebeam_runtime::time::Instant::now(),
-        "catalog-source",
-        source_room,
-        publisher,
-    );
-    publisher_lease.authority.project_id = project;
+    let transport = actor.core.reserve_transport(SocketId::new(0));
     actor
         .core
         .registry
-        .update_authorization(&publisher, publisher_connection, publisher_lease);
-    let track = crate::control::native::fixture::audio_track(crate::track::TrackMeta {
-        room: crate::entity::ProjectRoomKey {
-            project,
-            room: source_room,
-        },
-        id: crate::entity::fixture_publication_at(
-            publisher_connection,
-            crate::entity::TrackKind::Audio,
-            "events",
-            std::num::NonZeroU64::new(1).unwrap(),
-        ),
-        origin: publisher,
-        connection_id: publisher_connection,
-        track_id: Some(crate::entity::TrackId::new("events").unwrap()),
-    });
+        .commit_candidate(
+            ParticipantId::new("idle").unwrap(),
+            room,
+            transport,
+            connection_id(80),
+            SignalingProtocol::State,
+        )
+        .unwrap();
+    let track = published.last_key_value().unwrap().1.clone();
     let (participant, connection, mut lease, mut endpoint) = register_viewer_at(
         &mut actor,
         project,
         connection_id(200),
         receiver_resources(),
     );
-    actor.handle_endpoint_event((
-        publisher_connection,
-        EndpointEvent::TrackPublished(track.clone()),
-    ));
     // Establish a named receiver before the first catalog cut exists.
     request_receiver(&mut actor, &endpoint, &receiver_request(&track));
     confirm_receiver(&mut actor, &mut endpoint, &track);
@@ -483,24 +456,20 @@ async fn catalog_paginates_presence_independently_of_known_source_subscription()
         panic!("catalog cut did not complete");
     };
     let (present, publications) = collect(&mut actor, &mut endpoint, first_request(1));
-    assert_eq!(present, ordered);
-    assert_eq!(publications, [track.id().as_str()]);
+    assert_eq!(present, published.keys().cloned().collect::<Vec<_>>());
+    assert_eq!(
+        publications,
+        published
+            .values()
+            .map(|t| t.id().as_str())
+            .collect::<Vec<_>>()
+    );
     let first = native::page(read(&mut actor, &mut endpoint, &first_request(40)));
     let Progress::NextCursor(old_cursor) = first.progress.unwrap() else {
-        panic!("presence set must span pages");
+        panic!("publisher set must span pages");
     };
-    let removed = ordered.remove(0).parse::<ParticipantId>().unwrap();
-    let incarnation = actor
-        .core
-        .registry
-        .get_participant(&removed)
-        .unwrap()
-        .connection_id;
-    actor
-        .core
-        .registry
-        .remove_incarnation(&removed, incarnation)
-        .unwrap();
+    let (_, removed) = published.pop_first().unwrap();
+    actor.remove_incarnation(removed.meta().origin, removed.meta().connection_id);
     let continuation = wire::ControlCatalogRequest {
         request: 41,
         cursor: old_cursor,
@@ -512,7 +481,7 @@ async fn catalog_paginates_presence_independently_of_known_source_subscription()
     );
     assert_eq!(
         collect(&mut actor, &mut endpoint, first_request(50)).0,
-        ordered
+        published.keys().cloned().collect::<Vec<_>>()
     );
 
     lease.revision = 2;
@@ -532,7 +501,10 @@ async fn catalog_paginates_presence_independently_of_known_source_subscription()
     authorize(&mut actor, participant, connection, &lease);
     assert_eq!(
         collect(&mut actor, &mut endpoint, first_request(120)).1,
-        [track.id().as_str()]
+        published
+            .values()
+            .map(|t| t.id().as_str())
+            .collect::<Vec<_>>()
     );
     assert!(
         endpoint.command().is_none(),
@@ -546,7 +518,7 @@ async fn catalog_paginates_presence_independently_of_known_source_subscription()
     finish_receiver_revocation(&mut actor, &mut endpoint, 4);
     assert_eq!(
         collect(&mut actor, &mut endpoint, first_request(160)).0,
-        ordered
+        published.keys().cloned().collect::<Vec<_>>()
     );
     assert!(endpoint.command().is_none());
 }

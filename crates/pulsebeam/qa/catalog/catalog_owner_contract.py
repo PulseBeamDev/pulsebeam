@@ -23,7 +23,7 @@ CUT = (
 CURSOR = (
     "control::controller::catalog::tests::continuations_are_scoped_to_the_exact_cut_and_expire",
     WATCH + "native::native_catalog_retries_and_paginates_one_coherent_cut",
-    WATCH + "catalog_paginates_presence_independently_of_known_source_subscription",
+    WATCH + "catalog_paginates_publications_without_exposing_idle_connections",
 )
 
 

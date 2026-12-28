@@ -5,15 +5,16 @@ use crate::{
     entity::{PublicationId, TrackScope},
     track::Track,
 };
+use pulsebeam_core::fabric::discovery::{Snapshot, View};
 use pulsebeam_runtime::sync::watch;
-use std::{collections::BTreeMap, task::Poll};
+use std::task::Poll;
 
 /// Literal lookups and selectors resolve names, never packet selections.
 pub(super) struct Read {
     subscription: pulsebeam_app::owner::Subscription,
     _interest: InterestLease,
     pub(super) delegated: Option<PublicationId>,
-    matches: watch::Receiver<Option<BTreeMap<PublicationId, Publication>>>,
+    matches: watch::Receiver<Snapshot>,
 }
 
 impl Read {
@@ -47,7 +48,7 @@ impl Read {
         let guard = subscription.guard();
         let grants = app.authority().grants.clone();
         let (interest, prepared) = lifecycle.member_interest()?;
-        let (writer, matches) = watch::channel(None);
+        let (writer, matches) = watch::channel(Snapshot::Pending);
         let selected = delegated.as_ref().map(|p| p.id);
         prepared
             .submit(move |namespaces| {
@@ -75,13 +76,11 @@ impl Read {
                         move |_, _| live(),
                     )?
                 };
-                Ok(grant.with_view(move |revision, records| {
+                Ok(grant.with_view(move |snapshot| {
                     if !guard.current(crate::clock::unix_now()) {
                         return;
                     }
-                    writer.send_replace(
-                        revision.map(|_| records.map(|p| (p.id, p.clone())).collect()),
-                    );
+                    writer.send_replace(snapshot);
                     wake();
                 }))
             })
@@ -103,13 +102,9 @@ impl Read {
         }
     }
 
-    fn declared(
-        matches: &BTreeMap<PublicationId, Publication>,
-        lifecycle: &TrackLifecycle,
-        source: &Track,
-    ) -> bool {
+    fn declared(matches: &View, lifecycle: &TrackLifecycle, source: &Track) -> bool {
         matches
-            .get(&source.id().publication_id())
+            .get(source.id().publication_id())
             .and_then(|p| lifecycle.declared_source(source.meta().room, p))
             .is_some_and(|candidate| candidate.id() == source.id())
     }
@@ -120,8 +115,15 @@ impl Read {
         project: ProjectId,
         page: &mut SelectorPage,
     ) -> bool {
+        if self.matches.has_changed().is_err() {
+            return false;
+        }
         let view = self.matches.borrow();
-        let Some(matches) = view.as_ref().filter(|_| self.active()) else {
+        let Ok(Snapshot::Ready(matches)) = self
+            .subscription
+            .guard()
+            .read(&view, crate::clock::unix_now())
+        else {
             return false;
         };
         page.sources.retain(|(name, id)| {
@@ -149,7 +151,11 @@ impl Read {
             return Poll::Pending;
         }
         let view = self.matches.borrow();
-        let Some(matches) = &*view else {
+        let Ok(Snapshot::Ready(matches)) = self
+            .subscription
+            .guard()
+            .read(&view, crate::clock::unix_now())
+        else {
             return Poll::Pending;
         };
         match track {

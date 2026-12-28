@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    cluster::fabric::{edge::Publication, provision::InterestLease},
-    entity::SourceName,
-};
+use crate::{cluster::fabric::provision::InterestLease, entity::SourceName};
 use pulsebeam_runtime::sync::watch;
 
 #[derive(Default)]
@@ -19,29 +16,7 @@ struct Observation {
     reader: watch::Receiver<State>,
 }
 
-pub(super) enum State {
-    Pending,
-    Incomplete,
-    Ready(View),
-}
-
-pub(super) struct View {
-    pub(super) revision: u64,
-    publishers: BTreeMap<String, Vec<Publication>>,
-}
-
-impl View {
-    pub(super) fn records(&self, publisher: &str) -> &[Publication] {
-        self.publishers.get(publisher).map_or(&[], Vec::as_slice)
-    }
-
-    pub(super) fn next(&self, after: Option<&str>) -> Option<(&str, &[Publication])> {
-        self.publishers
-            .range::<str, _>((after.map_or(Unbounded, Excluded), Unbounded))
-            .next()
-            .map(|(key, values)| (key.as_str(), values.as_slice()))
-    }
-}
+pub(super) use pulsebeam_core::fabric::discovery::Snapshot as State;
 
 impl Observations {
     pub(super) fn remove(&mut self, connection: ConnectionId) {
@@ -129,27 +104,10 @@ impl Observations {
                             && SourceName::resolve(room, p).is_some()
                     })
                     .ok_or(crate::cluster::fabric::interest::Error::Denied)?;
-                Ok(grant.with_view(move |revision, publications| {
-                    if !guard.current(crate::clock::unix_now()) {
-                        return;
+                Ok(grant.with_view(move |snapshot| {
+                    if guard.current(crate::clock::unix_now()) {
+                        writer.send_replace(snapshot);
                     }
-                    let Some(revision) = revision else {
-                        writer.send_replace(State::Incomplete);
-                        return;
-                    };
-                    let mut publishers = BTreeMap::<String, Vec<Publication>>::new();
-                    for publication in publications {
-                        if let Some(name) = SourceName::resolve(room, publication) {
-                            publishers
-                                .entry(name.participant.as_str().to_owned())
-                                .or_default()
-                                .push(publication.clone());
-                        }
-                    }
-                    writer.send_replace(State::Ready(View {
-                        revision,
-                        publishers,
-                    }));
                 }))
             })
             .map_err(|_| capacity)?;

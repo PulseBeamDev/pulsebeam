@@ -14,10 +14,7 @@ fn continuations_are_scoped_to_the_exact_cut_and_expire() {
         connection: ConnectionId::new(),
         authorization: 1,
         member: Some(11),
-        coverage: owner::Revision {
-            presence: 2,
-            publications: 3,
-        },
+        coverage: 3,
     };
     let position = Position {
         after: Some("canonical-last".into()),
@@ -36,13 +33,11 @@ fn continuations_are_scoped_to_the_exact_cut_and_expire() {
         continuation.require_current(&codec, now, Some(&cut)),
         Ok(())
     );
-    let mut presence = cut.clone();
-    presence.coverage.presence += 1;
     let mut publications = cut.clone();
-    publications.coverage.publications += 1;
+    publications.coverage += 1;
     let mut discovery = cut.clone();
     discovery.member = Some(12);
-    for changed in [presence, publications, discovery] {
+    for changed in [publications, discovery] {
         assert_eq!(
             continuation.require_current(&codec, now, Some(&changed)),
             Err(wire::FailureCode::ResourceGone)

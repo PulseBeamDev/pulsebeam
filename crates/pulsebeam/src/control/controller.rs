@@ -5596,7 +5596,7 @@ mod replacement_tests {
             assert_eq!(stale.status(), StatusCode::PRECONDITION_FAILED);
             assert_eq!(stale.headers()["etag"], "\"auth-2\"");
 
-            let catalog_version = actor.core.registry.catalog_version();
+            let catalog_version = actor.lifecycle.catalog_version();
             let mut unjoined = Vec::new();
             for key in [
                 "38cfc1cf-b1f3-46d1-abb1-83ae19f89481",
@@ -5652,7 +5652,7 @@ mod replacement_tests {
                     .all(|connection| actor.current_incarnation(http_participant, *connection))
             );
             assert!(actor.current_incarnation(http_participant, http_connection));
-            assert_eq!(actor.core.registry.catalog_version(), catalog_version);
+            assert_eq!(actor.lifecycle.catalog_version(), catalog_version);
 
             let owner = actor
                 .core

@@ -194,10 +194,7 @@ async fn native_catalog_retries_and_paginates_one_coherent_cut() {
     continuation.cursor = read_cursor(&mut actor, &mut endpoint, &first);
     let mut renewed = lease.clone();
     renewed.revision = lease.revision.checked_add(1).unwrap();
-    actor
-        .core
-        .registry
-        .update_authorization(&participant, connection, renewed);
+    authorize(&mut actor, participant, connection, &renewed);
     failure(
         exchange(&mut actor, &mut endpoint, &continuation).1,
         wire::FailureCode::ResourceGone,

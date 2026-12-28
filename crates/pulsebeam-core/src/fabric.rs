@@ -530,6 +530,8 @@ impl Form {
 pub mod canonical;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cutoff;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod discovery;
 pub mod media_source;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod selector;

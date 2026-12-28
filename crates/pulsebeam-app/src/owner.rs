@@ -8,6 +8,7 @@ use pulsebeam_core::{
     fabric::{
         Profile,
         cutoff::{Control, Guard, Lease},
+        discovery::Snapshot,
     },
     identity::{ConnectionId, ProjectId, PublicationId, PublicationKey, RoomId},
 };
@@ -213,6 +214,21 @@ impl Owner {
         })
     }
 
+    pub fn discover(
+        &self,
+        project: ProjectId,
+        room: RoomId,
+        now: u64,
+    ) -> Result<Discovery<'_>, Refusal> {
+        self.admission(now)?;
+        if project != self.authority.project_id
+            || !self.authority.grants.may_discover(room.as_str())
+        {
+            return Err(Refusal::Denied);
+        }
+        Ok(Discovery { owner: self, room })
+    }
+
     pub fn observe(&self, room: RoomId, pattern: Pattern, now: u64) -> Result<Watch, TrackRefusal> {
         let epoch = self.admission(now).map_err(|_| TrackRefusal::Denied)?;
         let interest = pattern.room(
@@ -269,8 +285,25 @@ pub struct ViewGuard {
 }
 
 impl ViewGuard {
+    pub fn read<'a>(&self, snapshot: &'a Snapshot, now: u64) -> Result<&'a Snapshot, Refusal> {
+        self.current(now).then_some(snapshot).ok_or(Refusal::Stale)
+    }
+
     pub fn current(&self, now: u64) -> bool {
         self.epoch.current(now) && self.resource.current(now)
+    }
+}
+
+pub struct Discovery<'a> {
+    owner: &'a Owner,
+    room: RoomId,
+}
+
+impl Discovery<'_> {
+    pub fn allows(&self, address: Address, now: u64) -> bool {
+        self.room == address.room
+            && self.owner.epoch.current(now)
+            && address.permitted(&self.owner.authority.grants, Action::Discover)
     }
 }
 

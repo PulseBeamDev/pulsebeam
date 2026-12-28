@@ -127,28 +127,28 @@ fn observer_cuts_advance_only_for_visible_changes_and_close_on_release() {
     let visible = Rc::new(Cell::new(true));
     let permission = visible.clone();
     let grant = Grant::observe(selector(None), move |p| p.id == P && permission.get()).with_view(
-        move |revision, publications| {
-            writer.send_replace(Some((
-                revision.unwrap(),
-                publications.map(|p| p.id).collect::<Vec<_>>(),
-            )));
+        move |snapshot| {
+            let Snapshot::Ready(view) = snapshot else {
+                panic!("expected a complete projection")
+            };
+            writer.send_replace(Some((view.revision, view.get(P).map(|p| p.id))));
         },
     );
     let _ = router.apply(Input::Acquire(FIRST, grant)).unwrap();
-    let (initial, empty) = reader.borrow_and_update().clone().unwrap();
-    assert!(empty.is_empty());
+    let (initial, empty) = reader.borrow_and_update().unwrap();
+    assert!(empty.is_none());
     let _ = router.apply(publish(Q)).unwrap();
     assert!(!reader.has_changed().unwrap());
     let _ = router.apply(publish(P)).unwrap();
-    let (next, contents) = reader.borrow_and_update().clone().unwrap();
+    let (next, contents) = reader.borrow_and_update().unwrap();
     assert!(next > initial);
-    assert_eq!(contents, [P]);
+    assert_eq!(contents, Some(P));
     assert_eq!(mask(&router, P), 0);
     visible.set(false);
     let _ = router.apply(Input::Reauthorize).unwrap();
-    let (revoked, empty) = reader.borrow_and_update().clone().unwrap();
+    let (revoked, empty) = reader.borrow_and_update().unwrap();
     assert!(revoked > next);
-    assert!(empty.is_empty());
+    assert!(empty.is_none());
     let _ = router.apply(Input::Release(FIRST)).unwrap();
     assert!(reader.has_changed().is_err());
 }

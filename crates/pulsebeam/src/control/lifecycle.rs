@@ -553,12 +553,27 @@ impl TrackLifecycle {
         self.topology.room_catalog_version(room)
     }
 
-    pub(super) fn fence_denied_publications(
+    pub(super) fn catalog_publishers(
         &self,
+        room: ProjectRoomKey,
+        after: Option<ParticipantId>,
+    ) -> Option<(ParticipantId, impl Iterator<Item = &Track>)> {
+        let participant = self.topology.next_publisher(room, after)?;
+        Some((
+            participant,
+            self.topology
+                .sources_by_publisher(EndpointKey { room, participant }, None),
+        ))
+    }
+
+    pub(super) fn fence_denied_publications(
+        &mut self,
         endpoint: EndpointKey,
         connection: ConnectionId,
         permissions: &ResourcePermissions,
     ) {
+        self.topology
+            .publisher_authority_changed(endpoint, connection);
         // Walk only this native publisher's bounded index, not its viewers.
         for track in self.publisher_sources(endpoint.room, endpoint.participant, connection) {
             if !permissions.allows_source(

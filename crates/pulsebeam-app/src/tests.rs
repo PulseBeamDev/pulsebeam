@@ -170,6 +170,57 @@ fn address() -> Address {
 }
 
 #[test]
+fn discovery_distinguishes_incomplete_from_empty_and_rechecks_delayed_reads() {
+    use pulsebeam_core::fabric::discovery::{Publication, Snapshot};
+    let project = ProjectId::new();
+    let connection = ConnectionId::new();
+    let auth = credential(project, vec![Action::Discover], 10);
+    let mut owner = Owner::bind(connection, auth.clone(), 1).unwrap();
+    let name = address();
+    let discovery = owner.discover(project, name.room, 1).unwrap();
+    assert!(discovery.allows(name, 1));
+    assert!(!discovery.allows(
+        Address {
+            room: RoomId::new("studio").unwrap(),
+            ..name
+        },
+        1
+    ));
+    assert!(owner.discover(ProjectId::new(), name.room, 1).is_err());
+    let watch = owner.observe(name.room, Pattern::default(), 1).unwrap();
+    let guard = watch.guard();
+    let left = Publication {
+        id: PublicationId::mint(),
+        origin: 1,
+        namespace: namespace(project, name.room),
+        key: "alice/audio/Mic".into(),
+        profile: Profile::Opus,
+    };
+    let right = Publication {
+        id: PublicationId::mint(),
+        ..left.clone()
+    };
+    let incomplete = Snapshot::project(None, [&left].into_iter());
+    assert!(matches!(
+        guard.read(&incomplete, 1),
+        Ok(Snapshot::Incomplete)
+    ));
+    let empty = Snapshot::project(Some(1), std::iter::empty());
+    assert!(matches!(guard.read(&empty,1),Ok(Snapshot::Ready(view)) if view.is_empty()));
+    let available = Snapshot::project(Some(2), [&left, &right].into_iter());
+    assert!(
+        matches!(guard.read(&available,1),Ok(Snapshot::Ready(view)) if view.get(left.id)==Some(&left) && view.get(right.id)==Some(&right))
+    );
+    let remaining = Snapshot::project(Some(3), [&right].into_iter());
+    assert!(
+        matches!(guard.read(&remaining,2),Ok(Snapshot::Ready(view)) if view.get(left.id).is_none() && view.get(right.id)==Some(&right))
+    );
+    assert!(guard.read(&remaining, 10).is_err());
+    owner.renew(connection, 1, auth, 3).unwrap();
+    assert!(guard.read(&available, 3).is_err());
+}
+
+#[test]
 fn key_preserves_case_and_does_not_identify_a_publication_lifetime() {
     let name = address();
     let first = PublicationKey::Audio(PublicationId::mint());

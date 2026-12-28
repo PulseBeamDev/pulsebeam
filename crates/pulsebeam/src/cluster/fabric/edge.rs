@@ -43,29 +43,20 @@ impl From<ConnectionId> for Target {
     }
 }
 
-/// Stable edge metadata. Route changes and declaration IDs do not constitute
-/// a new publication and must not be exposed as discovery changes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Publication {
-    pub id: PublicationId,
-    pub origin: u64,
-    pub namespace: String,
-    pub key: String,
-    pub profile: Profile,
-}
-impl Publication {
-    fn from_record(d: &Declare) -> Option<Self> {
-        Some(Self {
-            id: publication_id(&d.publication_id)?,
-            origin: d.origin,
-            namespace: d.namespace_id.clone(),
-            key: d.key.clone(),
-            profile: Profile::from_pt(u8::try_from(d.primary_pt).ok()?).ok()?,
-        })
-    }
+pub use pulsebeam_core::fabric::discovery::Publication;
+use pulsebeam_core::fabric::discovery::Snapshot;
+
+fn from_record(d: &Declare) -> Option<Publication> {
+    Some(Publication {
+        id: publication_id(&d.publication_id)?,
+        origin: d.origin,
+        namespace: d.namespace_id.clone(),
+        key: d.key.clone(),
+        profile: Profile::from_pt(u8::try_from(d.primary_pt).ok()?).ok()?,
+    })
 }
 
-type ProjectView = Box<dyn Fn(Option<u64>, &mut dyn Iterator<Item = &Publication>)>;
+type ProjectView = Box<dyn Fn(Snapshot)>;
 type InstallOutput = Box<dyn Fn(&Edge, OutputCutoff) -> bool>;
 
 /// The endpoint authorizes the selector before installation. Its predicate
@@ -85,10 +76,7 @@ impl Grant {
     }
 
     /// Publish a coalescible, authorized local cut, never a partial enumeration.
-    pub(crate) fn with_view(
-        mut self,
-        project: impl Fn(Option<u64>, &mut dyn Iterator<Item = &Publication>) + 'static,
-    ) -> Self {
+    pub(crate) fn with_view(mut self, project: impl Fn(Snapshot) + 'static) -> Self {
         self.project = Some(Box::new(project));
         self
     }
@@ -713,7 +701,7 @@ impl Edge {
                 if handle.known.get(&p).is_some_and(|known| known.available) {
                     continue;
                 }
-                let Some(publication) = Publication::from_record(record) else {
+                let Some(publication) = from_record(record) else {
                     continue;
                 };
                 if !grant.permits(&publication) {
@@ -752,14 +740,14 @@ impl Edge {
             if (changed || handle.initial || incomplete != handle.incomplete)
                 && let Some(project) = &grant.project
             {
-                project(
+                project(Snapshot::project(
                     (!incomplete).then_some(self.generation),
-                    &mut handle
+                    handle
                         .known
                         .values()
                         .filter(|known| !incomplete && known.available)
                         .map(|known| &known.publication),
-                );
+                ));
             }
             if handle.initial || incomplete != handle.incomplete {
                 emit(if incomplete {
