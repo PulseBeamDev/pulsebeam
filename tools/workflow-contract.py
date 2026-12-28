@@ -68,28 +68,30 @@ GATE_NAME = "name: Run complete non-privileged gate"
 # Require one unconditional shell success path, with the checker consuming the
 # same invocation's BEP and writing the report before the step can pass.
 GATE_STEP = r'''name: Run complete non-privileged gate
+        env:
+          SUITE: ${{ matrix.suite }}
         shell: bash
         run: |
           set -euo pipefail
           evidence=$(mktemp -d "$RUNNER_TEMP/qa-evidence.XXXXXX")
           read -r invocation < /proc/sys/kernel/random/uuid
-          ./bazel test --config=nativelink //:test --keep_going --test_output=errors \
+          ./bazel test --config=nativelink "//:$SUITE" --keep_going --test_output=errors \
             --zip_undeclared_test_outputs --nobuild_event_json_file_path_conversion \
             --remote_download_regex='bazel-out/.*/testlogs/.*' \
             --invocation_id="$invocation" --build_metadata="QA_CANDIDATE=$GITHUB_SHA" \
             --build_event_json_file="$evidence/test.bep.jsonl"
-          python3 -B tools/qa_evidence.py --bep "$evidence/test.bep.jsonl" \
+          python3 -B tools/qa_evidence.py --suite "$SUITE" --bep "$evidence/test.bep.jsonl" \
             --candidate "$GITHUB_SHA" --invocation-id "$invocation" --report "$evidence/qa-evidence.json"'''
 
 
 def ci_gate(text):
-    job = re.search(r"(?m)^jobs:\n  test:\n    runs-on: ubuntu-24\.04\n    steps:\n((?: {6}[^\n]*\n?|\n)*)\Z", text)
+    job = re.search(r"(?m)^jobs:\n  test:\n    strategy:\n      fail-fast: false\n      matrix:\n        suite: \[test, interop\]\n    runs-on: ubuntu-24\.04\n    steps:\n((?: {6}[^\n]*\n?|\n)*)\Z", text)
     if not job:
         return "expected the complete NativeLink gate on the Linux x86_64 runner"
     steps = re.split(r"(?m)^ {6}- ", job[1])[1:]
     gate = [index for index, step in enumerate(steps) if step.startswith(GATE_NAME)]
     if len(gate) != 1 or steps[gate[0]].rstrip() != GATE_STEP or text.count("./bazel test ") != 1:
-        return "expected one unconditional //:test invocation followed by the mandatory QA evidence postcheck"
+        return "expected an unconditional invocation per test suite followed by the mandatory QA evidence postcheck"
     expected_uploads = {"bazel-testlogs/**/test.outputs/outputs.zip",
                         "${{ runner.temp }}/qa-evidence.*/test.bep.jsonl",
                         "${{ runner.temp }}/qa-evidence.*/qa-evidence.json"}
@@ -108,6 +110,7 @@ def check_ci(path):
         return [f"{path}: {failure}"]
     gate_block = f"      - {GATE_STEP}\n"
     controls = {
+        "missing interop": text.replace("[test, interop]", "[test]"),
         "premature evidence upload": text.replace(gate_block, "") + gate_block,
         "omitted postcheck": text.replace(GATE_STEP, GATE_STEP.rsplit("\n          python3", 1)[0]),
         "conditional postcheck": text.replace("          python3", "          false && python3"),

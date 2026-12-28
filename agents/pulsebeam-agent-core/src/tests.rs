@@ -10,10 +10,10 @@ use crate::*;
 
 pub(crate) mod control;
 mod data_send;
-pub(crate) mod native_connection;
-pub(crate) mod native_media;
 mod reconciliation;
 mod room_intent;
+pub(crate) mod webrtc_connection;
+pub(crate) mod webrtc_media;
 
 const PARTICIPANT_URI: &str = "https://sfu.test/an%20opaque/path?value=%2Fexact";
 const VIDEO_INTENT_LOG_PREFIX: &str = "desired video subscriptions changed";
@@ -264,7 +264,7 @@ fn desired_video_intent_logs_do_not_follow_signaling_resends_or_reconnects() {
         generation,
         channel: cid,
     };
-    native_connection::activate(&mut agent, generation, cid);
+    webrtc_connection::activate(&mut agent, generation, cid);
     let Effect::Rtc(RtcEffect::RetireMedia {
         operation, mids, ..
     }) = next_without_data_timer(&mut agent)
@@ -618,7 +618,7 @@ fn next_effect(agent: &mut Agent) -> Effect {
     agent.next_effect_after_turn().expect("expected effect")
 }
 
-fn native_request(agent: &mut Agent, generation: Generation) -> (OperationId, HttpRequest) {
+fn webrtc_request(agent: &mut Agent, generation: Generation) -> (OperationId, HttpRequest) {
     let effect = next_without_data_timer(agent);
     let Effect::Http(HttpEffect::Request {
         operation,
@@ -684,7 +684,7 @@ fn begin_admission(
             resources: resources(cid),
         }))
         .unwrap();
-    let (operation, request) = native_request(agent, generation);
+    let (operation, request) = webrtc_request(agent, generation);
     assert_eq!(request.method, HttpMethod::Post);
     assert_eq!(request.uri, "https://sfu.test/api/v1/native/webrtc");
     assert_eq!(
@@ -809,7 +809,7 @@ fn disconnected_credential_update_is_used_for_next_http_admission() {
             resources: resources(channel(9)),
         }))
         .unwrap();
-    let (operation, request) = native_request(&mut agent, generation);
+    let (operation, request) = webrtc_request(&mut agent, generation);
     agent
         .command(AgentCommand::RenewAuthorization(
             "changed-during-create".into(),
@@ -825,7 +825,7 @@ fn disconnected_credential_update_is_used_for_next_http_admission() {
 }
 
 #[test]
-fn native_resource_rejection_is_nonfatal_without_advancing_accepted_state() {
+fn webrtc_resource_rejection_is_nonfatal_without_advancing_accepted_state() {
     use pulsebeam_proto::state;
     let (mut agent, control, accepted) = control::publisher(DataDelivery::Latest);
     let generation = control.generation;
@@ -1513,7 +1513,7 @@ fn malformed_offer_resources_are_rejected_without_consuming_the_attempt() {
             },
         }))
         .unwrap();
-    let (operation, _) = native_request(&mut agent, generation);
+    let (operation, _) = webrtc_request(&mut agent, generation);
     agent
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
@@ -1881,7 +1881,7 @@ fn transient_failure_schedules_a_bounded_retry_that_disconnect_cancels() {
     agent
         .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
         .unwrap();
-    let (retried, replay) = native_request(&mut agent, generation);
+    let (retried, replay) = webrtc_request(&mut agent, generation);
     assert_ne!(original, retried);
     assert_eq!(captured, replay);
     assert!(agent.next_effect_after_turn().is_none());
@@ -1966,7 +1966,7 @@ fn transient_failure_schedules_a_bounded_retry_that_disconnect_cancels() {
             resources: resources(channel(3)),
         }))
         .unwrap();
-    let (replacement, request) = native_request(&mut agent, generation);
+    let (replacement, request) = webrtc_request(&mut agent, generation);
     assert!(
         request
             .headers
@@ -2095,7 +2095,7 @@ fn transport_loss_fences_incumbent_signaling_during_replacement() {
         agent
             .handle(HostEvent::Rtc(RtcEvent::OfferCreated {
                 generation: replacement,
-                offer: native_connection::OFFER.into(),
+                offer: webrtc_connection::OFFER.into(),
                 resources: OfferResources {
                     reserved_mids: Vec::new(),
                     slots: vec![],
@@ -2219,7 +2219,7 @@ fn reconnect_posts_a_new_resource_and_swaps_only_after_the_candidate_is_ready() 
     agent
         .handle(HostEvent::Rtc(RtcEvent::OfferCreated {
             generation: replacement_generation,
-            offer: native_connection::OFFER.into(),
+            offer: webrtc_connection::OFFER.into(),
             resources: OfferResources {
                 reserved_mids: Vec::new(),
                 slots: vec![],
@@ -2323,7 +2323,7 @@ fn offer_replacement(agent: &mut Agent, cid: ChannelId) -> Generation {
 fn finish_reconnect(agent: &mut Agent, old: Generation) -> control::Control {
     let cid = channel(10);
     let generation = offer_replacement(agent, cid);
-    let (operation, _) = native_request(agent, generation);
+    let (operation, _) = webrtc_request(agent, generation);
     activate_connection(agent, generation, operation, cid);
     assert_eq!(
         next_effect(agent),
@@ -2383,7 +2383,7 @@ fn wildcard_retains_its_cursor_when_the_exact_reader_leaves_during_reconnect() {
                 track_id: source.topic.clone(),
             }],
         );
-        control::data_channel(&control.subscribe(agent, &source, native_connection::REMOTE_SOURCE))
+        control::data_channel(&control.subscribe(agent, &source, webrtc_connection::REMOTE_SOURCE))
     };
     let read = |agent: &mut Agent| agent.resource(ResourceCommand::ReadData { owner }).unwrap();
     let first = install(&mut agent, &old);
@@ -2432,7 +2432,7 @@ fn explicit_disconnect_starts_retained_readers_live_on_next_connection() {
         let channel = control::data_channel(&control.subscribe(
             agent,
             &source,
-            native_connection::REMOTE_SOURCE,
+            webrtc_connection::REMOTE_SOURCE,
         ));
         data_record_input(agent, control.generation, channel, sequence, b"record");
         let result = agent.resource(ResourceCommand::ReadData { owner });
@@ -2448,7 +2448,7 @@ fn explicit_disconnect_starts_retained_readers_live_on_next_connection() {
     agent.command(AgentCommand::Join("room".into())).unwrap();
     let channel = channel(10);
     let generation = offer_replacement(&mut agent, channel);
-    let (operation, _) = native_request(&mut agent, generation);
+    let (operation, _) = webrtc_request(&mut agent, generation);
     activate_connection(&mut agent, generation, operation, channel);
     let fresh = control::Control {
         generation,
@@ -2468,7 +2468,7 @@ fn transport_replacement_preserves_reader_progress_not_queued_payloads() {
     let old_channel = control::data_channel(&old.subscribe(
         &mut agent,
         &source,
-        native_connection::REMOTE_SOURCE,
+        webrtc_connection::REMOTE_SOURCE,
     ));
     data_record_input(&mut agent, old.generation, old_channel, 10, b"before");
     let read = |agent: &mut Agent, owner| agent.resource(ResourceCommand::ReadData { owner });
@@ -2487,7 +2487,7 @@ fn transport_replacement_preserves_reader_progress_not_queued_payloads() {
     let fresh = control::data_channel(&replacement.subscribe(
         &mut agent,
         &source,
-        native_connection::REMOTE_SOURCE,
+        webrtc_connection::REMOTE_SOURCE,
     ));
     let queued = read(&mut agent, latest).unwrap();
     data_record_input(&mut agent, generation, fresh, 12, b"after");
@@ -2527,7 +2527,7 @@ fn unavailable_pinned_attempt_recovers_with_a_distinct_key_and_the_same_receipt(
     assert_only_data_timers(&mut agent);
     agent.command(AgentCommand::Reconnect).unwrap();
     let first = offer_replacement(&mut agent, channel(10));
-    let (original, original_request) = native_request(&mut agent, first);
+    let (original, original_request) = webrtc_request(&mut agent, first);
     agent
         .handle(HostEvent::Http(HttpEvent::Failed {
             operation: original,
@@ -2540,7 +2540,7 @@ fn unavailable_pinned_attempt_recovers_with_a_distinct_key_and_the_same_receipt(
     agent
         .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
         .unwrap();
-    let (retry, replay_request) = native_request(&mut agent, first);
+    let (retry, replay_request) = webrtc_request(&mut agent, first);
     assert_eq!(replay_request, original_request);
     agent.handle(HostEvent::Http(HttpEvent::Response { operation: retry, response: HttpResponse {
         effective_uri: None,
@@ -2608,7 +2608,7 @@ fn rejected_reconnect_is_terminal_without_a_legacy_fallback() {
     agent
         .handle(HostEvent::Rtc(RtcEvent::OfferCreated {
             generation: replacement_generation,
-            offer: native_connection::OFFER.into(),
+            offer: webrtc_connection::OFFER.into(),
             resources: OfferResources {
                 reserved_mids: Vec::new(),
                 slots: vec![],
@@ -2855,7 +2855,7 @@ fn participant_superseded_notice_is_typed_and_requires_a_new_agent() {
 }
 
 #[test]
-fn pending_native_http_create_retries_the_exact_request_after_one_second() {
+fn pending_webrtc_http_create_retries_the_exact_request_after_one_second() {
     let mut agent = Agent::new(config()).unwrap();
     let (generation, operation, original) = begin_admission(&mut agent, desired(1), channel(12));
     agent
@@ -2879,7 +2879,7 @@ fn pending_native_http_create_retries_the_exact_request_after_one_second() {
     agent
         .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
         .unwrap();
-    let (retried, request) = native_request(&mut agent, generation);
+    let (retried, request) = webrtc_request(&mut agent, generation);
     assert_ne!(retried, operation);
     assert_eq!(request, original);
 }
@@ -2900,7 +2900,7 @@ fn superseded_admission_cancels_recovery_and_ignores_late_completions() {
     agent
         .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
         .unwrap();
-    let (retry_operation, _) = native_request(&mut agent, generation);
+    let (retry_operation, _) = webrtc_request(&mut agent, generation);
     agent
         .handle(HostEvent::Http(HttpEvent::Response {
             operation,
@@ -3068,7 +3068,7 @@ fn overlapping_moves_only_bootstrap_the_latest_room() {
             resources: resources(channel(12)),
         }))
         .unwrap();
-    let (_, request) = native_request(&mut agent, latest);
+    let (_, request) = webrtc_request(&mut agent, latest);
     let request: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
     assert_eq!(request["room"], "main");
 }
@@ -3267,7 +3267,7 @@ fn pending_sender_identities_preserve_the_physical_slot_until_application_withdr
     initial.publications.push(audio);
     let mut actual = None;
     let (mut agent, control, available) =
-        native_media::begin(Agent::new(config()).unwrap(), initial.clone(), |bindings| {
+        webrtc_media::begin(Agent::new(config()).unwrap(), initial.clone(), |bindings| {
             actual = Some(bindings.clone());
             let video = bindings
                 .publications
@@ -3279,7 +3279,7 @@ fn pending_sender_identities_preserve_the_physical_slot_until_application_withdr
             video.encodings[0].repair = None;
         });
     let generation = control.generation;
-    native_media::publish(
+    webrtc_media::publish(
         &mut agent,
         &control,
         &available,
@@ -3295,7 +3295,7 @@ fn pending_sender_identities_preserve_the_physical_slot_until_application_withdr
     agent
         .command(AgentCommand::replace_desired(initial))
         .unwrap();
-    native_media::finish_retirements(&mut agent, generation, &["lv0"], &[]);
+    webrtc_media::finish_retirements(&mut agent, generation, &["lv0"], &[]);
     agent
         .handle(HostEvent::Rtc(RtcEvent::MediaObserved {
             generation,
@@ -3319,7 +3319,7 @@ fn late_sender_observations_complete_only_matching_pending_publications() {
     initial.publications.push(audio);
     let mut actual = None;
     let (mut agent, control, available) =
-        native_media::begin(Agent::new(config()).unwrap(), initial, |bindings| {
+        webrtc_media::begin(Agent::new(config()).unwrap(), initial, |bindings| {
             actual = Some(bindings.clone());
             let video = bindings
                 .publications
@@ -3331,7 +3331,7 @@ fn late_sender_observations_complete_only_matching_pending_publications() {
             video.encodings[0].repair = None;
         });
     let generation = control.generation;
-    native_media::publish(
+    webrtc_media::publish(
         &mut agent,
         &control,
         &available,
@@ -3380,8 +3380,8 @@ fn late_sender_observations_complete_only_matching_pending_publications() {
             bindings: actual.clone(),
         }))
         .unwrap();
-    let video = native_media::next(&mut agent, &control);
-    let rtp = native_media::binding(&video);
+    let video = webrtc_media::next(&mut agent, &control);
+    let rtp = webrtc_media::binding(&video);
     assert_eq!(rtp.mid, "lv0");
     let observed = actual
         .publications
@@ -3394,7 +3394,7 @@ fn late_sender_observations_complete_only_matching_pending_publications() {
     );
     assert_eq!(rtp.encodings[0].repair, observed.encodings[0].repair);
     assert_eq!(rtp.cname, observed.rtcp.cname.as_deref().unwrap());
-    native_media::publish(
+    webrtc_media::publish(
         &mut agent,
         &control,
         &video,
@@ -3423,7 +3423,7 @@ fn late_sender_observations_complete_only_matching_pending_publications() {
     );
 }
 
-pub(crate) fn exact_subscriptions() -> (Agent, native_media::Media, u64, u64, u64) {
+pub(crate) fn exact_subscriptions() -> (Agent, webrtc_media::Media, u64, u64, u64) {
     let mut agent = Agent::new(config()).unwrap();
     agent
         .resource(ResourceCommand::claim_publication(TrackSpec::Video {
@@ -3458,7 +3458,7 @@ pub(crate) fn exact_subscriptions() -> (Agent, native_media::Media, u64, u64, u6
             },
         })
         .unwrap();
-    let (agent, media) = native_media::connected_with(
+    let (agent, media) = webrtc_media::connected_with(
         agent,
         DesiredState {
             revision: 1,
@@ -3516,8 +3516,8 @@ fn reconnect_replaces_the_receiver_without_migrating_attached_playback() {
         assert!(control.target.is_none());
     }
     assert!(agent.exact_subscription_receiver(video).is_none());
-    let attempt = native_media::activate(agent, generation, Some(previous), |_| {});
-    let (mut agent, replacement) = native_media::receivers(attempt, 2);
+    let attempt = webrtc_media::activate(agent, generation, Some(previous), |_| {});
+    let (mut agent, replacement) = webrtc_media::receivers(attempt, 2);
     replacement.install(&mut agent);
     let Effect::MediaObservation(fresh) = next_without_data_timer(&mut agent) else {
         panic!("expected pending acquisition on the new receiver");
@@ -3655,7 +3655,7 @@ fn exact_subscription_receiver_follows_admission_and_live_owner_without_playback
     ));
     let waiting = pulsebeam_proto::state::control_result::Outcome::Waiting(
         pulsebeam_proto::state::ControlLive {
-            binding_id: native_media::resource(receiver),
+            binding_id: webrtc_media::resource(receiver),
             publication_id: track.publication_id.clone(),
             track: Some(track.clone()),
             activity: None,
@@ -3696,10 +3696,10 @@ fn exact_subscription_receiver_follows_admission_and_live_owner_without_playback
             },
         })
         .unwrap();
-    let updated = native_media::next(&mut agent, &media.control);
+    let updated = webrtc_media::next(&mut agent, &media.control);
     assert_eq!(
-        native_media::resource(&updated),
-        native_media::resource(receiver)
+        webrtc_media::resource(&updated),
+        webrtc_media::resource(receiver)
     );
     assert!(agent.exact_subscription_receiver(video).is_none());
     assert_only_data_timers(&mut agent);
@@ -3740,13 +3740,13 @@ fn exact_subscription_receiver_follows_admission_and_live_owner_without_playback
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn lite_accepts_binding_intent_but_not_managed_observation_or_delivery() {
-    let mut agent = Agent::new_lite(config()).unwrap();
+fn native_accepts_binding_intent_but_not_managed_observation_or_delivery() {
+    let mut agent = Agent::new_native(config()).unwrap();
     agent.command(AgentCommand::Join("room".into())).unwrap();
     let owner = receive_data_owner(&mut agent, &subscriber("events", DataDelivery::Reliable));
     assert!(matches!(
         agent.next_effect_after_turn(),
-        Some(Effect::Lite(LiteEffect::Prepare { .. }))
+        Some(Effect::Native(NativeEffect::Prepare { .. }))
     ));
     let before = agent.snapshot().clone();
     let spec = TrackSpec::Data {
@@ -3783,7 +3783,7 @@ fn lite_accepts_binding_intent_but_not_managed_observation_or_delivery() {
 #[test]
 fn catalog_and_installed_media_have_independent_lifetimes() {
     use pulsebeam_proto::state::{self, control_catalog_record::Value, datagram};
-    let (mut agent, media) = native_media::connected();
+    let (mut agent, media) = webrtc_media::connected();
     let control = &media.control;
     let watch = agent
         .catalog_watch("room".into(), Default::default())
@@ -3842,7 +3842,7 @@ fn catalog_and_installed_media_have_independent_lifetimes() {
 fn partial_native_observations_preserve_other_receivers_and_declared_desire() {
     use pulsebeam_proto::state;
 
-    let (mut agent, media) = native_media::connected();
+    let (mut agent, media) = webrtc_media::connected();
     let control = &media.control;
     let generation = control.generation;
     media.install(&mut agent);
@@ -3861,7 +3861,7 @@ fn partial_native_observations_preserve_other_receivers_and_declared_desire() {
     assert!(agent.snapshot().video_mapping.is_empty());
     assert_eq!(agent.snapshot().audio_mapping[&2].id, "audio-track");
     agent
-        .command(AgentCommand::replace_desired(native_media::scoped_desired(
+        .command(AgentCommand::replace_desired(webrtc_media::scoped_desired(
             1,
         )))
         .unwrap();
@@ -3871,7 +3871,7 @@ fn partial_native_observations_preserve_other_receivers_and_declared_desire() {
     assert_eq!(agent.snapshot().audio_mapping[&2].id, "audio-track");
     assert_eq!(agent.snapshot().generation, Some(generation));
     assert_only_data_timers(&mut agent);
-    let mut observed = native_media::prepared_media(&resources(control.channel)).0;
+    let mut observed = webrtc_media::prepared_media(&resources(control.channel)).0;
     observed
         .receptions
         .iter_mut()
@@ -3894,8 +3894,8 @@ fn partial_native_observations_preserve_other_receivers_and_declared_desire() {
     assert!(drain_notifications(&mut agent).contains(&Notification::SnapshotChanged));
     let retirement = control.retirement(&mut agent);
     assert_eq!(
-        native_media::resource(&retirement),
-        native_media::resource(video)
+        webrtc_media::resource(&retirement),
+        webrtc_media::resource(video)
     );
     control.observe(
         &mut agent,
@@ -3903,14 +3903,14 @@ fn partial_native_observations_preserve_other_receivers_and_declared_desire() {
         4,
         state::control_result::Outcome::Retired(Default::default()),
     );
-    native_media::finish_retirements(&mut agent, generation, &["rv0"], &[]);
+    webrtc_media::finish_retirements(&mut agent, generation, &["rv0"], &[]);
     assert_eq!(agent.snapshot().audio_mapping[&2].id, "audio-track");
 }
 
 #[test]
-fn native_selectors_create_a_fresh_receiver_after_source_cutoff() {
+fn webrtc_selectors_create_a_fresh_receiver_after_source_cutoff() {
     use pulsebeam_proto::state::{control_source_lookup_result::Outcome, datagram::Request};
-    let (mut agent, media) = native_media::connected();
+    let (mut agent, media) = webrtc_media::connected();
     let control = &media.control;
     let generation = control.generation;
     media.install(&mut agent);
@@ -3959,7 +3959,7 @@ fn native_selectors_create_a_fresh_receiver_after_source_cutoff() {
             indexes.get(&index).map(|source| source.id.clone())
         };
         let old = mapping(&agent, old_index).unwrap();
-        let source = native_media::track(mid, "publisher", label, kind);
+        let source = webrtc_media::track(mid, "publisher", label, kind);
         let pos = queries
             .iter()
             .position(|q| q.source.as_ref().unwrap().track_id == label)
@@ -3971,12 +3971,12 @@ fn native_selectors_create_a_fresh_receiver_after_source_cutoff() {
         );
         let withdrawal = control.retirement(&mut agent);
         assert_eq!(
-            native_media::resource(&withdrawal),
-            native_media::resource(target)
+            webrtc_media::resource(&withdrawal),
+            webrtc_media::resource(target)
         );
         control.retire(&mut agent, &withdrawal);
         assert!(mapping(&agent, old_index).is_none());
-        native_media::finish_retirements(&mut agent, generation, &[old_mid], &assignments);
+        webrtc_media::finish_retirements(&mut agent, generation, &[old_mid], &assignments);
         retired.push(old_mid);
         let assigned = SlotBinding {
             slot,
@@ -3985,7 +3985,7 @@ fn native_selectors_create_a_fresh_receiver_after_source_cutoff() {
             kind,
             direction: MediaDirection::ReceiveOnly,
         };
-        native_media::finish_allocation(
+        webrtc_media::finish_allocation(
             &mut agent,
             generation,
             assigned.clone(),
@@ -3993,12 +3993,12 @@ fn native_selectors_create_a_fresh_receiver_after_source_cutoff() {
             &assignments,
         );
         assignments.push(assigned);
-        let fresh = native_media::next(&mut agent, control);
+        let fresh = webrtc_media::next(&mut agent, control);
         assert_ne!(
-            native_media::resource(&fresh),
-            native_media::resource(target)
+            webrtc_media::resource(&fresh),
+            webrtc_media::resource(target)
         );
-        assert_eq!(native_media::binding(&fresh).mid, mid);
+        assert_eq!(webrtc_media::binding(&fresh).mid, mid);
         assert!(
             mapping(&agent, index).is_none(),
             "preparation alone is not admission"
@@ -4017,7 +4017,7 @@ fn native_selectors_create_a_fresh_receiver_after_source_cutoff() {
 #[test]
 fn malformed_close_is_ignored_and_terminal_failure_fences_a_pending_renewal() {
     use pulsebeam_proto::state;
-    let (mut agent, media) = native_media::connected();
+    let (mut agent, media) = webrtc_media::connected();
     media.install(&mut agent);
     let control = &media.control;
     let generation = control.generation;
@@ -4114,7 +4114,7 @@ fn malformed_close_is_ignored_and_terminal_failure_fences_a_pending_renewal() {
     agent
         .handle(HostEvent::Rtc(RtcEvent::OfferCreated {
             generation: replacement,
-            offer: native_connection::OFFER.into(),
+            offer: webrtc_connection::OFFER.into(),
             resources: OfferResources {
                 reserved_mids: Vec::new(),
                 slots: vec![],
@@ -4162,7 +4162,7 @@ fn cancelled_native_replacement_cleans_orphaned_http_resources_without_activatin
     agent
         .handle(HostEvent::Rtc(RtcEvent::OfferCreated {
             generation: replacement,
-            offer: native_connection::OFFER.into(),
+            offer: webrtc_connection::OFFER.into(),
             resources: OfferResources {
                 reserved_mids: Vec::new(),
                 slots: vec![],
@@ -4276,25 +4276,25 @@ fn cancelled_native_replacement_cleans_orphaned_http_resources_without_activatin
 }
 
 #[test]
-fn native_settings_replace_per_resource_and_omitted_declarations_retire_owned_lifetimes() {
+fn webrtc_settings_replace_per_resource_and_omitted_declarations_retire_owned_lifetimes() {
     use pulsebeam_proto::state::{control_intent::Action, resource_settings::Receive};
-    let (mut agent, media) = native_media::connected();
+    let (mut agent, media) = webrtc_media::connected();
     let control = &media.control;
     let generation = control.generation;
     media.install(&mut agent);
     let (video, track) = media.receiver("rv0");
     let mut last_revision = video.intent.as_ref().unwrap().revision;
     for (revision, priority, height) in [(2, 42, 1080), (3, 100, 720)] {
-        let mut changed = native_media::scoped_desired(revision);
+        let mut changed = webrtc_media::scoped_desired(revision);
         changed.video[0].priority = priority;
         changed.video[0].height = height;
         agent
             .command(AgentCommand::replace_desired(changed))
             .unwrap();
-        let update = native_media::next(&mut agent, control);
+        let update = webrtc_media::next(&mut agent, control);
         assert!(update.attachment.is_none());
         let intent = update.intent.as_ref().unwrap();
-        assert_eq!(intent.resource, native_media::resource(video));
+        assert_eq!(intent.resource, webrtc_media::resource(video));
         assert!(intent.revision > last_revision);
         last_revision = intent.revision;
         let Some(Action::Subscription(sub)) = &intent.action else {
@@ -4312,7 +4312,7 @@ fn native_settings_replace_per_resource_and_omitted_declarations_retire_owned_li
         assert_eq!(agent.snapshot().audio_mapping[&2].id, "audio-track");
         assert_only_data_timers(&mut agent);
     }
-    let mut retracted = native_media::scoped_desired(4);
+    let mut retracted = webrtc_media::scoped_desired(4);
     retracted.publications.clear();
     retracted.video.clear();
     retracted.audio = AudioSubscription::default();
@@ -4328,12 +4328,12 @@ fn native_settings_replace_per_resource_and_omitted_declarations_retire_owned_li
         assert!(
             withdrawals
                 .iter()
-                .any(|r| native_media::resource(r) == native_media::resource(original))
+                .any(|r| webrtc_media::resource(r) == webrtc_media::resource(original))
         );
     }
     assert_only_data_timers(&mut agent);
     for request in &withdrawals {
-        let version = if native_media::resource(request) == native_media::resource(video) {
+        let version = if webrtc_media::resource(request) == webrtc_media::resource(video) {
             4
         } else {
             2
@@ -4345,7 +4345,7 @@ fn native_settings_replace_per_resource_and_omitted_declarations_retire_owned_li
             pulsebeam_proto::state::control_result::Outcome::Retired(Default::default()),
         );
     }
-    native_media::finish_retirements(&mut agent, generation, &["lv0", "ra0", "rv0"], &[]);
+    webrtc_media::finish_retirements(&mut agent, generation, &["lv0", "ra0", "rv0"], &[]);
     assert!(agent.snapshot().audio_mapping.is_empty());
     assert!(agent.snapshot().video_mapping.is_empty());
     assert_only_data_timers(&mut agent);
@@ -4865,12 +4865,12 @@ fn topic_registrations_validate_and_retire_only_omitted_sources() {
 }
 
 #[test]
-fn native_owned_source_readiness_does_not_wait_for_discovery_completion() {
+fn webrtc_owned_source_readiness_does_not_wait_for_discovery_completion() {
     let subscriber = subscriber("state", DataDelivery::Unreliable);
     let (mut agent, control) = control::connected();
     let generation = control.generation;
     let owner = receive_data_owner(&mut agent, &subscriber);
-    let receiving = control.subscribe(&mut agent, &subscriber, native_connection::REMOTE_SOURCE);
+    let receiving = control.subscribe(&mut agent, &subscriber, webrtc_connection::REMOTE_SOURCE);
     data_record_input(
         &mut agent,
         generation,
@@ -4882,7 +4882,7 @@ fn native_owned_source_readiness_does_not_wait_for_discovery_completion() {
         &mut agent,
         owner,
         &subscriber.participant_id,
-        native_connection::REMOTE_SOURCE,
+        webrtc_connection::REMOTE_SOURCE,
         0,
         b"first",
     );
@@ -5003,7 +5003,7 @@ fn accepted_room_roundtrip_preserves_owned_input_and_pinned_selector() {
         agent
             .handle(HostEvent::Rtc(RtcEvent::OfferCreated {
                 generation,
-                offer: native_connection::OFFER.into(),
+                offer: webrtc_connection::OFFER.into(),
                 resources: OfferResources {
                     reserved_mids: Vec::new(),
                     slots: vec![],
@@ -5012,7 +5012,7 @@ fn accepted_room_roundtrip_preserves_owned_input_and_pinned_selector() {
                 },
             }))
             .unwrap();
-        let (operation, request) = native_request(&mut agent, generation);
+        let (operation, request) = webrtc_request(&mut agent, generation);
         let requested: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(requested["room"], room);
         let mut response = control::response();
@@ -5029,7 +5029,7 @@ fn accepted_room_roundtrip_preserves_owned_input_and_pinned_selector() {
             next_effect(&mut agent),
             Effect::Rtc(RtcEffect::ApplyAnswer { generation: actual, .. }) if actual == generation
         ));
-        native_connection::activate(&mut agent, generation, control);
+        webrtc_connection::activate(&mut agent, generation, control);
         assert!(
             matches!(next_without_data_timer(&mut agent),Effect::Rtc(RtcEffect::AllocateMedia{generation:actual,allocations,..}) if actual==generation && allocations.len()==1 && allocations[0].slot==MediaSlot::LocalVideo(slot.clone()))
         );
@@ -5059,13 +5059,13 @@ fn accepted_room_roundtrip_preserves_owned_input_and_pinned_selector() {
         let subscription = agent.video_subscription_state(receiver).unwrap();
         assert!(!subscription.closed);
         assert_eq!(subscription.selector, pinned);
-        let requests = native_connection::catalog_requests(&mut agent, generation, control);
+        let requests = webrtc_connection::catalog_requests(&mut agent, generation, control);
         let [request] = requests.as_slice() else {
             panic!("one replay of the pinned Watch, got {requests:?}");
         };
         assert_eq!(request.room, "main");
         assert!(request.cursor.is_empty());
-        native_connection::catalog_page(&mut agent, generation, control, request);
+        webrtc_connection::catalog_page(&mut agent, generation, control, request);
         let watch_state = agent.catalog_watch_state(watch).unwrap();
         assert_eq!(watch_state.room, "main");
         assert_eq!(watch_state.limit, 7);
@@ -5348,7 +5348,7 @@ fn owned_publication_replacement_ends_the_lifetime_but_input_loss_does_not() {
     assert_eq!(after_generation, None);
     assert!(agent.is_publishing(&MediaSlot::LocalVideo(slot.clone())));
 
-    let (mut agent, media) = native_media::connected_with(
+    let (mut agent, media) = webrtc_media::connected_with(
         agent,
         DesiredState {
             revision: 1,
@@ -5380,8 +5380,8 @@ fn owned_publication_replacement_ends_the_lifetime_but_input_loss_does_not() {
     assert!(agent.publication_state(owner).is_err());
     let retired = control.retirement(&mut agent);
     assert_eq!(
-        native_media::resource(&retired),
-        native_media::resource(&media.publication)
+        webrtc_media::resource(&retired),
+        webrtc_media::resource(&media.publication)
     );
     assert_only_data_timers(&mut agent);
 
@@ -5405,7 +5405,7 @@ fn owned_publication_replacement_ends_the_lifetime_but_input_loss_does_not() {
         "replacement waits for the old owned cutoff"
     );
     control.retire(&mut agent, &retired);
-    let operations = native_media::finish_retirements(&mut agent, generation, &["lv0"], &[]);
+    let operations = webrtc_media::finish_retirements(&mut agent, generation, &["lv0"], &[]);
     let assigned = SlotBinding {
         slot: MediaSlot::LocalVideo(reused),
         mid: "fresh-sender".into(),
@@ -5413,10 +5413,10 @@ fn owned_publication_replacement_ends_the_lifetime_but_input_loss_does_not() {
         kind: MediaKind::Video,
         direction: MediaDirection::SendOnly,
     };
-    native_media::finish_allocation(&mut agent, generation, assigned, &["lv0"], &[]);
-    let fresh = native_media::next(&mut agent, control);
-    assert!(native_media::resource(&fresh) > native_media::resource(&retired));
-    assert_eq!(native_media::binding(&fresh).mid, "fresh-sender");
+    webrtc_media::finish_allocation(&mut agent, generation, assigned, &["lv0"], &[]);
+    let fresh = webrtc_media::next(&mut agent, control);
+    assert!(webrtc_media::resource(&fresh) > webrtc_media::resource(&retired));
+    assert_eq!(webrtc_media::binding(&fresh).mid, "fresh-sender");
     assert_eq!(
         agent
             .publication_state(replacement)
@@ -5426,7 +5426,7 @@ fn owned_publication_replacement_ends_the_lifetime_but_input_loss_does_not() {
         ffi::PublicationAdmissionStatus::Pending,
         "prepared transport and emitted intent are not admission"
     );
-    native_media::publish(
+    webrtc_media::publish(
         &mut agent,
         control,
         &fresh,
@@ -5472,8 +5472,8 @@ fn owned_publication_replacement_ends_the_lifetime_but_input_loss_does_not() {
         .unwrap();
     let withdrawn = control.retirement(&mut agent);
     assert_eq!(
-        native_media::resource(&withdrawn),
-        native_media::resource(&fresh)
+        webrtc_media::resource(&withdrawn),
+        webrtc_media::resource(&fresh)
     );
     assert_eq!(agent.snapshot().generation, Some(generation));
     assert_eq!(agent.snapshot().connection, ConnectionState::Connected);
@@ -5628,7 +5628,7 @@ fn owned_receive_uses_transport_deduplication_and_last_owner_registration_lifeti
     });
     control.activate(&mut agent);
     let generation = control.generation;
-    let receiving = control.subscribe(&mut agent, &subscriber, native_connection::REMOTE_SOURCE);
+    let receiving = control.subscribe(&mut agent, &subscriber, webrtc_connection::REMOTE_SOURCE);
     let channel = control::data_channel(&receiving);
     let spec = TrackSpec::Data {
         track_id: "events".into(),
@@ -5661,7 +5661,7 @@ fn owned_receive_uses_transport_deduplication_and_last_owner_registration_lifeti
     assert_eq!(agent.snapshot().topics.subscribers.len(), 1);
     assert!(agent.next_effect_after_turn().is_none());
     drain_notifications(&mut agent);
-    let remote = native_connection::REMOTE_SOURCE.to_string();
+    let remote = webrtc_connection::REMOTE_SOURCE.to_string();
     agent
         .handle(HostEvent::DataChannel(DataChannelEvent::Message {
             generation,

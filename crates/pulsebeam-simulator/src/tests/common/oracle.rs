@@ -1,10 +1,8 @@
 use super::client::ClientObservation;
 use anyhow::{Result, ensure};
-use pulsebeam_agent_native::agent_core::{
-    ConnectionState, MediaKind, Publication, TopicRegistrations,
-};
 use pulsebeam_core::identity::{ConnectionId, ParticipantId, PublicationKey, TrackKind};
 use std::collections::{BTreeMap, BTreeSet};
+use webrtc_peer::agent_core::{ConnectionState, MediaKind, Publication, TopicRegistrations};
 
 /// Publisher admission binds opaque identities independently of the receiver catalog. Kind,
 /// label, ownership and receive intent remain plan-derived; media origin is
@@ -277,7 +275,7 @@ impl ApplicationStateOracle {
                 "automatic audio assigned with automatic selection disabled"
             );
         }
-        use pulsebeam_agent_native::agent_core::ffi::PublicationExecution;
+        use webrtc_peer::agent_core::ffi::PublicationExecution;
 
         ensure!(
             observation.data_publishers.keys().collect::<BTreeSet<_>>()
@@ -314,7 +312,7 @@ impl ApplicationStateOracle {
                         || state.delivery.is_some()),
                 "wrong DATA delivery for {subscriber:?}: {state:?}"
             );
-            let registration = pulsebeam_agent_native::agent_core::TopicPublisher {
+            let registration = webrtc_peer::agent_core::TopicPublisher {
                 topic: subscriber.topic.clone(),
                 mode: subscriber.mode,
             };

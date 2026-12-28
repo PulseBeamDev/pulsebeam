@@ -1,4 +1,5 @@
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Enum))]
 pub enum DataSendFailure {
     #[error("data send was disconnected")]
     Disconnected,

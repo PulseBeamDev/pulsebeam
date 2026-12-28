@@ -1,26 +1,25 @@
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "string_flag")
 load("@rules_cc//cc:defs.bzl", "cc_import", "cc_library")
 load("@rules_python//python:defs.bzl", "py_test")
-load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_shared_library", "rust_test", "rustfmt_test")
+load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_test", "rustfmt_test")
 load(":native_build.bzl", "native_build")
 load(":tests.bzl", "ASAN_FLAGS", "runtime_tests")
 
 package(default_visibility = ["//visibility:public"])
 exports_files(glob(["gn/**"]) + ["Cargo.toml", "repositories.bzl", "deps.MODULE.bazel", "source_manifest.py"])
-filegroup(name = "cargo_metadata_inputs", srcs = ["Cargo.toml"] + glob(["src/**/*.rs", "examples/*.rs"]))
+filegroup(name = "cargo_metadata_inputs", srcs = ["Cargo.toml"] + glob(["src/**/*.rs"]))
 
-string_flag(name = "flavor", build_setting_default = "core", values = ["core", "native"])
 bool_flag(name = "asan", build_setting_default = False)
 string_flag(name = "executor", build_setting_default = "local", values = ["local", "cache", "reapi"])
 string_flag(name = "reapi", build_setting_default = "")
 string_flag(name = "reapi_tls_dir", build_setting_default = "")
 string_flag(name = "reapi_runtime", build_setting_default = "")
-config_setting(name = "native_selected", flag_values = {":flavor": "native"})
 config_setting(name = "asan_selected", flag_values = {":asan": "true"})
 config_setting(name = "macos", constraint_values = ["@platforms//os:macos"])
 
 native_build(
     name = "gn_native",
+    visibility = ["//visibility:private"],
     bridge = "src/bridge.rs",
     adapters = glob(["native/**"]),
 )
@@ -49,23 +48,18 @@ py_test(
 )
 
 [
-    filegroup(name = name + "_archive", srcs = [":gn_native"], output_group = name)
+    filegroup(name = name + "_archive", visibility = ["//visibility:private"], srcs = [":gn_native"], output_group = name)
     for name in ["pulsebeam", "webrtc", "runtime"]
-]
-[
-    filegroup(name = "webrtc_" + name, srcs = [":gn_native"], output_group = name)
-    for name in ["notices", "license_manifest"]
 ]
 [
     cc_import(name = name + "_import", static_library = ":" + name + "_archive", visibility = ["//visibility:private"])
     for name in ["pulsebeam", "webrtc", "runtime"]
 ]
 cc_library(
+    # deps.MODULE.bazel forwards the external cxx_cc alias here. The Rust
+    # sys library below is the test-only boundary for the combined archive.
     name = "native_link",
-    deps = [":pulsebeam_import", ":webrtc_import", ":runtime_import"] + select({
-        ":native_selected": ["@webrtc_upstream//:desktop"],
-        "//conditions:default": [],
-    }),
+    deps = [":pulsebeam_import", ":webrtc_import", ":runtime_import"],
     linkopts = select({
         ":macos": ["-ObjC"] + [
             "-Wl,-framework," + framework
@@ -77,14 +71,14 @@ cc_library(
 
 rust_library(
     name = "pulsebeam-webrtc-sys",
+    testonly = True,
     crate_name = "pulsebeam_webrtc_sys",
     crate_root = "src/lib.rs",
     srcs = glob(["src/**/*.rs"]),
     edition = "2024",
-    crate_features = select({":native_selected": ["native"], "//conditions:default": []}),
     deps = ["@crates//:cxx"],
     link_deps = [":native_link"],
-    visibility = ["//agents/pulsebeam-agent-native:__pkg__", "//crates/pulsebeam-rtc/simulation:__pkg__"],
+    visibility = ["//crates/pulsebeam-rtc/simulation:__pkg__"],
 )
 
 rust_test(
@@ -111,23 +105,9 @@ RUNTIME_TARGETS = runtime_tests(
     fixtures = glob(["tests/fixtures/*.opus", "tests/fixtures/*.vp8"]),
 )
 
-rust_shared_library(
-    name = "native_dynamic",
-    crate_root = "examples/native_dynamic.rs",
-    srcs = ["examples/native_dynamic.rs"],
-    edition = "2024",
-    deps = [":pulsebeam-webrtc-sys"],
-)
-py_test(
-    name = "shared_smoke",
-    srcs = ["shared_smoke.py"],
-    data = [":native_dynamic"],
-    args = ["$(rootpath :native_dynamic)"],
-)
-
 rustfmt_test(name = "format", targets = [":pulsebeam-webrtc-sys", ":native_test_support"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-webrtc-sys", ":unit_tests", ":native_dynamic", ":native_test_support"] + RUNTIME_TARGETS)
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-webrtc-sys", ":unit_tests", ":native_test_support"] + RUNTIME_TARGETS)
 test_suite(
     name = "fast",
-    tests = [":native_build_test", ":unit_tests", ":lifetime", ":managed_h264", ":managed_vp8", ":managed_vp9", ":managed_av1", ":audio_processing", ":shared_smoke"],
+    tests = [":native_build_test", ":unit_tests", ":lifetime", ":managed_h264", ":managed_vp8", ":managed_vp9", ":managed_av1", ":audio_processing"],
 )

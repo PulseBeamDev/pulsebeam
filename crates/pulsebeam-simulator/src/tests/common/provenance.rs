@@ -65,7 +65,7 @@ pub struct AuthenticatedSourceEvent {
     pub captured: Instant,
     pub dimensions: (u16, u16),
     pub pixel_sample: super::decoder::PixelSample,
-    pub native_temporal_index: Option<i32>,
+    pub webrtc_temporal_index: Option<i32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -111,7 +111,7 @@ impl H264InputSize {
     /// 128 bytes/packet for RTP, <=25-byte DD, MID/RID/TWCC, capture/playout,
     /// SRTP and even IP/UDP (the shaper counts datagrams only). VLA is at most
     /// 64 extra bytes on the first packet of each AU, not on every fragment.
-    pub fn native_wire_upper(self) -> u64 {
+    pub fn webrtc_wire_upper(self) -> u64 {
         self.bytes + (self.nals + self.bytes.div_ceil(900)) * 128 + 64
     }
 }
@@ -241,7 +241,7 @@ impl SourceLedger {
                 picture.admitted && picture.input_size.nals > 0,
                 "input load needs settled actual submissions"
             );
-            let wire = picture.input_size.native_wire_upper();
+            let wire = picture.input_size.webrtc_wire_upper();
             load.wire_bytes += wire;
             load.vcl_bytes += picture.input_size.vcl_bytes;
             load.max_wire_au = load.max_wire_au.max(wire);
@@ -440,7 +440,7 @@ fn stamp_payload(data: &[u8], payload: &[u8]) -> Vec<u8> {
     result
 }
 
-/// Compare coded slices, not native-managed parameter/SEI/filler NALs.
+/// Compare coded slices, not libwebrtc-managed parameter/SEI/filler NALs.
 /// Libwebrtc rewrites SPS VUI at receive for low-delay decoding. Those legal
 /// header changes are not a different source picture. The marker plus exact
 /// VCL codebook proves fixture origin; the independent decoder still receives
@@ -578,7 +578,7 @@ mod tests {
             (stamped.bytes, stamped.nals, stamped.vcl_bytes),
             (1012, 3, 2)
         );
-        assert_eq!(stamped.native_wire_upper(), 1012 + (3 + 2) * 128 + 64);
+        assert_eq!(stamped.webrtc_wire_upper(), 1012 + (3 + 2) * 128 + 64);
     }
 
     #[test]
@@ -616,7 +616,7 @@ mod tests {
         ledger.admit(event.capture, &event.encoding);
         assert!(ledger.authenticate(&event, &canonical).unwrap().admitted);
         let load = ledger.input_load("f", Some(1), captured, end).unwrap();
-        assert_eq!(load.wire_bytes, picture.input_size.native_wire_upper());
+        assert_eq!(load.wire_bytes, picture.input_size.webrtc_wire_upper());
         assert_eq!(load.vcl_bytes, picture.input_size.vcl_bytes);
         assert_eq!(load.max_wire_au, load.wire_bytes);
         assert!(ledger.input_load("q", None, captured, end).is_err());
@@ -662,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn native_parameter_rewriting_is_not_unknown_coded_picture_content() {
+    fn webrtc_parameter_rewriting_is_not_unknown_coded_picture_content() {
         // Parser-only values, never submitted as RTC media or decoder input.
         let original = [
             0, 0, 1, 0x67, 0xaa, 0, 0, 1, 0x68, 0xbb, 0, 0, 1, 0x65, 0xcc,

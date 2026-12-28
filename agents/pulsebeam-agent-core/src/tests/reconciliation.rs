@@ -17,7 +17,7 @@ fn fire(agent: &mut Agent, timer: TimerId) {
 
 #[test]
 fn whole_state_churn_reduces_once_without_physical_work_or_wire_revisions() {
-    let (mut agent, media) = native_media::connected();
+    let (mut agent, media) = webrtc_media::connected();
     media.install(&mut agent);
     assert_only_data_timers(&mut agent);
     let revision = media
@@ -26,7 +26,7 @@ fn whole_state_churn_reduces_once_without_physical_work_or_wire_revisions() {
         .map(|(request, _)| request.intent.as_ref().unwrap().revision)
         .max()
         .unwrap();
-    let mut changed = native_media::scoped_desired(2);
+    let mut changed = webrtc_media::scoped_desired(2);
     changed.video[0].height = 1080;
     changed.video[0].priority = 4;
     changed.publications[0].track_id = "temporary-camera".into();
@@ -47,7 +47,7 @@ fn whole_state_churn_reduces_once_without_physical_work_or_wire_revisions() {
         .command(AgentCommand::replace_desired(changed))
         .unwrap();
     agent
-        .command(AgentCommand::replace_desired(native_media::scoped_desired(
+        .command(AgentCommand::replace_desired(webrtc_media::scoped_desired(
             4,
         )))
         .unwrap();
@@ -69,22 +69,22 @@ fn whole_state_churn_reduces_once_without_physical_work_or_wire_revisions() {
             "stale wakes and duplicate facts are quiescent"
         );
     }
-    let mut latest = native_media::scoped_desired(5);
+    let mut latest = webrtc_media::scoped_desired(5);
     latest.video[0].height = 540;
     agent
         .command(AgentCommand::replace_desired(latest))
         .unwrap();
     let timer = wake(&mut agent);
     fire(&mut agent, timer);
-    let update = native_media::next(&mut agent, &media.control);
+    let update = webrtc_media::next(&mut agent, &media.control);
     assert_eq!(
         update.intent.as_ref().unwrap().revision,
         revision + 1,
         "intermediate targets consume no wire revisions"
     );
     assert_eq!(
-        native_media::resource(&update),
-        native_media::resource(&media.receiver("rv0").0)
+        webrtc_media::resource(&update),
+        webrtc_media::resource(&media.receiver("rv0").0)
     );
     assert_only_data_timers(&mut agent);
 }
@@ -130,7 +130,7 @@ fn released_preparation_cannot_install_or_serialize_its_late_success() {
         rtc_preparation,
     };
     use pulsebeam_proto::state;
-    let (mut agent, media) = native_media::connected();
+    let (mut agent, media) = webrtc_media::connected();
     let generation = media.control.generation;
     let ResourceResult::Publication { owner, slot, .. } = agent
         .resource(ResourceCommand::claim_publication(TrackSpec::Video {

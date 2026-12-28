@@ -9,7 +9,6 @@
 #include "rust/cxx.h"
 
 namespace webrtc {
-class AudioDeviceModule;
 class AudioProcessing;
 class EncodedImage;
 class FieldTrialsView;
@@ -27,8 +26,6 @@ class NativePeerConnection;
 class NativeRtpSender;
 class NativeRtpReceiver;
 enum class SrtpPreference : std::uint8_t;
-struct FfiAudioDevice;
-enum class AudioDeviceLayer : std::uint8_t;
 struct FfiAudioProcessingConfig;
 struct FfiDescriptionSnapshot;
 struct FfiPeerEvent;
@@ -61,8 +58,6 @@ public:
   webrtc::scoped_refptr<webrtc::AudioProcessing>
   audio_processing() const noexcept;
   FfiAudioProcessingConfig audio_processing_config() const noexcept;
-  webrtc::scoped_refptr<webrtc::AudioDeviceModule>
-  audio_device() const noexcept;
   std::shared_ptr<ReadinessSignal> readiness() const noexcept;
 
 private:
@@ -107,18 +102,11 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     bool pcm_audio,
     bool h264_level_4,
     std::unique_ptr<NativeVideoEncoderFactory> video_encoder,
-    AudioDeviceLayer audio_layer,
     const NativeRtcEventLogFactory *event_log_factory,
     const NativeReadiness *readiness,
     const FfiAudioProcessingConfig &processing,
     rust::String &error) noexcept;
 rust::Vec<std::uint16_t> srtp_profiles(SrtpPreference preference) noexcept;
-bool factory_audio_devices(const NativePeerConnectionFactory &factory,
-                           bool recording, rust::Vec<FfiAudioDevice> &devices,
-                           rust::String &error) noexcept;
-bool factory_select_audio_device(const NativePeerConnectionFactory &factory,
-                                 bool recording, std::uint16_t index,
-                                 rust::String &error) noexcept;
 
 std::unique_ptr<NativePeerConnection> create_peer_connection(
     const NativePeerConnectionFactory &factory,
@@ -163,10 +151,6 @@ peer_event_observation(const NativePeerConnection &peer) noexcept;
 bool factory_control_call_allowed(const NativePeerConnectionFactory &factory) noexcept;
 bool peer_control_call_allowed(const NativePeerConnection &peer) noexcept;
 bool close_peer_connection(const NativePeerConnection &peer) noexcept;
-// Route audio lifecycle through WebRTC AudioState, not directly through ADM.
-bool peer_set_native_audio_enabled(const NativePeerConnection &peer,
-                                   bool recording, bool enabled,
-                                   rust::String &error) noexcept;
 // Pull one 10 ms receive block from the headless audio transport. This does
 // not access any operating-system audio device.
 bool pump_headless_audio(const NativePeerConnection &peer) noexcept;

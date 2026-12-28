@@ -548,10 +548,9 @@ mod tests {
     fn raw_h264_fixture_access_units_decode_in_order() {
         // Elementary-stream validation only. Packetization and transport belong
         // to the native real-SFU acceptance scenario, not a fixture packetizer.
-        let access_units: Vec<_> =
-            pulsebeam_agent_native::media::H264FrameSlicer::new(RAW_H264_FULL_CBR)
-                .take(180)
-                .collect();
+        let access_units: Vec<_> = webrtc_peer::media::H264FrameSlicer::new(RAW_H264_FULL_CBR)
+            .take(180)
+            .collect();
         assert!(access_units.len() >= 100);
         let mut decoder = H264ReferenceDecoder::new("raw", "video");
         for access_unit in &access_units {
@@ -568,7 +567,7 @@ mod tests {
             ("half", RAW_H264_HALF_CBR),
             ("quarter", RAW_H264_QUARTER_CBR),
         ] {
-            let frame = pulsebeam_agent_native::media::H264FrameSlicer::new(data)
+            let frame = webrtc_peer::media::H264FrameSlicer::new(data)
                 .next()
                 .expect("raw H264 fixture has a first access unit");
             let mut decoder = H264ReferenceDecoder::new(name, "video");

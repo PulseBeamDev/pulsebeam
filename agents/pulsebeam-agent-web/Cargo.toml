@@ -8,7 +8,7 @@ repository.workspace = true
 
 [features]
 browser-tests = []
-uniffi = []
+uniffi = ["agent_core/bindings"]
 
 [lib]
 crate-type = ["cdylib", "rlib", "staticlib"]
@@ -61,11 +61,10 @@ web-sys = { version = "0.3.107", features = [
 [dev-dependencies]
 openh264.workspace = true
 opus.workspace = true
-pulsebeam-agent-lite = { path = "../pulsebeam-agent-lite" }
+pulsebeam-agent-native = { path = "../pulsebeam-agent-native" }
 pulsebeam-testdata = { path = "../../crates/pulsebeam-testdata" }
 pulsebeam = { path = "../../crates/pulsebeam" }
 pulsebeam-runtime = { path = "../../crates/pulsebeam-runtime" }
-pulsebeam-rtc-simulation = { path = "../../crates/pulsebeam-rtc/simulation" }
 pulsebeam-server = { path = "../../server/rust" }
 pulsebeam-core = { path = "../../crates/pulsebeam-core" }
 pulsebeam-proto = { path = "../../crates/pulsebeam-proto" }

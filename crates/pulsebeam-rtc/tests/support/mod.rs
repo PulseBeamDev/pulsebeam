@@ -28,13 +28,13 @@ use pulsebeam_rtc_simulation::{
     ControlledSimulatedNetwork, DataChannelConfiguration, DataChannelMessage,
     DataChannelMessageKind, DataChannelSendResult, DataChannelState, EncodedAudioFrame,
     EncodedReceivedVideoFrame, EncodedVideoAccessUnit, EncodedVideoCodec, EncodedVideoMetadata,
-    Environment, FieldTrials, ManagedRuntime, NativeH264AccessUnit, NativeH264FixtureEncoding,
-    NetworkAddress, NetworkEndpoint, NetworkError, OpusInputFrame, OutboundKind, PeerConfiguration,
-    PeerStatsRecord, RtpHeaderExtensionDirection, RtpTransceiverDirection, Session,
-    SessionChannelId, SessionConfig, SessionEvent, SessionPeerId, SessionReceiverId,
-    SessionSourceId, SimulatedUdpSocket, SimulationWorld, SrtpPreference, VideoCodecFormat,
-    VideoDecoderFactoryHandle, apply_answer, decode_stock_opus, encode_stock_opus, explicit_offer,
-    publish_opus, stock_av1_keyframe, stock_h264_fixture_for_encoding,
+    Environment, FieldTrials, ManagedRuntime, NetworkAddress, NetworkEndpoint, NetworkError,
+    OpusInputFrame, OutboundKind, PeerConfiguration, PeerStatsRecord, RtpHeaderExtensionDirection,
+    RtpTransceiverDirection, Session, SessionChannelId, SessionConfig, SessionEvent, SessionPeerId,
+    SessionReceiverId, SessionSourceId, SimulatedUdpSocket, SimulationWorld, SrtpPreference,
+    VideoCodecFormat, VideoDecoderFactoryHandle, WebRtcH264AccessUnit, WebRtcH264FixtureEncoding,
+    apply_answer, decode_stock_opus, encode_stock_opus, explicit_offer, publish_opus,
+    stock_av1_keyframe, stock_h264_fixture_for_encoding,
 };
 
 pub struct StockSource {
@@ -3179,10 +3179,10 @@ fn default_accept(
         .expect("RTC accepts actual native offer")
 }
 
-pub fn stock_h264_keyframe_720p(world: &SimulationWorld, layered: bool) -> NativeH264AccessUnit {
+pub fn stock_h264_keyframe_720p(world: &SimulationWorld, layered: bool) -> WebRtcH264AccessUnit {
     stock_h264_fixture_for_encoding(
         world,
-        NativeH264FixtureEncoding {
+        WebRtcH264FixtureEncoding {
             width: 1280,
             height: 720,
             bitrate_kbps: 1000,

@@ -740,17 +740,17 @@ rust_test(
 )
 
 [rust_library(
-    name = "lite_fixture" + suffix,
-    crate_name = "lite_fixture",
+    name = "native_fixture" + suffix,
+    crate_name = "native_fixture",
     testonly = True,
-    crate_root = "qa/lite.rs",
-    srcs = ["qa/lite.rs", "qa/opaque.rs", "qa/placement.rs"],
+    crate_root = "qa/native.rs",
+    srcs = ["qa/native.rs", "qa/opaque.rs", "qa/placement.rs"],
     edition = crate_edition(),
     lint_config = ":lints",
     deps = [
         "//agents/pulsebeam-agent-core",
-        "//agents/pulsebeam-agent-lite:pulsebeam-agent-lite" + suffix,
-        "//agents/pulsebeam-agent-lite:packet_client" + suffix,
+        "//agents/pulsebeam-agent-native:pulsebeam-agent-native" + (suffix or "-udp"),
+        "//agents/pulsebeam-agent-native:packet_client" + (suffix or "-udp"),
         "//crates/pulsebeam-proto:pulsebeam-proto-json",
         "//crates/pulsebeam-runtime:pulsebeam-runtime" + suffix,
         "//crates/pulsebeam-udp:pulsebeam-udp" + suffix,
@@ -810,10 +810,10 @@ rust_test(
     aliases = aliases(normal = True, normal_dev = True, proc_macro_dev = True),
     deps = _DEPS + all_crate_deps(normal_dev = True) + [
         "//agents/pulsebeam-agent-core",
-        "//agents/pulsebeam-agent-lite",
-        "//agents/pulsebeam-agent-lite:packet_client",
-        ":lite_fixture",
-        "//agents/pulsebeam-agent-native",
+        "//agents/pulsebeam-agent-native:pulsebeam-agent-native-udp",
+        "//agents/pulsebeam-agent-native:packet_client-udp",
+        ":native_fixture",
+        "//crates/pulsebeam-rtc/simulation:webrtc_peer",
         "//crates/pulsebeam-rtc/simulation:pulsebeam-rtc-simulation",
         "//crates/pulsebeam-testdata:pulsebeam-testdata",
         "//server/rust:pulsebeam-server",
@@ -869,9 +869,12 @@ test_suite(
     ],
 )
 
-rustfmt_test(name = "format", targets = [":pulsebeam", ":lite_fixture", ":transport_conformance", ":cluster_tests"])
+rustfmt_test(name = "format", targets = [":pulsebeam", ":native_fixture", ":cluster_tests"])
 # The cargo_build_script macro names its Rust binary with a trailing underscore.
-rust_clippy_test(name = "server_clippy", targets = [":pulsebeam", ":unit_tests", ":server", ":cli_tests", ":lite_fixture", ":transport_conformance", ":regional_proto_", ":replacement_edge_export"])
+rust_clippy_test(name = "server_clippy", targets = [":pulsebeam", ":unit_tests", ":server", ":cli_tests", ":native_fixture", ":regional_proto_", ":replacement_edge_export"])
 rust_clippy_test(name = "cluster_clippy", targets = [":cluster_tests"])
 rust_clippy_test(name = "sim_clippy", targets = [":" + target for target in SIM_LIBRARIES.values()])
 test_suite(name = "clippy", tests = [":server_clippy", ":cluster_clippy", ":sim_clippy"])
+
+rustfmt_test(name = "interop_format", targets = [":transport_conformance"])
+rust_clippy_test(name = "interop_clippy", targets = [":transport_conformance"])

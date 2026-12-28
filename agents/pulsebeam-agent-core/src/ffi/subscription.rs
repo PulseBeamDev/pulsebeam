@@ -3,7 +3,8 @@ use super::{
     PublicationExecution, TrackSelector, VideoObservation,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Enum))]
 pub enum SubscriptionSourceStatus {
     Pending,
     Unavailable,
@@ -11,7 +12,8 @@ pub enum SubscriptionSourceStatus {
     Rejected,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct VideoSubscriptionState {
     pub observation_revision: u64,
     pub intent_revision: u64,
@@ -32,7 +34,8 @@ pub struct VideoSubscriptionState {
     pub execution_error: Option<ErrorInfo>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct AudioSubscriptionState {
     pub observation_revision: u64,
     pub intent_revision: u64,
@@ -52,7 +55,8 @@ pub struct AudioSubscriptionState {
     pub execution_error: Option<ErrorInfo>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct DataSubscriptionState {
     pub observation_revision: u64,
     pub intent_revision: u64,
@@ -73,7 +77,8 @@ pub struct DataSubscriptionState {
     pub terminal_error: Option<ErrorInfo>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct DataPublicationState {
     pub observation_revision: u64,
     pub intent_revision: u64,

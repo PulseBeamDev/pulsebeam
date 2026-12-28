@@ -1,36 +1,34 @@
 [package]
 name = "pulsebeam-agent-native"
-description = "Native PulseBeam client for caller-fed audio, video, and session control"
-readme = "README.md"
-include = ["src/**", "Cargo.toml", "README.md", "LICENSE", "uniffi.toml"]
+description = "Caller-driven Native UDP association adapter"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
 documentation.workspace = true
 homepage.workspace = true
 repository.workspace = true
-license = "Apache-2.0"
-
-[lib]
-crate-type = ["cdylib", "rlib", "staticlib"]
+license.workspace = true
 
 [features]
-bindgen = ["uniffi/cargo-metadata", "uniffi/cli"]
-sim = []
+udp = ["dep:pulsebeam-udp", "dep:nix"]
+
 [dependencies]
-agent_core = { package = "pulsebeam-agent-core", version = "0.1.0", path = "../pulsebeam-agent-core" }
-http = "1.4.1"
-pulsebeam-webrtc-sys.workspace = true
-reqwest = "0.13.4"
+pulsebeam-agent-core = { path = "../pulsebeam-agent-core" }
+pulsebeam-core = { path = "../../crates/pulsebeam-core" }
+pulsebeam-proto = { workspace = true, features = ["json"] }
+pulsebeam-rtc = { path = "../../crates/pulsebeam-rtc" }
+pulsebeam-udp = { optional = true, path = "../../crates/pulsebeam-udp" }
 thiserror.workspace = true
-tokio.workspace = true
-tracing.workspace = true
-uniffi = { version = "=0.31.2", default-features = false, features = ["tokio"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { optional = true, workspace = true, features = ["net"] }
+
+[dev-dependencies]
+serde_json = "1"
+
+[[example]]
+name = "packet_client"
+crate-type = ["rlib"]
 
 [lints]
 workspace = true
-
-[[bin]]
-name = "pulsebeam-agent-native-bindgen"
-path = "src/bin/bindgen.rs"
-required-features = ["bindgen"]

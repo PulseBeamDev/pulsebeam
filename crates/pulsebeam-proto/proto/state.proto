@@ -543,7 +543,7 @@ message RtpEncodingParameters {
   // Negotiated spelling, e.g. L1T1. Unknown modes are not selected.
   optional string scalability_mode = 4;
 
-  // Explicit Lite forwarding contract, independent of codec scalability modes.
+  // Explicit Native forwarding contract, independent of codec scalability modes.
   bool require_descriptor = 5;
 }
 
@@ -678,9 +678,9 @@ message ControlLive {
   optional MediaActivity activity = 4; // Publication demand, not packet progress.
 }
 
-// Actual Lite RTP instance facts. The directional profile carries the codec,
+// Actual Native RTP instance facts. The directional profile carries the codec,
 // packet types, extension mapping and feedback.
-message LiteRtpInstance {
+message NativeRtpInstance {
   string mid = 1;
   fixed32 primary = 2;
   optional fixed32 repair = 3;
@@ -695,7 +695,7 @@ message ResourceRequest {
   uint64 generation = 22;
   ControlIntent intent = 23;
   oneof attachment {
-    LiteRtpInstance lite = 24;
+    NativeRtpInstance native = 24;
     WebRtpInstance web = 25;
     SctpRtpInstance sctp = 54;
   }

@@ -5,7 +5,7 @@ pub const SCTP_PUBLISH_INITIAL_SEQUENCE: u16 = 0;
 pub const SCTP_RTP_PAYLOAD_TYPE: u8 = 110;
 pub const SCTP_DD_ID: u8 = 1;
 pub const SCTP_ACT_ID: u8 = 2;
-/// The SCTP message ceiling, not the SRTP plaintext limit for Lite.
+/// The SCTP message ceiling, not the SRTP plaintext limit for Native.
 pub const SCTP_RTP_PLAINTEXT_BYTES: u16 = 1_058;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

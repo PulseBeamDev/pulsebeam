@@ -750,7 +750,7 @@ impl Pair {
         receive: Option<pulsebeam_proto::state::resource_settings::Receive>,
     ) -> pulsebeam_proto::state::ResourceRequest {
         use pulsebeam_proto::{
-            native_lite::{Direction, ExtensionForm, ResourceCarrier, RtpProfile},
+            native::{Direction, ExtensionForm, ResourceCarrier, RtpProfile},
             state::{self as wire, control_intent::Action, resource_request::Attachment},
         };
         let settings = Some(wire::ResourceSettings {
@@ -1475,7 +1475,7 @@ async fn exercise_direct_data_match(
 fn fabric_native_control(
     config: &mut ConnectionConfig,
 ) -> crate::control::native::fixture::NativeControl {
-    use pulsebeam_proto::native_lite::RtpProfile;
+    use pulsebeam_proto::native::RtpProfile;
     let mut control = fabric_native_control_with_capabilities(config, None);
     control.web_profiles(RtpProfile::sctp_templates(0).unwrap());
     control
@@ -2990,7 +2990,7 @@ impl NativePublisherUdp {
             rtc: EndpointRtc {
                 connection,
                 sdp: Some(session),
-                lite_control: None,
+                native_control: None,
             },
             resources,
         };
@@ -3264,7 +3264,7 @@ impl NativeParticipantUdp {
             rtc: EndpointRtc {
                 connection,
                 sdp: Some(session),
-                lite_control: None,
+                native_control: None,
             },
             resources,
         };
@@ -7995,7 +7995,7 @@ async fn exercise_native_video(route: ChannelPath) {
                         .unwrap()
                         .into()
                 } else {
-                    "native-rtc".into()
+                    "libwebrtc".into()
                 },
                 reduced_size: receiving
                     && (selected || answer.lines().any(|line| line == "a=rtcp-rsize")),

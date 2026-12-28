@@ -14,8 +14,8 @@
 //! the two sides picked different names is not a boundary.
 
 use super::common::{LocalNodeSim, Participant, Room, Step};
-use pulsebeam_agent_native::agent_core::DataDelivery;
 use std::time::Duration;
+use webrtc_peer::agent_core::DataDelivery;
 
 /// A participant discovers publishers in its own room and nowhere else.
 ///

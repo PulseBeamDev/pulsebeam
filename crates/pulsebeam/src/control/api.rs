@@ -336,7 +336,7 @@ fn build_location(
 
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-struct NativeRequest {
+struct WebRtcRequest {
     #[schema(example = "pulsebeam.media.v1")]
     profile: String,
     offer: String,
@@ -351,12 +351,12 @@ fn deserialize_requested_room<'de, D: serde::Deserializer<'de>>(
     String::deserialize(deserializer).map(Some)
 }
 
-fn parse_native_request(body: &[u8]) -> Result<NativeRequest, ApiError> {
+fn parse_webrtc_request(body: &[u8]) -> Result<WebRtcRequest, ApiError> {
     let invalid = || ApiError::BadRequest("invalid native JSON request".to_owned());
     if body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
         return Err(invalid());
     }
-    let request: NativeRequest = serde_json::from_slice(body).map_err(|_| invalid())?;
+    let request: WebRtcRequest = serde_json::from_slice(body).map_err(|_| invalid())?;
     if request.successor_receipt.as_ref().is_some_and(|proof| {
         request.room.is_none()
             || proof.is_empty()
@@ -373,7 +373,7 @@ fn parse_native_request(body: &[u8]) -> Result<NativeRequest, ApiError> {
 }
 
 #[derive(Serialize, ToSchema)]
-struct NativeResponse<'a> {
+struct WebRtcResponse<'a> {
     profile: &'static str,
     #[schema(value_type = Object)]
     rtp_capabilities: &'a pulsebeam_proto::state::RtpCapabilities,
@@ -388,16 +388,16 @@ struct NativeResponse<'a> {
     answer: &'a str,
     #[schema(value_type = Object)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    resources: Option<&'a pulsebeam_proto::native_lite::WebResourceBootstrap>,
+    resources: Option<&'a pulsebeam_proto::native::WebResourceBootstrap>,
 }
 
-impl<'a> NativeResponse<'a> {
+impl<'a> WebRtcResponse<'a> {
     fn new(
         authorization: &'a VerifiedAuthorization,
         connection_id: ConnectionId,
         rtp_capabilities: &'a pulsebeam_proto::state::RtpCapabilities,
         answer: &'a str,
-        resources: Option<&'a pulsebeam_proto::native_lite::WebResourceBootstrap>,
+        resources: Option<&'a pulsebeam_proto::native::WebResourceBootstrap>,
     ) -> Self {
         Self {
             profile: pulsebeam_proto::state::PROFILE,
@@ -491,9 +491,9 @@ fn preflight_offer(
 #[utoipa::path(
     post,
     path = "/native/webrtc",
-    request_body(content = NativeRequest, content_type = "application/json"),
+    request_body(content = WebRtcRequest, content_type = "application/json"),
     responses(
-        (status = 201, description = "Native connection created", body = NativeResponse,
+        (status = 201, description = "WebRTC connection created", body = WebRtcResponse,
             headers(("Location" = String, description = "Root-relative Native session URL"))),
         (status = 410, description = "Pinned attempt or joined recovery authority is unavailable", body = Problem, content_type = "application/problem+json"),
         (status = 400, description = "Invalid request or SDP", body = Problem, content_type = "application/problem+json"),
@@ -516,12 +516,12 @@ async fn create_native_webrtc(
 
 #[utoipa::path(
     post,
-    path = "/native/lite",
+    path = "/native/rtp",
     request_body(content = serde_json::Value, content_type = "application/json"),
     responses(
-        (status = 201, description = "Native Lite connection created", body = serde_json::Value,
+        (status = 201, description = "Native connection created", body = serde_json::Value,
             headers(("Location" = String, description = "Root-relative Native session URL"))),
-        (status = 400, description = "Invalid Native Lite bootstrap", body = Problem),
+        (status = 400, description = "Invalid Native bootstrap", body = Problem),
         (status = 401, description = "Invalid bearer authorization", body = Problem),
         (status = 409, description = "Conflicting attempt or incumbent", body = Problem),
         (status = 503, description = "Service unavailable", body = Problem)
@@ -529,14 +529,11 @@ async fn create_native_webrtc(
     security(("bearer_auth" = [])),
     tag = "native"
 )]
-async fn create_native_lite(
-    state: State<AppState>,
-    request: Request,
-) -> Result<Response, ApiError> {
-    admission::create(state, request, admission::RtcBootstrapKind::Lite).await
+async fn create_native(state: State<AppState>, request: Request) -> Result<Response, ApiError> {
+    admission::create(state, request, admission::RtcBootstrapKind::Native).await
 }
 
-fn native_message(
+fn webrtc_message(
     authorization: &VerifiedAuthorization,
     offer: String,
     wall_now: SystemTime,
@@ -544,7 +541,7 @@ fn native_message(
     if offer.len() > MAX_NATIVE_SDP_BYTES {
         return Err(ApiError::PayloadTooLarge);
     }
-    let offer = super::negotiator::Negotiator::parse_native_web_offer(offer)
+    let offer = super::negotiator::Negotiator::parse_webrtc_offer(offer)
         .map_err(controller::ControllerError::from)?;
     Ok(controller::OwnedRtcCreate {
         state: native_participant_state(authorization, wall_now)?,
@@ -1082,7 +1079,7 @@ fn build_openapi(base_path: &str) -> utoipa::openapi::OpenApi {
 #[openapi(
     paths(
         create_native_webrtc,
-        create_native_lite,
+        create_native,
         patch_native,
         delete_native,
         create_whip,
@@ -1100,7 +1097,7 @@ fn build_openapi(base_path: &str) -> utoipa::openapi::OpenApi {
         options_whep_session,
         delete_whep
     ),
-    components(schemas(NativeRequest, NativeResponse, Problem)),
+    components(schemas(WebRtcRequest, WebRtcResponse, Problem)),
     tags(
         (name = "native", description = "Native signaling resource"),
         (name = "whip", description = "Strict WHIP signaling resource"),
@@ -1147,7 +1144,7 @@ pub fn router(controller: ControllerSender, cfg: ApiConfig, key_registry: KeyReg
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
     let api = Router::new()
         .route("/native/webrtc", post(create_native_webrtc))
-        .route("/native/lite", post(create_native_lite))
+        .route("/native/rtp", post(create_native))
         .route(
             "/native/{connection_id}",
             axum::routing::delete(delete_native).patch(patch_native),
@@ -1282,7 +1279,7 @@ mod tests {
         .token
     }
 
-    fn native_post(token: &str, body: Vec<u8>) -> Request {
+    fn webrtc_post(token: &str, body: Vec<u8>) -> Request {
         Request::builder()
             .method("POST")
             .uri("/api/v1/native/webrtc")
@@ -1312,7 +1309,7 @@ mod tests {
     }
 
     #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-    async fn native_post_requires_authenticated_ownership_admission() {
+    async fn webrtc_post_requires_authenticated_ownership_admission() {
         let (controller, mut commands) =
             pulsebeam_queue::bounded(const { core::num::NonZeroUsize::new(1).unwrap() });
 
@@ -1332,7 +1329,7 @@ mod tests {
             },
             key_registry: auth_registry(),
         };
-        let malformed = create_native_webrtc(State(invalid), native_post(&token, body.clone()));
+        let malformed = create_native_webrtc(State(invalid), webrtc_post(&token, body.clone()));
         assert!(matches!(
             futures_lite::future::poll_once(malformed).await,
             Some(Err(ApiError::BadUrl))
@@ -1340,7 +1337,7 @@ mod tests {
         assert!(commands.try_recv().is_err());
 
         let app = router(controller, cfg(), auth_registry());
-        let mut missing_key = native_post(&token, body.clone());
+        let mut missing_key = webrtc_post(&token, body.clone());
         missing_key.headers_mut().remove("Idempotency-Key");
         let response = app.clone().oneshot(missing_key).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -1359,14 +1356,14 @@ mod tests {
         )
         .unwrap();
         let offer = valid_offer();
-        let message = native_message(&authorization, offer.clone(), SystemTime::now()).unwrap();
+        let message = webrtc_message(&authorization, offer.clone(), SystemTime::now()).unwrap();
         assert_eq!(message.state.authorization.expiry(), authorization.expiry);
         let controller::OwnedBootstrap::Web(validated) = message.bootstrap else {
             panic!("expected WebRTC");
         };
         assert_eq!(validated.as_str(), offer);
         let capabilities = crate::control::rtp::bootstrap_capabilities(&validated);
-        let response_body = serde_json::to_value(NativeResponse::new(
+        let response_body = serde_json::to_value(WebRtcResponse::new(
             &authorization,
             message.state.connection_id,
             &capabilities,
@@ -1403,7 +1400,7 @@ mod tests {
                 &authorization,
                 message.state.connection_id,
                 escaped.len(),
-                &NativeResponse::new(
+                &WebRtcResponse::new(
                     &authorization,
                     message.state.connection_id,
                     &capabilities,
@@ -1415,7 +1412,7 @@ mod tests {
         ));
         let mut invalid = token;
         invalid.push('x');
-        let response = app.oneshot(native_post(&invalid, body)).await.unwrap();
+        let response = app.oneshot(webrtc_post(&invalid, body)).await.unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert!(
             commands.try_recv().is_err(),
@@ -1465,7 +1462,7 @@ mod tests {
     }
 
     #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-    async fn native_post_rejects_malformed_contract_before_controller_allocation() {
+    async fn webrtc_post_rejects_malformed_contract_before_controller_allocation() {
         let token = live_token();
         let cases = [
             serde_json::to_vec(&serde_json::json!({"profile": "unsupported", "offer": valid_offer(), "room":"general"})).unwrap(),
@@ -1484,7 +1481,7 @@ mod tests {
             let (controller, mut commands) =
                 pulsebeam_queue::bounded(const { core::num::NonZeroUsize::new(1).unwrap() });
             let response = router(controller, cfg(), auth_registry())
-                .oneshot(native_post(&token, body))
+                .oneshot(webrtc_post(&token, body))
                 .await
                 .unwrap();
             assert!(
@@ -1521,12 +1518,12 @@ mod tests {
     }
 
     #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-    async fn native_selected_room_rejects_before_controller_allocation() {
+    async fn webrtc_selected_room_rejects_before_controller_allocation() {
         let (controller, mut commands) =
             pulsebeam_queue::bounded(const { core::num::NonZeroUsize::new(1).unwrap() });
         let body = serde_json::to_vec(&serde_json::json!({"profile":"pulsebeam.media.v1","offer":valid_offer(),"room":"other"})).unwrap();
         let response = router(controller.clone(), cfg(), auth_registry())
-            .oneshot(native_post(&live_token(), body))
+            .oneshot(webrtc_post(&live_token(), body))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
@@ -1536,7 +1533,7 @@ mod tests {
         let token = live_token();
         let offer = valid_offer();
         let create = |room: Option<&str>| {
-            native_post(
+            webrtc_post(
                 &token,
                 serde_json::to_vec(&serde_json::json!({
                     "profile": pulsebeam_proto::state::PROFILE, "offer": offer, "room": room,
@@ -1584,7 +1581,7 @@ mod tests {
             rejected.push((
                 Request::builder()
                     .method("POST")
-                    .uri("/api/v1/native/lite")
+                    .uri("/api/v1/native/rtp")
                     .header("Idempotency-Key", "00000000-0000-4000-8000-000000000001")
                     .header(AUTHORIZATION, format!("Bearer {token}"))
                     .header(CONTENT_TYPE, "application/json")
@@ -1986,14 +1983,14 @@ mod tests {
 
     #[test]
     fn strict_request_requires_explicit_room_and_unique_known_fields() {
-        let selected = parse_native_request(
+        let selected = parse_webrtc_request(
             br#"{"profile":"pulsebeam.media.v1","offer":"v=0","room":"other"}"#,
         )
         .unwrap();
         assert_eq!(selected.profile, pulsebeam_proto::state::PROFILE);
         assert_eq!(selected.room.as_deref(), Some("other"));
         assert!(
-            parse_native_request(br#"{"profile":"pulsebeam.media.v1","offer":"v=0"}"#)
+            parse_webrtc_request(br#"{"profile":"pulsebeam.media.v1","offer":"v=0"}"#)
                 .unwrap()
                 .room
                 .is_none()
@@ -2009,7 +2006,7 @@ mod tests {
             br#"{"profile":"pulsebeam.media.v1","offer":"v=0","manual":true}"#,
             br#"{"profile":"pulsebeam.media.v1","offer":"v=0","rtp_capabilities":{}}"#,
         ] {
-            assert!(parse_native_request(body).is_err());
+            assert!(parse_webrtc_request(body).is_err());
         }
     }
 
@@ -2238,7 +2235,7 @@ mod tests {
         assert_eq!(
             paths,
             [
-                "/native/lite",
+                "/native/rtp",
                 "/native/webrtc",
                 "/native/{connection_id}",
                 "/whep",
@@ -2288,7 +2285,7 @@ mod tests {
         let (controller, _) =
             pulsebeam_queue::bounded(const { core::num::NonZeroUsize::new(1).unwrap() });
         let app = router(controller, cfg(), auth_registry());
-        for uri in ["/api/v1/native/webrtc", "/api/v1/native/lite"] {
+        for uri in ["/api/v1/native/webrtc", "/api/v1/native/rtp"] {
             let request = Request::post(uri).body(Body::empty()).unwrap();
             assert_eq!(
                 app.clone().oneshot(request).await.unwrap().status(),
@@ -2298,6 +2295,7 @@ mod tests {
         for (uri, expected) in [
             ("/api/v1/native", StatusCode::NOT_FOUND),
             ("/api/v1/native/admissions", StatusCode::METHOD_NOT_ALLOWED),
+            ("/api/v1/native/lite", StatusCode::METHOD_NOT_ALLOWED),
             ("/api/v1/rooms/general/participants", StatusCode::NOT_FOUND),
             (
                 "/api/v1/rooms/general/participants/participant",
@@ -2323,7 +2321,7 @@ mod tests {
         let app = router(controller, cfg(), auth_registry()).layer(cors());
         for (method, path) in [
             ("POST", "/api/v1/native/webrtc"),
-            ("POST", "/api/v1/native/lite"),
+            ("POST", "/api/v1/native/rtp"),
             ("PATCH", "/api/v1/native/opaque"),
         ] {
             let request = Request::builder()

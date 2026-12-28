@@ -214,9 +214,9 @@ impl Bindings {
                     crate::control::controller::SignalingProtocol::State
                         if config.rtc.sdp.is_none() =>
                     {
-                        "lite"
+                        "native"
                     }
-                    crate::control::controller::SignalingProtocol::State => "native-rtc",
+                    crate::control::controller::SignalingProtocol::State => "libwebrtc",
                     _ => "rtc",
                 };
                 let accepted = self.add_participant(transport, *config, inbox);

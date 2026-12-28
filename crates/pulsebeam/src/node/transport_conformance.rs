@@ -1,24 +1,24 @@
-//! Real dual-stack SDK witnesses for UDP, isolated ICE-TCP and Native ICE-TCP with Lite UDP.
+//! Real dual-stack SDK witnesses for UDP, isolated ICE-TCP and WebRTC ICE-TCP with Native UDP.
 use super::*;
 use crate::SocketBinding;
 use anyhow::{anyhow, bail, ensure};
-use pulsebeam_agent_native::agent_core::{
-    AgentConfig, ConnectionState, DataDelivery, DataEvent, DataUpdate, Generation,
-    ffi::PublicationExecution,
-};
-use pulsebeam_agent_native::{
-    Agent, AsyncHttpClient, Config, DataPublication, DataReceiver, Host, NativeStatistics,
-};
 use pulsebeam_runtime::{sync::watch, time::Instant};
 use serde_json::{Value, json};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{SystemTime, UNIX_EPOCH};
+use webrtc_peer::agent_core::{
+    AgentConfig, ConnectionState, DataDelivery, DataEvent, DataUpdate, Generation,
+    ffi::PublicationExecution,
+};
+use webrtc_peer::{
+    Agent, AsyncHttpClient, Config, DataPublication, DataReceiver, Host, WebRtcStatistics,
+};
 
-#[path = "transport_conformance/lite.rs"]
-mod lite;
 #[path = "transport_conformance/member.rs"]
 mod member;
-use lite_fixture::placement;
+#[path = "transport_conformance/native.rs"]
+mod native;
+use native_fixture::placement;
 
 const CONNECT: Duration = Duration::from_secs(30);
 const DELIVERY: Duration = Duration::from_secs(30);
@@ -46,14 +46,14 @@ impl Protocol {
 
 #[derive(Clone, Copy)]
 enum DataWitness {
-    WithLite(Protocol),
+    WithNative(Protocol),
     ReliableUdp { split: bool },
     TcpOnly,
 }
 
 impl DataWitness {
     fn needs_migration(self) -> bool {
-        matches!(self, Self::WithLite(_) | Self::TcpOnly)
+        matches!(self, Self::WithNative(_) | Self::TcpOnly)
     }
 
     fn checks_fresh_reconnect(self) -> bool {
@@ -66,7 +66,7 @@ impl DataWitness {
 
     fn protocol(self) -> Protocol {
         match self {
-            Self::WithLite(protocol) => protocol,
+            Self::WithNative(protocol) => protocol,
             Self::ReliableUdp { .. } => Protocol::Udp,
             Self::TcpOnly => Protocol::Tcp,
         }
@@ -74,7 +74,7 @@ impl DataWitness {
 
     fn topic_mode(self) -> DataDelivery {
         match self {
-            Self::WithLite(_) | Self::TcpOnly => DataDelivery::Latest,
+            Self::WithNative(_) | Self::TcpOnly => DataDelivery::Latest,
             Self::ReliableUdp { .. } => DataDelivery::Reliable,
         }
     }
@@ -112,20 +112,20 @@ fn constrain_answer(
     witness: DataWitness,
 ) -> Result<(String, AnswerEvidence)> {
     let protocol = witness.protocol();
-    let mixed = matches!(witness, DataWitness::WithLite(Protocol::Tcp));
+    let mixed = matches!(witness, DataWitness::WithNative(Protocol::Tcp));
     let mut candidates = Vec::new();
-    let mut lite_udp = Vec::new();
+    let mut native_udp = Vec::new();
     let mut filtered = Vec::new();
     for line in answer.split("\r\n") {
         if line.starts_with("a=candidate:") {
             let fields: Vec<_> = line.split_ascii_whitespace().collect();
             let transport = fields.get(2).context("candidate transport missing")?;
-            let for_lite = mixed && transport.eq_ignore_ascii_case("udp");
+            let for_native = mixed && transport.eq_ignore_ascii_case("udp");
             ensure!(
-                for_lite || transport.eq_ignore_ascii_case(protocol.as_str()),
+                for_native || transport.eq_ignore_ascii_case(protocol.as_str()),
                 "server advertised an unexpected transport"
             );
-            if !for_lite && protocol == Protocol::Tcp {
+            if !for_native && protocol == Protocol::Tcp {
                 ensure!(
                     fields.windows(2).any(|pair| pair == ["tcptype", "passive"]),
                     "server ICE-TCP candidate is not passive"
@@ -146,10 +146,10 @@ fn constrain_answer(
                 ip.is_loopback() && candidate_port == port,
                 "unusable or unexpected advertised candidate: {address}"
             );
-            // Lite requires advertised UDP addresses. Only the Native SDK
+            // Native requires advertised UDP addresses. Only the WebRTC SDK
             // answer is narrowed to the selected TCP family in a mixed run.
-            if for_lite {
-                lite_udp.push(address);
+            if for_native {
+                native_udp.push(address);
                 continue;
             }
             candidates.push(address);
@@ -166,8 +166,8 @@ fn constrain_answer(
         );
         if mixed {
             ensure!(
-                lite_udp.contains(&required),
-                "missing Lite UDP candidate {required}"
+                native_udp.contains(&required),
+                "missing Native UDP candidate {required}"
             );
         }
     }
@@ -187,10 +187,7 @@ struct FamilyHttp {
     answer: watch::Sender<Option<AnswerEvidence>>,
 }
 impl AsyncHttpClient for FamilyHttp {
-    fn execute(
-        &self,
-        request: pulsebeam_agent_native::HttpRequest,
-    ) -> pulsebeam_agent_native::HttpResult<'_> {
+    fn execute(&self, request: webrtc_peer::HttpRequest) -> webrtc_peer::HttpResult<'_> {
         Box::pin(async move {
             let native_post = request.method() == hyper::Method::POST
                 && request.uri().path() == "/api/v1/native/webrtc";
@@ -208,7 +205,7 @@ impl AsyncHttpClient for FamilyHttp {
             let deliveries = body
                 .get("data_delivery")
                 .and_then(Value::as_array)
-                .context("native DATA delivery advertisement missing")?;
+                .context("webrtc DATA delivery advertisement missing")?;
             let expected = ["LATEST", "LOSSY", "ORDERED"];
             if deliveries.len() != expected.len()
                 || !expected.into_iter().all(|expected| {
@@ -217,17 +214,17 @@ impl AsyncHttpClient for FamilyHttp {
                         .any(|mode| mode.as_str() == Some(expected))
                 })
             {
-                return Err("native DATA must advertise all three default delivery modes".into());
+                return Err("webrtc DATA must advertise all three default delivery modes".into());
             }
             let answer = body
                 .get("answer")
                 .and_then(Value::as_str)
-                .context("native HTTP answer missing")?;
+                .context("webrtc HTTP answer missing")?;
             let (filtered, evidence) =
                 constrain_answer(answer, self.family, self.port, self.witness)?;
             *body
                 .get_mut("answer")
-                .context("native HTTP answer missing")? = Value::String(filtered);
+                .context("webrtc HTTP answer missing")? = Value::String(filtered);
             self.answer.send_replace(Some(evidence));
             let mut response = hyper::Response::from_parts(parts, serde_json::to_vec(&body)?);
             response.headers_mut().remove(hyper::header::CONTENT_LENGTH);
@@ -254,7 +251,7 @@ fn statistics_records(report: &Value) -> Result<Vec<&Value>> {
 fn transport_progress(agent: &Agent, family: &str) -> Result<()> {
     let statistics = agent.statistics();
     let snapshot = statistics.borrow();
-    let stats = snapshot.as_ref().context("missing Native statistics")?;
+    let stats = snapshot.as_ref().context("missing WebRTC statistics")?;
     let report: Value = serde_json::from_slice(&stats.report_json)?;
     let records = statistics_records(&report)?;
     for row in &records {
@@ -267,7 +264,7 @@ fn transport_progress(agent: &Agent, family: &str) -> Result<()> {
                 lost = %row["packetsLost"], frames = %row["framesReceived"],
                 encoded = %row["framesEncoded"], decoded = %row["framesDecoded"],
                 dropped = %row["framesDropped"], pli = %row["pliCount"], nack = %row["nackCount"],
-                "Native video progress"
+                "WebRTC video progress"
             );
         }
     }
@@ -286,12 +283,12 @@ fn transport_progress(agent: &Agent, family: &str) -> Result<()> {
         })
         .collect();
     let channels = Value::Array(channels);
-    tracing::info!(family, stats.generation, stats.timestamp_us, %channels, "Native DATA progress");
+    tracing::info!(family, stats.generation, stats.timestamp_us, %channels, "WebRTC DATA progress");
     Ok(())
 }
 
 fn selected_pair(
-    stats: &NativeStatistics,
+    stats: &WebRtcStatistics,
     generation: u64,
     remote: SocketAddr,
     protocol: Protocol,
@@ -350,7 +347,7 @@ fn selected_pair(
             candidate.get("protocol").and_then(Value::as_str) == Some(protocol.as_str()),
             "selected candidate protocol mismatch"
         );
-        // Native peer-reflexive local candidates can retain "passive" after
+        // WebRTC peer-reflexive local candidates can retain "passive" after
         // initiating TCP. Require the advertised server's role, not a local role.
         if protocol == Protocol::Tcp && kind == "remote-candidate" {
             ensure!(
@@ -430,7 +427,7 @@ impl DataLeg {
         sender_b: &str,
         protocol: Protocol,
     ) -> Result<()> {
-        use pulsebeam_agent_native::agent_core::message::MAX_BYTES;
+        use webrtc_peer::agent_core::message::MAX_BYTES;
         let mode = self.sender.state().delivery;
         ensure!(other.sender.state().delivery == mode);
         // Distinguish topics, directions and fragment offsets, even at the record limit.
@@ -628,7 +625,7 @@ async fn close_agents(agents: &[Agent]) -> Result<()> {
 fn retired(connection: &ConnectionState, has_statistics: bool) -> Result<()> {
     ensure!(
         *connection == ConnectionState::Disconnected && !has_statistics,
-        "native graph not retired"
+        "webrtc graph not retired"
     );
     Ok(())
 }
@@ -798,7 +795,7 @@ async fn witness(
     port: u16,
     candidate: DataWitness,
     migration: Option<&pulsebeam_runtime::rt::MigrationHandle>,
-    lite_endpoint: Option<(&str, rustls::pki_types::CertificateDer<'static>)>,
+    native_endpoint: Option<(&str, rustls::pki_types::CertificateDer<'static>)>,
 ) -> Result<()> {
     let protocol = candidate.protocol();
     let data = connect_data(a, b, port, candidate).await?;
@@ -837,24 +834,24 @@ async fn witness(
             }).await?)),
             None => None,
         };
-        if let Some((endpoint, certificate)) = lite_endpoint {
+        if let Some((endpoint, certificate)) = native_endpoint {
             let rtc_probe = async {
-                const PROBE: &[u8] = b"RTC DATA alongside Lite video";
+                const PROBE: &[u8] = b"RTC DATA alongside Native video";
                 data_a.sender.send(PROBE.to_vec()).await?;
                 data_b.received(sender_a, PROBE).await
             };
             let (handle, (rtc, _)) = active.as_ref().context("missing live endpoint observations")?;
             let select_publisher = async {
-                let lite = handle.wait_for_snapshot(|snapshot| {
+                let native = handle.wait_for_snapshot(|snapshot| {
                     snapshot.workers.iter().flat_map(|worker| {
                         worker.services.iter().map(move |service| (worker.worker, service))
                     }).find(|(_, service)| service.kind == pulsebeam_runtime::rt::ServiceKind::Endpoint
                         && !rtc.iter().any(|(id, _)| *id == service.id))
                     .map(|(worker, service)| (service.id, worker))
                 }).await?;
-                anyhow::Ok(move_and_rollback(handle, lite))
+                anyhow::Ok(move_and_rollback(handle, native))
             };
-            Box::pin(lite::witness(endpoint, certificate.as_ref(), a, b, rtc_probe, select_publisher)).await?;
+            Box::pin(native::witness(endpoint, certificate.as_ref(), a, b, rtc_probe, select_publisher)).await?;
         }
         let mut siblings = Vec::new();
         for (topic, delivery) in [
@@ -908,8 +905,8 @@ async fn witness(
             );
         }
         if matches!(candidate, DataWitness::TcpOnly) {
-            lite::verify_tcp_playback(b, a).await.context("ICE-TCP Native playback")?;
-            tracing::info!("EXERCISED Native Opus and H.264 over IPv6 to IPv4 ICE-TCP");
+            native::verify_tcp_playback(b, a).await.context("ICE-TCP WebRTC playback")?;
+            tracing::info!("EXERCISED WebRTC Opus and H.264 over IPv6 to IPv4 ICE-TCP");
         }
         pulsebeam_runtime::try_join!(
             ready(a, pair_a.remote, Some(pair_a), protocol),
@@ -933,7 +930,7 @@ async fn witness(
         // Use the last sampled counters without waiting past the deadline.
         for (agent, family) in [(a, "IPv4"), (b, "IPv6")] {
             if let Err(error) = transport_progress(agent, family) {
-                tracing::warn!(family, %error, "Native transport statistics unavailable");
+                tracing::warn!(family, %error, "WebRTC transport statistics unavailable");
             }
         }
     })?;
@@ -955,11 +952,13 @@ async fn spawn_peers(
         let mut settings = config(endpoint, name)?;
         if matches!(
             (witness, family),
-            (DataWitness::WithLite(_) | DataWitness::TcpOnly, Family::V6)
+            (
+                DataWitness::WithNative(_) | DataWitness::TcpOnly,
+                Family::V6
+            )
         ) {
-            settings.media.audio_input =
-                pulsebeam_agent_native::AudioInput::EncodedOpus { channels: 1 };
-            settings.media.video_input = pulsebeam_agent_native::VideoInput::EncodedH264;
+            settings.media.audio_input = webrtc_peer::AudioInput::EncodedOpus { channels: 1 };
+            settings.media.video_input = webrtc_peer::VideoInput::EncodedH264;
         }
         let agent = Agent::spawn(
             settings,
@@ -984,7 +983,7 @@ fn answer_routes(
     port: u16,
 ) -> Result<[SocketBinding; 2]> {
     let [a, b] = answers else {
-        bail!("expected both actual Native HTTP answers");
+        bail!("expected both actual WebRTC HTTP answers");
     };
     let route = |answer: &watch::Receiver<Option<AnswerEvidence>>| {
         let evidence = answer.borrow();
@@ -1055,14 +1054,14 @@ async fn run(candidate: DataWitness) -> Result<()> {
         None
     };
     let builder = match candidate {
-        DataWitness::WithLite(Protocol::Tcp) => builder,
+        DataWitness::WithNative(Protocol::Tcp) => builder,
         DataWitness::TcpOnly => builder.tcp_only(),
-        DataWitness::WithLite(Protocol::Udp) | DataWitness::ReliableUdp { .. } => {
+        DataWitness::WithNative(Protocol::Udp) | DataWitness::ReliableUdp { .. } => {
             builder.udp_only()
         }
     };
     let shutdown = CancellationToken::new();
-    let placement = if matches!(candidate, DataWitness::WithLite(_)) {
+    let placement = if matches!(candidate, DataWitness::WithNative(_)) {
         let tls = placement::tls()?;
         let https = TcpListener::bind("127.0.0.1:0").await?;
         let origin = format!("https://{}", https.local_addr()?);
@@ -1208,7 +1207,7 @@ async fn concurrent_dual_stack_sdk_payloads() -> Result<()> {
         _ => bail!("PULSEBEAM_NATIVE_ICE_PROTOCOL must be udp or tcp"),
     };
     pulsebeam_runtime::task::LocalSet::new()
-        .run_until(run(DataWitness::WithLite(protocol)))
+        .run_until(run(DataWitness::WithNative(protocol)))
         .await
 }
 
@@ -1236,7 +1235,7 @@ async fn concurrent_dual_stack_tcp_sdk_payloads() -> Result<()> {
 #[test]
 fn answer_evidence_rejects_missing_family_and_preserves_non_candidates() -> Result<()> {
     let answer = "v=0\r\na=ice-ufrag:redacted\r\na=candidate:1 1 udp 1 127.0.0.1 9000 typ host\r\na=candidate:2 1 udp 1 ::1 9000 typ host\r\n";
-    let udp = DataWitness::WithLite(Protocol::Udp);
+    let udp = DataWitness::WithNative(Protocol::Udp);
     let (filtered, _) = constrain_answer(answer, Family::V6, 9000, udp)?;
     ensure!(
         filtered == "v=0\r\na=ice-ufrag:redacted\r\na=candidate:2 1 udp 1 ::1 9000 typ host\r\n",
@@ -1263,7 +1262,7 @@ fn mixed_answer_requires_both_families_per_transport_but_only_passes_native_tcp(
         .replace("udp", "tcp")
         .replace("host", "host tcptype passive");
     let answer = format!("{udp}{tcp}");
-    let mixed = DataWitness::WithLite(Protocol::Tcp);
+    let mixed = DataWitness::WithNative(Protocol::Tcp);
     let (filtered, _) = constrain_answer(&answer, Family::V6, 9000, mixed)?;
     assert_eq!(
         filtered,
@@ -1342,8 +1341,8 @@ fn selected_pair_rejects_unqualified_reports() -> Result<()> {
         {"id":"l", "type":"local-candidate", "protocol":"udp", "address":"::1", "port":8000},
         {"id":"r", "type":"remote-candidate", "protocol":"udp", "address":"::1", "port":9000}
     ]);
-    let stats = |report: &Value| -> Result<NativeStatistics> {
-        Ok(NativeStatistics {
+    let stats = |report: &Value| -> Result<WebRtcStatistics> {
+        Ok(WebRtcStatistics {
             generation: 1,
             timestamp_us: 1,
             report_json: serde_json::to_vec(report)?,

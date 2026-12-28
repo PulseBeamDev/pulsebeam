@@ -132,8 +132,8 @@ fn intent(resource: u64, revision: u64) -> ControlIntent {
     }
 }
 
-fn instance(primary: u32) -> LiteRtpInstance {
-    LiteRtpInstance {
+fn instance(primary: u32) -> NativeRtpInstance {
+    NativeRtpInstance {
         require_descriptor: false,
         mid: "mid".into(),
         primary,
@@ -240,7 +240,7 @@ fn lost_cold_intent_uses_immutable_fast_retries_then_paced_recheck() {
     let first = offer(&mut control, 0).payload;
     let decoded = datagram::decode_resource_request(&first, BUDGET).unwrap();
     assert_eq!(decoded.intent, Some(intent(one, 1)));
-    assert_eq!(decoded.attachment, Some(Attachment::Lite(instance(17))));
+    assert_eq!(decoded.attachment, Some(Attachment::Native(instance(17))));
     assert_eq!(control.next_deadline(), Some(at(150)));
     assert_eq!(
         control.submit(1, intent(one, 1), Some(instance(18)), at(10)),

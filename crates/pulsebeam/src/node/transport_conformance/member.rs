@@ -6,7 +6,6 @@ use crate::cluster::fabric::{
     routing::{Input, Output},
     session::fixture::loopback_pair,
 };
-use pulsebeam_agent_native::agent_core::message;
 use pulsebeam_core::{
     auth::{
         DEVELOPMENT_API_KEY_ID, DEVELOPMENT_API_PUBLIC_KEY, DEVELOPMENT_PROJECT_ID,
@@ -16,6 +15,7 @@ use pulsebeam_core::{
     identity::{ConnectionId, PublicationId},
 };
 use std::num::{NonZeroU64, NonZeroUsize};
+use webrtc_peer::agent_core::message;
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn node_registers_silent_sdk_publication_and_fences_it_on_shutdown() -> Result<()> {

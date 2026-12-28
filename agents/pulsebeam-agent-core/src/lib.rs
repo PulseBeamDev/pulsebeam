@@ -19,29 +19,31 @@ mod id;
 mod identity;
 mod logging;
 mod model;
-mod native_state;
 mod rtc_preparation;
 mod session_effect;
 mod signaling;
 mod topic;
 mod track;
+mod webrtc_state;
 
 pub mod assembly;
 pub mod client_sdp;
 pub mod ffi;
 pub mod jitter;
-mod lite_transport;
+mod native_transport;
 pub mod resource_control;
-pub use lite_transport::{LiteEffect, LiteEvent, MAX_LITE_ANSWER_BYTES};
+pub use native_transport::{MAX_NATIVE_ANSWER_BYTES, NativeEffect, NativeEvent};
 pub mod media;
 pub mod message;
 pub mod observer;
 
-pub use ffi::{DataDelivery, UniFfiTag};
+pub use ffi::DataDelivery;
+#[cfg(feature = "bindings")]
+pub use ffi::UniFfiTag;
 
 pub use agent::{
     AdmittedMedia, AdmittedMediaSnapshot, Agent, AgentCommand, AgentError, CollectionStatus,
-    DataSendReceipt, LiteResource, PacketEvent, PacketIntent, PacketPayload, SelectorMatch,
+    DataSendReceipt, NativeResource, PacketEvent, PacketIntent, PacketPayload, SelectorMatch,
     SelectorState, SelectorStatus, SelectorTrackKind, SourcePreparation, SourceReadiness,
     SubscriptionSelector, TrackFilter,
 };

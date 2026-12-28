@@ -97,7 +97,7 @@ fn one_slot_track_replacement_keeps_media_flow_test() {
             Room::new("room1")
                 .with_participant(Participant::publisher("pub1", &["q"]).with_temporal_dd(3))
                 .with_participant(Participant::publisher("pub2", &["q"]).with_temporal_dd(3))
-                .with_participant(Participant::manual_subscriber("sub", 1).with_native_playback()),
+                .with_participant(Participant::manual_subscriber("sub", 1).with_webrtc_playback()),
         )
         .run(vec![
             Step::Run {
@@ -125,9 +125,9 @@ fn one_slot_track_replacement_keeps_media_flow_test() {
                 description: "Allow the latest native intent to progress while control is held",
                 duration: Duration::from_millis(500),
             },
-            Step::CheckNativeInputDuringControllerStall,
+            Step::CheckWebRtcInputDuringControllerStall,
             Step::WaitForControllerStallEnd,
-            Step::BeginNativePlayback {
+            Step::BeginWebRtcPlayback {
                 description: "Observe the preferred publisher's actual native playback",
                 participant: "sub",
                 after_pause: false,
@@ -136,7 +136,7 @@ fn one_slot_track_replacement_keeps_media_flow_test() {
                 description: "Receive the first publisher through the slot",
                 duration: Duration::from_secs(10),
             },
-            Step::CheckNativePlayback {
+            Step::CheckWebRtcPlayback {
                 description: "The preferred publisher is actually visible",
                 participant: "sub",
                 publisher: "pub1",
@@ -151,14 +151,14 @@ fn one_slot_track_replacement_keeps_media_flow_test() {
                 description: "Remove the publisher occupying the only slot",
                 participant: "pub1",
             },
-            Step::WaitForNativeVideo {
+            Step::WaitForWebRtcVideo {
                 description: "The remaining publisher becomes visible within ten seconds",
                 participant: "sub",
                 publisher: "pub2",
                 min_resolution: (180, 180),
                 timeout: Duration::from_secs(10),
             },
-            Step::BeginNativePlayback {
+            Step::BeginWebRtcPlayback {
                 description: "Measure fresh-receiver cadence after the bounded source discontinuity",
                 participant: "sub",
                 after_pause: true,
@@ -167,7 +167,7 @@ fn one_slot_track_replacement_keeps_media_flow_test() {
                 description: "Replacement video keeps playing",
                 duration: Duration::from_secs(5),
             },
-            Step::CheckNativePlayback {
+            Step::CheckWebRtcPlayback {
                 description: "The remaining publisher plays through a fresh source-bound receiver",
                 participant: "sub",
                 publisher: "pub2",

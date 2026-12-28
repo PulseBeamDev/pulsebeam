@@ -1,7 +1,7 @@
 use std::num::{NonZeroU16, NonZeroU64};
 
 use pulsebeam_proto::{
-    native_lite::{
+    native::{
         Direction, ExtensionForm, InvalidProfile, MAX_RTP_PROFILES, PayloadFormat, RtpProfile,
         WebResourceBootstrap,
     },

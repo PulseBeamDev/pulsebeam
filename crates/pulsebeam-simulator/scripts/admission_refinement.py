@@ -9,10 +9,10 @@ import subprocess
 import sys
 import tempfile
 
-CASE = "tests::native_runtime::provisioned::provisioned_admission_refinement_witness"
+CASE = "tests::webrtc_runtime::provisioned::provisioned_admission_refinement_witness"
 CARRIERS = {
-    "rtc": "tests::native_state::plain_rtc_install_witness",
-    "lite": "tests::lite_media::lite_install_witness",
+    "rtc": "tests::webrtc_state::plain_rtc_install_witness",
+    "native": "tests::native_media::native_install_witness",
 }
 PREFIX = "[admission-refinement] "
 
@@ -54,10 +54,10 @@ def carrier_trace(witness, carrier):
     joined = {e["candidate"] for e in records if e["event"] == "reserved"}
     candidates = [e["candidate"] for e in records if e["event"] == "socket_install"
                   and e["candidate"] in joined and e["carrier"] == carrier and e["accepted"] is True]
-    require(len(candidates) == len(joined) == (3 if carrier == "lite" else 1)
+    require(len(candidates) == len(joined) == (3 if carrier == "native" else 1)
             and set(candidates) == joined, f"unexpected joined {carrier} installs")
     chains = [install_chain(records, candidate, carrier) for candidate in candidates]
-    if carrier == "lite":
+    if carrier == "native":
         (_, first), (_, viewer), (second, replacement) = chains
         answers = [e for e in records if e["event"] == "publisher_bootstrap"]
         require(len(answers) == 2 and answers[0]["successor"] is False and answers[1]["successor"] is True
@@ -65,10 +65,10 @@ def carrier_trace(witness, carrier):
                 and answers[1]["candidate"] == replacement["candidate"]
                 and records.index(first) < records.index(answers[0]) < records.index(viewer)
                 and records.index(replacement) < records.index(answers[1]),
-                "Lite installs did not match the publisher's bootstrap responses")
+                "Native installs did not match the publisher's bootstrap responses")
         require(len({e["transport"] for e in (first, viewer, replacement)}) == 3
                 and first["project"] == viewer["project"] == replacement["project"],
-                "Lite viewer did not join on an independent transport in the same project")
+                "Native viewer did not join on an independent transport in the same project")
         # The edge expires the failed path before the client times out. The
         # successor presents its receipt but has no live predecessor to fence.
         prior = [e for e in records if e.get("predecessor") == first["candidate"]]
@@ -79,7 +79,7 @@ def carrier_trace(witness, carrier):
                         and e["transport"] == first["transport"]
                         and records.index(viewer) < records.index(e) < records.index(retired) for e in cutoffs)
                 and records.index(retired) < records.index(second),
-                "Lite replacement did not follow the failed transport's cutoff")
+                "Native replacement did not follow the failed transport's cutoff")
     return candidates
 
 
@@ -92,7 +92,7 @@ def owner_trace(witness):
     require(sockets and len(sockets) == len(set(sockets)), "missing or duplicate socket owners")
     records = witness["events"]
     incumbent_commit = one([e for e in records if e.get("candidate") == incumbent], "committed")
-    reserve, commit = install_chain(records, candidate, "native-rtc")
+    reserve, commit = install_chain(records, candidate, "libwebrtc")
     # The owner looks up the predecessor within the authenticated ticket's
     # project, participant, and room. Do not retain those user identifiers.
     require(reserve.get("predecessor") == incumbent, "reservation did not name the installed predecessor")

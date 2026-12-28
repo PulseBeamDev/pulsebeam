@@ -7,7 +7,7 @@ use alloc::{
 use core::time::Duration;
 use pulsebeam_core::rtp_wire::resource::{SCTP_RESOURCE_CHANNEL, SCTP_RESOURCE_LABEL};
 
-use crate::native_state::NativeState;
+use crate::webrtc_state::WebRtcState;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -51,13 +51,13 @@ macro_rules! agent_log {
 
 mod admission;
 mod credentials;
-mod lite;
-mod lite_lifecycle;
-pub use lite::LiteResource;
-pub(crate) use lite::LiteTarget;
 mod native;
-pub(crate) use native::packets::PacketHandle;
-pub use native::packets::{PacketEvent, PacketIntent, PacketPayload};
+mod native_lifecycle;
+pub use native::NativeResource;
+pub(crate) use native::NativeTarget;
+mod webrtc;
+pub(crate) use webrtc::packets::PacketHandle;
+pub use webrtc::packets::{PacketEvent, PacketIntent, PacketPayload};
 mod publication;
 mod selectors;
 mod subscription;
@@ -157,7 +157,7 @@ struct Credential {
 
 enum Session {
     WebRtc(Box<WebRtcSession>),
-    Lite(Box<lite_lifecycle::Installed>),
+    Native(Box<native_lifecycle::Installed>),
 }
 
 struct SessionScope {
@@ -180,7 +180,7 @@ impl core::ops::Deref for Session {
     fn deref(&self) -> &SessionScope {
         match self {
             Self::WebRtc(webrtc) => &webrtc.scope,
-            Self::Lite(lite) => &lite.scope,
+            Self::Native(native) => &native.scope,
         }
     }
 }
@@ -189,7 +189,7 @@ impl core::ops::DerefMut for Session {
     fn deref_mut(&mut self) -> &mut SessionScope {
         match self {
             Self::WebRtc(webrtc) => &mut webrtc.scope,
-            Self::Lite(lite) => &mut lite.scope,
+            Self::Native(native) => &mut native.scope,
         }
     }
 }
@@ -198,14 +198,14 @@ impl Session {
     fn webrtc(&self) -> Option<&WebRtcSession> {
         match self {
             Self::WebRtc(webrtc) => Some(webrtc),
-            Self::Lite(_) => None,
+            Self::Native(_) => None,
         }
     }
 
     fn webrtc_mut(&mut self) -> Option<&mut WebRtcSession> {
         match self {
             Self::WebRtc(webrtc) => Some(webrtc),
-            Self::Lite(_) => None,
+            Self::Native(_) => None,
         }
     }
 }
@@ -232,17 +232,17 @@ struct WebRtcSession {
     coordinates: BTreeMap<MediaSlot, Option<SlotBinding>>,
     bootstrap_slots: BTreeMap<MediaSlot, SlotBinding>,
     bootstrap_anchor: Option<String>,
-    state: NativeState,
-    payloads: BTreeMap<ChannelId, native::PayloadChannel>,
-    payload_resources: BTreeMap<crate::native_state::Resource, ChannelId>,
+    state: WebRtcState,
+    payloads: BTreeMap<ChannelId, webrtc::PayloadChannel>,
+    payload_resources: BTreeMap<crate::webrtc_state::Resource, ChannelId>,
     next_stream: u32,
     reusable_streams: BTreeSet<u16>,
-    media_leases: BTreeMap<MediaSlot, native::MediaLease>,
-    media_retirement: Option<native::MediaRetirement>,
-    media_allocation: Option<native::MediaAllocation>,
-    media_wanted: BTreeMap<MediaSlot, native::MediaWant>,
-    media_blocked: BTreeMap<MediaSlot, native::MediaBlocked>,
-    media_capacity: native::MediaCapacity,
+    media_leases: BTreeMap<MediaSlot, webrtc::MediaLease>,
+    media_retirement: Option<webrtc::MediaRetirement>,
+    media_allocation: Option<webrtc::MediaAllocation>,
+    media_wanted: BTreeMap<MediaSlot, webrtc::MediaWant>,
+    media_blocked: BTreeMap<MediaSlot, webrtc::MediaBlocked>,
+    media_capacity: webrtc::MediaCapacity,
 
     authorization_expires_at: Option<i64>,
     signaling_channel: ChannelId,
@@ -298,7 +298,7 @@ impl SessionScope {
 impl WebRtcSession {
     fn new(
         scope: SessionScope,
-        state: NativeState,
+        state: WebRtcState,
         signaling_channel: ChannelId,
         capabilities: crate::BootstrapCapabilities,
     ) -> Self {
@@ -318,7 +318,7 @@ impl WebRtcSession {
             media_allocation: None,
             media_wanted: BTreeMap::new(),
             media_blocked: BTreeMap::new(),
-            media_capacity: native::MediaCapacity::default(),
+            media_capacity: webrtc::MediaCapacity::default(),
             authorization_expires_at: None,
             data_preparations: BTreeMap::new(),
             media_preparation: None,
@@ -347,7 +347,7 @@ struct Candidate {
 }
 
 #[derive(Serialize)]
-struct NativeRequest<'a> {
+struct WebRtcRequest<'a> {
     profile: &'static str,
     offer: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -357,7 +357,7 @@ struct NativeRequest<'a> {
 }
 
 #[derive(Deserialize)]
-struct NativeResponse {
+struct WebRtcResponse {
     profile: String,
     connection_id: String,
     rtp_capabilities: pulsebeam_proto::state::RtpCapabilities,
@@ -365,7 +365,7 @@ struct NativeResponse {
     room_id: Option<String>,
     participant_id: String,
     answer: String,
-    resources: pulsebeam_proto::native_lite::WebResourceBootstrap,
+    resources: pulsebeam_proto::native::WebResourceBootstrap,
 }
 
 struct Attempt {
@@ -413,7 +413,7 @@ struct Closing {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Transport {
     Sdp,
-    Lite,
+    Native,
 }
 
 pub struct Agent {
@@ -549,13 +549,15 @@ impl Agent {
         self.data_now = self.data_now.max(now);
         let result = match event {
             HostEvent::Rtc(event) if self.transport == Transport::Sdp => self.handle_rtc(event),
-            HostEvent::Lite(event) if self.transport == Transport::Lite => self.handle_lite(event),
+            HostEvent::Native(event) if self.transport == Transport::Native => {
+                self.handle_native(event)
+            }
             HostEvent::Http(event) => self.handle_http(event),
             HostEvent::Timer(event) => self.handle_timer(event),
-            HostEvent::DataChannel(event) if self.transport != Transport::Lite => {
+            HostEvent::DataChannel(event) if self.transport != Transport::Native => {
                 self.handle_data_channel(event)
             }
-            HostEvent::Rtc(_) | HostEvent::Lite(_) | HostEvent::DataChannel(_) => Ok(()),
+            HostEvent::Rtc(_) | HostEvent::Native(_) | HostEvent::DataChannel(_) => Ok(()),
         };
         if self.intent_dirty {
             self.request_reconciliation();
@@ -599,9 +601,9 @@ impl Agent {
     fn require_managed_host(&self) -> Result<(), crate::ffi::ErrorInfo> {
         match self.transport {
             Transport::Sdp => Ok(()),
-            Transport::Lite => Err(crate::ffi::ErrorInfo::new(
+            Transport::Native => Err(crate::ffi::ErrorInfo::new(
                 crate::ffi::ErrorCode::Unsupported,
-                "Lite callers drive discovery and message I/O through the installed session",
+                "Native callers drive discovery and message I/O through the installed session",
             )),
         }
     }
@@ -1083,8 +1085,8 @@ impl Agent {
                 .filter(|active| !active.signaling_terminal)
         {
             let demand = self.selectors.receiver_demand(&active.state, &self.desired);
-            native::fence_unwanted_media(active, &demand, &mut self.ids, &mut self.effects)?;
-            if native::project_retired_receivers(active, &mut self.snapshot) {
+            webrtc::fence_unwanted_media(active, &demand, &mut self.ids, &mut self.effects)?;
+            if webrtc::project_retired_receivers(active, &mut self.snapshot) {
                 self.snapshot.version = self.snapshot.version.saturating_add(1);
                 self.notifications.push_back(Notification::SnapshotChanged);
             }
@@ -1102,8 +1104,8 @@ impl Agent {
     fn data_sender(
         &mut self,
         publisher: &crate::TopicPublisher,
-    ) -> Option<&mut native::rtp::Sender> {
-        let resource = crate::native_state::Resource::Publication {
+    ) -> Option<&mut webrtc::rtp::Sender> {
+        let resource = crate::webrtc_state::Resource::Publication {
             kind: pulsebeam_proto::state::TrackKind::Data,
             track_id: publisher.topic.clone(),
         };
@@ -1346,7 +1348,7 @@ impl Agent {
         for status in &mut self.snapshot.topics.publishers {
             let registration = &status.registration;
             let ready = session.and_then(|session| {
-                let resource = crate::native_state::Resource::Publication {
+                let resource = crate::webrtc_state::Resource::Publication {
                     kind: pulsebeam_proto::state::TrackKind::Data,
                     track_id: registration.topic.clone(),
                 };
@@ -1379,10 +1381,10 @@ impl Agent {
                     participant_id: registration.participant_id.clone(),
                     track_id: registration.topic.clone(),
                 };
-                let resource = crate::native_state::Resource::ByteReception(selector);
+                let resource = crate::webrtc_state::Resource::ByteReception(selector);
                 let channel = *session.payload_resources.get(&resource)?;
                 let physical = session.payloads.get(&channel)?;
-                native::message_receiver_ready(session, physical).then_some(channel)
+                webrtc::message_receiver_ready(session, physical).then_some(channel)
             });
             if status.channel != channel {
                 status.channel = channel;
@@ -1411,7 +1413,7 @@ impl Agent {
             self.refresh_resources()?;
             self.request_reconciliation();
         }
-        if self.transport != Transport::Lite {
+        if self.transport != Transport::Native {
             self.project_topic_bindings();
             self.project_packet_ports();
         }
@@ -1421,7 +1423,7 @@ impl Agent {
             self.close_subscription_selector(owner);
         }
         self.publish_notifications();
-        if self.transport == Transport::Lite {
+        if self.transport == Transport::Native {
             self.schedule_data_expiry();
             return Ok(());
         }
@@ -1480,7 +1482,7 @@ impl Agent {
         self.exact_receiver(TrackOwner(owner))?.installed()
     }
 
-    fn exact_receiver(&self, owner: TrackOwner) -> Option<native::ReceiverRoute> {
+    fn exact_receiver(&self, owner: TrackOwner) -> Option<webrtc::ReceiverRoute> {
         self.resources
             .named_video_selector(owner)
             .and_then(|selector| self.named_video_observation_target(selector))
@@ -1799,7 +1801,7 @@ impl Agent {
     fn start_attempt(&mut self, mode: AttemptMode) {
         self.admission_denial = None;
         if self.snapshot.terminal_failure.is_some()
-            || (self.transport == Transport::Lite && self.snapshot.desired_room.is_none())
+            || (self.transport == Transport::Native && self.snapshot.desired_room.is_none())
         {
             return;
         }
@@ -1841,9 +1843,9 @@ impl Agent {
             media_preparation: None,
             data_preparations: BTreeMap::new(),
         });
-        if self.transport == Transport::Lite {
+        if self.transport == Transport::Native {
             self.effects
-                .push_back(Effect::Lite(crate::LiteEffect::Prepare { generation }));
+                .push_back(Effect::Native(crate::NativeEffect::Prepare { generation }));
             if self.active.is_none() {
                 self.snapshot.generation = Some(generation);
             }
@@ -2081,7 +2083,7 @@ impl Agent {
     fn close_transport(&mut self, generation: Generation) {
         self.effects.push_back(match self.transport {
             Transport::Sdp => Effect::Rtc(RtcEffect::Close { generation }),
-            Transport::Lite => Effect::Lite(crate::LiteEffect::Close { generation }),
+            Transport::Native => Effect::Native(crate::NativeEffect::Close { generation }),
         });
     }
 
@@ -2100,9 +2102,9 @@ impl Agent {
             .as_mut()
             .filter(|active| active.generation == generation)
         {
-            if matches!(active, Session::Lite(_)) && !active.signaling_terminal {
+            if matches!(active, Session::Native(_)) && !active.signaling_terminal {
                 self.effects
-                    .push_back(Effect::Lite(crate::LiteEffect::Fence { generation }));
+                    .push_back(Effect::Native(crate::NativeEffect::Fence { generation }));
             }
             active.signaling_terminal = true;
             if let Some(webrtc) = active.webrtc_mut() {
@@ -2547,7 +2549,7 @@ impl Agent {
             .and_then(Session::webrtc)
             .into_iter()
             .flat_map(|session| session.payloads.values())
-            .filter(|physical| physical.state == native::PayloadState::Active)
+            .filter(|physical| physical.state == webrtc::PayloadState::Active)
             .flat_map(|physical| {
                 [
                     physical
@@ -2598,7 +2600,7 @@ impl Agent {
                     let mut rtp_due = Vec::new();
                     if let Some(active) = self.active.as_mut().and_then(Session::webrtc_mut) {
                         for (&channel, physical) in &mut active.payloads {
-                            if physical.state == native::PayloadState::Active
+                            if physical.state == webrtc::PayloadState::Active
                                 && physical
                                     .rtp_receiver
                                     .as_ref()
@@ -2750,10 +2752,10 @@ impl Agent {
                             && let Some(physical) = active
                                 .payloads
                                 .get_mut(&channel)
-                                .filter(|physical| physical.state == native::PayloadState::Active)
+                                .filter(|physical| physical.state == webrtc::PayloadState::Active)
                         {
                             physical.clear_receiver();
-                            physical.state = native::PayloadState::Closing;
+                            physical.state = webrtc::PayloadState::Closing;
                             if active.payload_resources.get(&physical.resource) == Some(&channel) {
                                 active.state.stage(physical.resource.clone(), None)?;
                             }
@@ -2831,20 +2833,20 @@ impl Agent {
                         physical.clear_receiver();
                         physical.settle_data_sender(self.data_now, true);
                         physical.sender = None;
-                        if physical.state == native::PayloadState::Active {
+                        if physical.state == webrtc::PayloadState::Active {
                             // An incoming SCTP reset can beat the Gone observation.
                             physical.restart = matches!(
                                 physical.resource,
-                                crate::native_state::Resource::ByteReception(_)
+                                crate::webrtc_state::Resource::ByteReception(_)
                             ) || !active.state.retaining(&physical.resource);
                         }
                         let previous_reset = matches!(
                             physical.state,
-                            native::PayloadState::Closed {
+                            webrtc::PayloadState::Closed {
                                 reset_complete: true
                             }
                         );
-                        let closed = native::PayloadState::Closed {
+                        let closed = webrtc::PayloadState::Closed {
                             reset_complete: previous_reset || reset_complete,
                         };
                         if physical.state != closed {
@@ -2856,7 +2858,7 @@ impl Agent {
                         }
                         if active.payload_resources.get(&physical.resource) != Some(&channel) {
                             let resource = physical.resource.clone();
-                            native::release_payload(active, &resource, channel);
+                            webrtc::release_payload(active, &resource, channel);
                         }
                     }
                 }
@@ -2954,8 +2956,8 @@ impl Agent {
             return Err(AgentError::InvalidOffer("missing WebRTC capabilities"));
         };
         let mut state =
-            NativeState::new(
-                native::STATE_MEMORY_BYTES,
+            WebRtcState::new(
+                webrtc::STATE_MEMORY_BYTES,
                 candidate.scope.room_id.as_ref().map(|room_id| {
                     pulsebeam_proto::state::Participant {
                         participant_id: candidate.scope.participant_id.clone(),
@@ -3030,10 +3032,12 @@ impl Agent {
             return;
         };
         let state = match attempt.stage {
-            AttemptStage::Offering if self.transport == Transport::Lite => ConnectionState::Joining,
+            AttemptStage::Offering if self.transport == Transport::Native => {
+                ConnectionState::Joining
+            }
             AttemptStage::Offering => ConnectionState::CreatingOffer,
             AttemptStage::Requesting => ConnectionState::Joining,
-            AttemptStage::ApplyingAnswer if self.transport == Transport::Lite => {
+            AttemptStage::ApplyingAnswer if self.transport == Transport::Native => {
                 ConnectionState::WaitingForTransport
             }
             AttemptStage::ApplyingAnswer if attempt.media_preparation.is_none() => {
@@ -3129,7 +3133,7 @@ impl Agent {
         if let Some(active) = self.active.as_ref() {
             self.fence_signaling(active.generation);
         }
-        if self.transport == Transport::Lite
+        if self.transport == Transport::Native
             || matches!(
                 failure.class,
                 FailureClass::ParticipantSuperseded | FailureClass::ResourceExpired
@@ -3391,7 +3395,7 @@ impl Agent {
         self.admitted_route(admission).is_some()
     }
 
-    fn admitted_route(&self, admission: &AdmittedMedia) -> Option<native::ReceiverRoute> {
+    fn admitted_route(&self, admission: &AdmittedMedia) -> Option<webrtc::ReceiverRoute> {
         if self
             .selectors
             .membership(admission.owner, &admission.matched)
@@ -3407,7 +3411,7 @@ impl Agent {
         &self,
         owner: TrackOwner,
         source: &SelectorMatch,
-    ) -> Option<native::ReceiverRoute> {
+    ) -> Option<webrtc::ReceiverRoute> {
         let active = self.authorized_session()?;
         if !self.selectors.contains_match(owner, source, &active.state) {
             return None;
@@ -3438,12 +3442,12 @@ impl Agent {
             return;
         }
         self.reconcile_credentials();
-        if let Some(Session::Lite(lite)) = self.active.as_ref() {
-            if !lite.scope.signaling_terminal {
+        if let Some(Session::Native(native)) = self.active.as_ref() {
+            if !native.scope.signaling_terminal {
                 self.intent_dirty = false;
                 self.effects
-                    .push_back(Effect::Lite(crate::LiteEffect::Reconcile {
-                        generation: lite.scope.generation,
+                    .push_back(Effect::Native(crate::NativeEffect::Reconcile {
+                        generation: native.scope.generation,
                     }));
             }
             return;
@@ -3466,7 +3470,7 @@ impl Agent {
         if self.intent_dirty {
             self.intent_dirty = false;
             let demand = self.selectors.receiver_demand(&active.state, &self.desired);
-            if let Err(error) = native::reconcile(
+            if let Err(error) = webrtc::reconcile(
                 active,
                 &mut self.logs,
                 &demand,
@@ -3478,7 +3482,7 @@ impl Agent {
                 self.notifications
                     .push_back(Notification::ServerError(error.to_string()));
             }
-            if native::project_retired_receivers(active, &mut self.snapshot) {
+            if webrtc::project_retired_receivers(active, &mut self.snapshot) {
                 self.snapshot.version = self.snapshot.version.saturating_add(1);
                 self.notifications.push_back(Notification::SnapshotChanged);
             }
@@ -3549,7 +3553,7 @@ impl Agent {
                 self.close_transport(active.generation);
             }
             let scope = match active {
-                Session::Lite(lite) => lite.scope,
+                Session::Native(native) => native.scope,
                 Session::WebRtc(webrtc) => webrtc.scope,
             };
             self.track_delete(scope.resource_uri, scope.credential.token, &mut closing);
@@ -3665,7 +3669,7 @@ impl Agent {
     }
 
     fn create_request(&self, offer: &str) -> Result<HttpRequest, AgentError> {
-        let body = serde_json::to_vec(&NativeRequest {
+        let body = serde_json::to_vec(&WebRtcRequest {
             profile: pulsebeam_proto::state::PROFILE,
             offer,
             room: self
@@ -3681,7 +3685,7 @@ impl Agent {
         })
         .map_err(|_| AgentError::InvalidOffer("SDP offer could not be encoded"))?;
         if body.len() > admission::MAX_CREATE_BODY_BYTES {
-            return Err(AgentError::InvalidOffer("native JSON request is too large"));
+            return Err(AgentError::InvalidOffer("WebRTC JSON request is too large"));
         }
         Ok(HttpRequest {
             method: HttpMethod::Post,
@@ -3896,7 +3900,7 @@ fn parse_create_response(
     resource_uri: String,
 ) -> Result<(Candidate, Effect), String> {
     let (identity, effect) = match transport {
-        Transport::Lite => lite_lifecycle::parse_bootstrap(response, generation)?,
+        Transport::Native => native_lifecycle::parse_bootstrap(response, generation)?,
         Transport::Sdp => parse_web_answer(response, generation)?,
     };
     let web = match &effect {
@@ -3921,21 +3925,21 @@ fn parse_web_answer(
     if response.body.is_empty() || response.body.len() > MAX_RESPONSE_BYTES {
         return Err("create response contains invalid JSON".to_string());
     }
-    let body: NativeResponse = serde_json::from_slice(&response.body)
+    let body: WebRtcResponse = serde_json::from_slice(&response.body)
         .map_err(|_| "create response contains invalid JSON".to_string())?;
     if body.profile != pulsebeam_proto::state::PROFILE {
-        return Err("unsupported native profile".to_string());
+        return Err("unsupported WebRTC profile".to_string());
     }
     let connection_id = crate::ConnectionId::from_native_response(body.connection_id)
         .ok_or_else(|| "create response contains invalid connection ID".to_string())?;
     pulsebeam_proto::state::validation::validate_capabilities(&body.rtp_capabilities)
         .map_err(|_| "create response contains invalid RTP capabilities".to_string())?;
     let data_delivery = supported_data_delivery(&body.data_delivery)?;
-    use pulsebeam_proto::native_lite::Direction;
+    use pulsebeam_proto::native::Direction;
     body.resources
         .applied_profiles()
         .map_err(|_| "create response contains invalid resource profiles".to_string())?;
-    use pulsebeam_proto::native_lite::OpaqueClock;
+    use pulsebeam_proto::native::OpaqueClock;
     for direction in [Direction::ClientToEdge, Direction::EdgeToClient] {
         for clock in [OpaqueClock::Khz48, OpaqueClock::Khz90] {
             body.resources
@@ -4204,7 +4208,7 @@ mod response_tests {
     }
 
     #[test]
-    fn native_response_accepts_the_full_codec_mode_inventory() {
+    fn webrtc_response_accepts_the_full_codec_mode_inventory() {
         use pulsebeam_proto::state::{
             CodecFormat, CodecParameter, RtpCapabilities, RtpCodecCapability, RtpScalabilityMode,
             STOCK_AV1_PARAMETERS, VideoMode,
@@ -4287,7 +4291,7 @@ mod response_tests {
     }
 
     #[test]
-    fn native_response_requires_canonical_names_and_keeps_location_opaque() {
+    fn webrtc_response_requires_canonical_names_and_keeps_location_opaque() {
         let complete = serde_json::json!({
             "room_id": "Stage_9",
             "participant_id": "Stage_Participant",

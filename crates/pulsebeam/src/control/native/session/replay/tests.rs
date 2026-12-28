@@ -49,15 +49,17 @@ fn out_of_order_requests_and_lost_results_do_not_repeat_effects() {
         Err::<Evaluation<()>, _>(Refusal::Stale)
     );
     let mut changed = desired.clone();
-    changed.attachment = Some(pulsebeam_proto::state::resource_request::Attachment::Lite(
-        pulsebeam_proto::state::LiteRtpInstance {
-            require_descriptor: false,
-            mid: "cold".into(),
-            primary: 7,
-            repair: None,
-            cname: "applied".into(),
-        },
-    ));
+    changed.attachment = Some(
+        pulsebeam_proto::state::resource_request::Attachment::Native(
+            pulsebeam_proto::state::NativeRtpInstance {
+                require_descriptor: false,
+                mid: "cold".into(),
+                primary: 7,
+                repair: None,
+                cname: "applied".into(),
+            },
+        ),
+    );
     assert_eq!(
         reducer.evaluate(changed.clone(), |_| panic!()),
         Err::<Evaluation<()>, _>(Refusal::Changed)

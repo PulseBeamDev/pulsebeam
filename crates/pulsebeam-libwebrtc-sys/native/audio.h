@@ -72,7 +72,7 @@ class NativeAudioTrack final {
 };
 
 std::unique_ptr<NativeAudioSource> create_audio_source(
-    const NativePeerConnectionFactory& factory, std::uint8_t& failure) noexcept;
+    const NativePeerConnectionFactory& factory) noexcept;
 std::unique_ptr<NativeAudioSource> create_encoded_audio_source(
     const NativePeerConnectionFactory& factory, std::uint8_t channels) noexcept;
 bool audio_source_capture_active(const NativeAudioSource& source) noexcept;
@@ -90,8 +90,6 @@ bool audio_source_push_opus_with_level_at(const NativeAudioSource& source,
                               std::uint32_t samples_per_channel,
                               std::int64_t capture_time_us, bool has_level,
                               std::uint8_t level_dbov, bool voice_activity) noexcept;
-std::unique_ptr<NativeAudioTrack> create_microphone_track(
-    const NativePeerConnectionFactory& factory, rust::Str id) noexcept;
 std::unique_ptr<NativeAudioTrack> create_audio_track(
     const NativePeerConnectionFactory& factory, const NativeAudioSource& source,
     rust::Str id) noexcept;

@@ -16,7 +16,6 @@ LAUNCHER = Path(__file__).with_name("cli.cjs")
 BIN = {"pulsebeam-cli": LAUNCHER.name}
 PAYLOAD = "bin/pulsebeam-cli"
 DOCS = ("README.md", "LICENSE")
-WEBRTC_NOTICES = "THIRD_PARTY_WEBRTC.md"
 METADATA = ("version", "description", "license", "repository", "publishConfig")
 
 
@@ -59,7 +58,7 @@ def write_archive(path, manifest, docs, payload, executable):
                 add(archive, name, source, source_path.stat().st_size, 0o755 if name == payload else 0o644)
 
 
-def pack(base, platform, binary, readme, license_path, out, webrtc_notices):
+def pack(base, platform, binary, readme, license_path, out):
     if platform not in PLATFORMS.values():
         raise ValueError(f"unsupported CLI platform: {platform}")
     entries = manifests(base)
@@ -67,8 +66,7 @@ def pack(base, platform, binary, readme, license_path, out, webrtc_notices):
     docs = dict(zip(DOCS, (readme, license_path)))
     out.mkdir(parents=True, exist_ok=True)
     write_archive(out / "cli.tgz", entries[CLI], docs, LAUNCHER.name, LAUNCHER)
-    native_docs = {**docs, WEBRTC_NOTICES: webrtc_notices}
-    write_archive(out / f"cli-{platform}.tgz", entries[native_name], native_docs, PAYLOAD, binary)
+    write_archive(out / f"cli-{platform}.tgz", entries[native_name], docs, PAYLOAD, binary)
 
 
 def validate_archive(path, expected):
@@ -87,7 +85,7 @@ def validate_archive(path, expected):
         if name not in expected or manifest != expected[name]:
             raise ValueError(f"{path}: packed CLI manifest differs from repository authority")
         executable = "package/" + (LAUNCHER.name if name == CLI else PAYLOAD)
-        docs = DOCS if name == CLI else (*DOCS, WEBRTC_NOTICES)
+        docs = DOCS
         if set(files) != {manifest_path, executable, *("package/" + doc for doc in docs)}:
             raise ValueError(f"{path}: unexpected CLI archive layout")
         if files[executable].mode != 0o755 or any(not member.size for member in files.values()):
@@ -99,13 +97,13 @@ def validate_archive(path, expected):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("manifest", "binary", "readme", "license", "out", "webrtc-notices"):
+    for flag in ("manifest", "binary", "readme", "license", "out"):
         parser.add_argument("--" + flag, type=Path, required=True)
     parser.add_argument("--triple", choices=PLATFORMS, required=True)
     args = parser.parse_args()
     pack(
         json.loads(args.manifest.read_text()),
-        PLATFORMS[args.triple], args.binary, args.readme, args.license, args.out, args.webrtc_notices,
+        PLATFORMS[args.triple], args.binary, args.readme, args.license, args.out,
     )
 
 

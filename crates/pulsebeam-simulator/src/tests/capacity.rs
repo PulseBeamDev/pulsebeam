@@ -1,10 +1,10 @@
 use std::{sync::Arc, time::Duration};
 
-use pulsebeam_rtc_simulation::NativeH264FixtureEncoding;
+use pulsebeam_rtc_simulation::WebRtcH264FixtureEncoding;
 
 use super::common::{
     harness::{LinkProfile, LocalNodeSim, Participant, Room, Step},
-    media::NativeVideoFixture,
+    media::WebRtcVideoFixture,
 };
 
 #[test]
@@ -13,10 +13,10 @@ fn sparse_rooms_measure_fresh_decode_during_viewer_churn() {
     const NEXT: &[(&str, &str)] = &[("next-a", "camera-a"), ("next-b", "camera-b")];
     const TIMEOUT: Duration = Duration::from_secs(1);
     let fixture = Arc::new(
-        NativeVideoFixture::stock_temporal(
+        WebRtcVideoFixture::stock_temporal(
             &[(
                 "q",
-                NativeH264FixtureEncoding {
+                WebRtcH264FixtureEncoding {
                     width: 320,
                     height: 180,
                     bitrate_kbps: 200,
@@ -36,16 +36,16 @@ fn sparse_rooms_measure_fresh_decode_during_viewer_churn() {
             Room::new(room)
                 .with_participant(
                     Participant::publisher(camera, &["q"])
-                        .with_native_video_fixture(fixture.clone()),
+                        .with_webrtc_video_fixture(fixture.clone()),
                 )
                 .with_participant(
                     Participant::multi_subscriber(first, 1)
-                        .with_native_playback()
+                        .with_webrtc_playback()
                         .starts_disconnected(),
                 )
                 .with_participant(
                     Participant::multi_subscriber(next, 1)
-                        .with_native_playback()
+                        .with_webrtc_playback()
                         .starts_disconnected(),
                 ),
         );

@@ -21,7 +21,7 @@ resources. They do not rewrite desire or settle newer revisions.
 
 ## Carrier boundaries
 
-Lite reserves payload types 126 and 127 for control. WebRTC carries one control
+Native reserves payload types 126 and 127 for control. WebRTC carries one control
 RTP packet per binary message on negotiated SCTP stream 1. Data uses separate
 unordered streams, independent primary and RTCP reporter identities and one
 RTP packet or RTCP compound per message. Refresh and reports do not enable RTX.

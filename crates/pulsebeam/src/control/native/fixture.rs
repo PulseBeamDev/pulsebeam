@@ -109,9 +109,9 @@ pub(crate) struct NativeControl {
 }
 
 pub(crate) fn web_bootstrap(
-    profiles: Vec<pulsebeam_proto::native_lite::RtpProfile>,
-) -> pulsebeam_proto::native_lite::WebResourceBootstrap {
-    pulsebeam_proto::native_lite::WebResourceBootstrap {
+    profiles: Vec<pulsebeam_proto::native::RtpProfile>,
+) -> pulsebeam_proto::native::WebResourceBootstrap {
+    pulsebeam_proto::native::WebResourceBootstrap {
         generation: std::num::NonZeroU64::MIN,
         sctp_packet_bytes: std::num::NonZeroU16::new(1058).unwrap(),
         media_packet_bytes: std::num::NonZeroU16::new(1200).unwrap(),
@@ -155,7 +155,7 @@ impl NativeControl {
         (Self { handler, ready }, endpoint)
     }
 
-    pub(crate) fn web_profiles(&mut self, profiles: Vec<pulsebeam_proto::native_lite::RtpProfile>) {
+    pub(crate) fn web_profiles(&mut self, profiles: Vec<pulsebeam_proto::native::RtpProfile>) {
         self.handler.profiles = web_bootstrap(profiles).applied_profiles().unwrap();
     }
     pub(crate) fn replace_grant(&self, revision: u64, expiry: u64) {

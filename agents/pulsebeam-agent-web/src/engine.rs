@@ -1135,7 +1135,7 @@ mod tests {
         use agent_core::{DataChannelEvent, HttpEffect, HttpEvent, HttpHeader, HttpResponse};
         use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
         use pulsebeam_proto::{
-            native_lite::RtpProfile,
+            native::RtpProfile,
             state::{self as wire, datagram},
         };
 

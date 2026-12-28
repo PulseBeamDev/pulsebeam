@@ -5,7 +5,7 @@ use std::{
 };
 
 use pulsebeam_proto::{
-    native_lite::{AppliedProfiles, ProfileTable, ResourceCarrier},
+    native::{AppliedProfiles, ProfileTable, ResourceCarrier},
     state::{self as wire, datagram},
 };
 
@@ -47,14 +47,14 @@ pub(in crate::control) struct DatagramResources {
 }
 
 impl DatagramResources {
-    pub(in crate::control) fn lite(
+    pub(in crate::control) fn native(
         generation: NonZeroU64,
         profiles: &ProfileTable,
     ) -> Result<Self, OutputError> {
         let budget = NonZeroUsize::new(pulsebeam_core::fabric::MAX_GCM_RTP_BYTES)
             .ok_or(OutputError::InvalidObservation)?;
         let profiles = AppliedProfiles::new(
-            ResourceCarrier::Lite,
+            ResourceCarrier::Native,
             profiles
                 .iter()
                 .cloned()
@@ -69,7 +69,7 @@ impl DatagramResources {
     }
 
     pub(in crate::control) fn web(
-        bootstrap: &pulsebeam_proto::native_lite::WebResourceBootstrap,
+        bootstrap: &pulsebeam_proto::native::WebResourceBootstrap,
     ) -> Result<Self, OutputError> {
         let profiles = bootstrap
             .applied_profiles()
@@ -95,11 +95,11 @@ fn transport(spec: &wire::ResourceSpec) -> Option<&wire::track_binding::Transpor
     binding.transport.as_ref()
 }
 
-fn lite_instance(parameters: &wire::RtpParameters) -> Option<wire::LiteRtpInstance> {
+fn native_instance(parameters: &wire::RtpParameters) -> Option<wire::NativeRtpInstance> {
     let [encoding] = parameters.encodings.as_slice() else {
         return None;
     };
-    Some(wire::LiteRtpInstance {
+    Some(wire::NativeRtpInstance {
         require_descriptor: encoding.require_descriptor,
         mid: parameters.mid.clone(),
         primary: encoding.ssrc?,
@@ -231,10 +231,10 @@ impl StateProtocolHandler {
                     };
                     let (profile, budget) = self.profiles.resolve(request).map_err(|_| Invalid)?;
                     match (carrier, binding, named, &request.attachment) {
-                        (ResourceCarrier::Lite, None, None, Some(Attachment::Lite(cold))) => {
-                            crate::control::rtp::lite::resolve_media(profile, intent, cold)
+                        (ResourceCarrier::Native, None, None, Some(Attachment::Native(cold))) => {
+                            crate::control::rtp::native::resolve_media(profile, intent, cold)
                         }
-                        (ResourceCarrier::Lite, Some(spec), Some(named), None)
+                        (ResourceCarrier::Native, Some(spec), Some(named), None)
                             if resource == named =>
                         {
                             let Some(wire::track_binding::Transport::Rtp(parameters)) =
@@ -242,10 +242,10 @@ impl StateProtocolHandler {
                             else {
                                 return Err(Invalid);
                             };
-                            crate::control::rtp::lite::resolve_media(
+                            crate::control::rtp::native::resolve_media(
                                 profile,
                                 intent,
-                                &lite_instance(parameters).ok_or(Invalid)?,
+                                &native_instance(parameters).ok_or(Invalid)?,
                             )
                         }
                         (ResourceCarrier::Web, None, None, Some(Attachment::Sctp(attached))) => {

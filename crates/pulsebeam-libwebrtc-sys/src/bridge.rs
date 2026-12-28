@@ -230,31 +230,6 @@ pub(super) mod ffi {
         key_index: i32,
     }
 
-    struct FfiScreenSource {
-        id: i64,
-        name: String,
-        display_id: i64,
-    }
-
-    struct FfiCameraFormat {
-        width: u32,
-        height: u32,
-        max_fps: u32,
-        pixel_format: i32,
-    }
-
-    struct FfiCameraDevice {
-        name: String,
-        id: String,
-        product_id: String,
-    }
-
-    struct FfiAudioDevice {
-        index: u16,
-        name: String,
-        id: String,
-    }
-
     struct FfiAudioProcessingConfig {
         enabled: bool,
         echo_cancellation: bool,
@@ -408,14 +383,6 @@ pub(super) mod ffi {
         data: Vec<u8>,
     }
 
-    #[derive(Debug, PartialEq, Eq)]
-    enum AudioDeviceLayer {
-        Headless,
-        PlatformDefault,
-        LinuxAlsa,
-        LinuxPulse,
-        Dummy,
-    }
     extern "Rust" {
         type RustEncodedVideoObserver;
         fn encoded_video_observer_closed(source: &RustEncodedVideoObserver);
@@ -609,8 +576,6 @@ pub(super) mod ffi {
         fn factory_requires_deferred_teardown(factory: &NativePeerConnectionFactory) -> bool;
         type NativePeerConnection;
         type NativeDataChannel;
-        type NativeScreenCapture;
-        type NativeCamera;
         type NativeVideoSource;
         fn peer_dtls_status(peer: &NativePeerConnection, mid: &[u8]) -> FfiDtlsStatus;
         fn peer_sctp_status(peer: &NativePeerConnection) -> FfiSctpStatus;
@@ -866,25 +831,12 @@ pub(super) mod ffi {
             pcm_audio: bool,
             h264_level_4: bool,
             video_encoder: UniquePtr<NativeVideoEncoderFactory>,
-            audio_layer: AudioDeviceLayer,
             event_log_factory: *const NativeRtcEventLogFactory,
             readiness: *const NativeReadiness,
             processing: &FfiAudioProcessingConfig,
             error: &mut String,
         ) -> UniquePtr<NativePeerConnectionFactory>;
         fn srtp_profiles(preference: SrtpPreference) -> Vec<u16>;
-        fn factory_audio_devices(
-            factory: &NativePeerConnectionFactory,
-            recording: bool,
-            devices: &mut Vec<FfiAudioDevice>,
-            error: &mut String,
-        ) -> bool;
-        fn factory_select_audio_device(
-            factory: &NativePeerConnectionFactory,
-            recording: bool,
-            index: u16,
-            error: &mut String,
-        ) -> bool;
         fn create_peer_connection(
             factory: &NativePeerConnectionFactory,
             config: &FfiPeerConfiguration,
@@ -932,12 +884,6 @@ pub(super) mod ffi {
         fn factory_control_call_allowed(factory: &NativePeerConnectionFactory) -> bool;
         fn peer_control_call_allowed(peer: &NativePeerConnection) -> bool;
         fn close_peer_connection(peer: &NativePeerConnection) -> bool;
-        fn peer_set_native_audio_enabled(
-            peer: &NativePeerConnection,
-            recording: bool,
-            enabled: bool,
-            error: &mut String,
-        ) -> bool;
 
         fn create_data_channel(
             peer: &NativePeerConnection,
@@ -979,7 +925,6 @@ pub(super) mod ffi {
         ) -> bool;
         fn create_audio_source(
             factory: &NativePeerConnectionFactory,
-            failure: &mut u8,
         ) -> UniquePtr<NativeAudioSource>;
         fn create_encoded_audio_source(
             factory: &NativePeerConnectionFactory,
@@ -997,10 +942,6 @@ pub(super) mod ffi {
             processing_error: &mut i32,
         ) -> bool;
         fn rtp_sender_set_audio_track(sender: &NativeRtpSender, track: &NativeAudioTrack) -> bool;
-        fn create_microphone_track(
-            factory: &NativePeerConnectionFactory,
-            id: &str,
-        ) -> UniquePtr<NativeAudioTrack>;
         fn create_audio_track(
             factory: &NativePeerConnectionFactory,
             source: &NativeAudioSource,
@@ -1028,37 +969,6 @@ pub(super) mod ffi {
         fn encoded_audio_sink_dropped_frames(sink: &NativeEncodedAudioSink) -> u64;
         fn close_encoded_audio_sink(sink: &NativeEncodedAudioSink) -> bool;
 
-        fn screen_sources(
-            windows: bool,
-            screens: &mut Vec<FfiScreenSource>,
-            error: &mut String,
-        ) -> bool;
-        fn open_screen(
-            source: &NativeVideoSource,
-            screen_id: i64,
-            window: bool,
-            error: &mut String,
-        ) -> UniquePtr<NativeScreenCapture>;
-        fn screen_capture_next_frame(capture: &NativeScreenCapture) -> bool;
-        fn screen_capture_status(capture: &NativeScreenCapture) -> u8;
-        fn screen_capture_failed_frames(capture: &NativeScreenCapture) -> u64;
-        fn close_screen(capture: &NativeScreenCapture) -> bool;
-        fn camera_devices(devices: &mut Vec<FfiCameraDevice>, error: &mut String) -> bool;
-        fn camera_formats(
-            device_id: &str,
-            formats: &mut Vec<FfiCameraFormat>,
-            error: &mut String,
-        ) -> bool;
-        fn open_camera(
-            source: &NativeVideoSource,
-            device_id: &str,
-            width: u32,
-            height: u32,
-            fps: u32,
-            error: &mut String,
-        ) -> UniquePtr<NativeCamera>;
-        fn camera_capture_status(camera: &NativeCamera, stale_after_ms: u64) -> u8;
-        fn close_camera(camera: &NativeCamera) -> bool;
         fn create_video_source(
             factory: &NativePeerConnectionFactory,
         ) -> UniquePtr<NativeVideoSource>;

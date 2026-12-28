@@ -18,7 +18,7 @@ fn sender_report_correspondence_preserves_wire_facts() {
     };
     assert!(canonical_report(&egress.senders[&1], time).is_none());
     for (sequence, payload_len) in [(1, 123), (2, 654), (3, 80), (4, 91)] {
-        // A clockless primary (for example, Lite control) has no SR to send.
+        // A clockless primary (for example, Native control) has no SR to send.
         // The second commit supplies the clock; rejected or queued writes cannot replace it.
         let accepted = sequence <= 2;
         let packet_clock = if accepted {

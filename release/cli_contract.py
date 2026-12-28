@@ -24,7 +24,7 @@ PLATFORMS = {
     "aarch64-unknown-linux-gnu": "linux-arm64",
 }
 BIN = "pulsebeam-cli"
-DOCS = ("LICENSE", "README.md", "THIRD_PARTY_WEBRTC.md")
+DOCS = ("LICENSE", "README.md")
 WRAPPER = "cli.tgz"
 
 
@@ -123,7 +123,10 @@ def registry(tarballs, version):
 
 
 def compare_invocations(standalone, prefix, env, cwd):
-    for args, rc in ((["--help"], 0), (["bench", "--help"], 0), (["not-a-command"], 2)):
+    commands = ("key", "incident", "ownership", "token")
+    checks = [(["--help"], 0), (["bench"], 2), (["not-a-command"], 2)]
+    checks.extend(([command, "--help"], 0) for command in commands)
+    for args, rc in checks:
         def invoke(command):
             proc = subprocess.run([*map(str, command), *args], env=env, cwd=cwd, capture_output=True, timeout=90)
             assert proc.returncode == rc, (command, proc.returncode, proc.stdout, proc.stderr)

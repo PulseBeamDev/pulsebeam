@@ -1427,7 +1427,7 @@ impl MediaEgress {
         self.runtime_bytes
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "interop"))]
     pub(crate) fn test_flight_peak(&self) -> u64 {
         self.controller.diagnostics().flight_peak
     }
@@ -2394,7 +2394,7 @@ impl MediaEgress {
             .is_none_or(|attempt| deadline > attempt)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "interop"))]
     pub(crate) fn observed_offer(&self) -> (u64, bool) {
         (
             self.offered_rate,
@@ -2403,19 +2403,19 @@ impl MediaEgress {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "interop"))]
     pub(crate) fn test_has_repair_senders(&self) -> bool {
         self.senders
             .values()
             .any(|sender| sender.facts.retransmission_payload_type.is_some())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "interop"))]
     pub(crate) fn test_envelope(&self) -> Option<SafeRtpEnvelope> {
         self.envelope
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "interop"))]
     pub(crate) fn test_pacing_profile(&self) -> (u64, u64) {
         (
             self.envelope
@@ -2424,7 +2424,7 @@ impl MediaEgress {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "interop"))]
     pub(crate) fn test_startup_probe_rate(&self) -> Option<u64> {
         self.envelope
             .filter(|envelope| envelope.padding_transport_rate > 0)

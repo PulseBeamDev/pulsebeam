@@ -145,23 +145,6 @@ GitHub/GHCR/Pages publication. A real publication needs separate human authoriza
 or the existing authorized automation trigger. Native SDK publication and new
 signing infrastructure remain outside this workflow.
 
-## Native SDK archives
-
-The [local Node and Python builds](./build.md#native-sdk-archives) have
-separate validation workflows. Check that the native `package.json` and
-`pyproject.toml` versions match. Use `npm-agent-v<version>` with
-`//release/npm:plan` and `pypi-agent-v<version>` with `//release/pypi:plan`
-and `//release/pypi:validate`, passing the tag after `-- --tag` to
-`./bazel run`. Verify the packed native libraries and notices and run
-complete acceptance before tagging.
-
-Unlike the npm SDKs below, tag pushes validate and retain artifacts only.
-Publication requires separate authorization, trusted publishers and manual
-dispatch of `npm-agent.yml` or `pypi.yml` at the same tag with `publish`
-enabled. Never embed registry tokens. Do not publish the Rust crate without
-a registry-resolvable dependency graph and an external Cargo consumer
-that builds, links, runs media and shuts down without the Bazel workspace.
-
 ## npm SDKs
 
 Bazel owns package compilation, tarball assembly, release identity checks, and
@@ -285,7 +268,7 @@ directory with Node.js and npm available:
 npx @pulsebeam/cli --help
 ```
 
-The help lists `key`, `bench`, `incident`, `ownership`, and `token`. Use
+The help lists `key`, `incident`, `ownership`, and `token`. Use
 `npx @pulsebeam/cli@next --help` for a published prerelease. Keep optional
 npm dependencies enabled. npm installs the matching platform package, and
 the wrapper runs its precompiled executable. No compilation or separate
@@ -305,8 +288,7 @@ must match `npm-cli-v<version>`.
 
 A platform is supported only after its native qualification passes. Linux
 requires glibc, not musl. The install check verifies the Ubuntu 24.04 ELF
-runtime ABI baseline. This matrix covers the CLI's core WebRTC build, including
-`bench`, not the native desktop SDK or macOS.
+runtime ABI baseline.
 
 Run the **Validate or publish npm packages** workflow manually to stage releases
 without publishing. It builds both variants on Linux x86_64 and qualifies the

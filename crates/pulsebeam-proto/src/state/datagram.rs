@@ -16,7 +16,7 @@ use super::{
     CloseReason, ControlCatalogRequest, ControlCatalogResult, ControlIntent,
     ControlOwnershipRequest, ControlOwnershipResult, ControlResult, ControlSelectorPageRequest,
     ControlSelectorPageResult, ControlSourceLookupRequest, ControlSourceLookupResult, Failure,
-    FailureCode, LiteRtpInstance, ResourceObservation, ResourceRefusal, ResourceRequest,
+    FailureCode, NativeRtpInstance, ResourceObservation, ResourceRefusal, ResourceRequest,
     ResourceSettings, WebRtpInstance, control_catalog_page, control_catalog_record,
     control_catalog_result, control_intent, control_result, resource_request, resource_settings,
     validation::{
@@ -166,8 +166,8 @@ pub fn valid_resource_request(request: &ResourceRequest) -> bool {
                 && match (&intent.action, &request.attachment) {
                     (_, None) => true,
                     (Some(Action::Retire(_) | Action::Selector(_)), Some(_)) => false,
-                    (action, Some(Attachment::Lite(instance))) => {
-                        valid_lite_instance(instance)
+                    (action, Some(Attachment::Native(instance))) => {
+                        valid_native_instance(instance)
                             && (!instance.require_descriptor
                                 || matches!(action, Some(Action::Publication(value)) if value.opaque.is_none()))
                     }
@@ -401,7 +401,7 @@ fn valid_intent(intent: &ControlIntent) -> bool {
         }
 }
 
-fn valid_lite_instance(instance: &LiteRtpInstance) -> bool {
+fn valid_native_instance(instance: &NativeRtpInstance) -> bool {
     is_application_name(&instance.mid)
         && instance.primary != 0
         && instance
@@ -941,12 +941,12 @@ mod tests {
     }
 
     #[test]
-    fn lite_attachment_is_one_cold_intent_and_carries_no_profile_mapping() {
+    fn native_attachment_is_one_cold_intent_and_carries_no_profile_mapping() {
         use resource_request::Attachment;
         let mut cold = ResourceRequest {
             generation: 1,
             intent: Some(decode_intent(PUBLISH, MAX_CONTROL_BYTES).unwrap()),
-            attachment: Some(Attachment::Lite(LiteRtpInstance {
+            attachment: Some(Attachment::Native(NativeRtpInstance {
                 require_descriptor: true,
                 mid: "track".into(),
                 primary: 42,
@@ -965,7 +965,7 @@ mod tests {
         );
         assert!(decode_intent(&encoded, MAX_CONTROL_BYTES).is_err());
         assert!(decode_resource_request(PUBLISH, MAX_CONTROL_BYTES).is_err());
-        let Some(Attachment::Lite(instance)) = &mut cold.attachment else {
+        let Some(Attachment::Native(instance)) = &mut cold.attachment else {
             panic!()
         };
         instance.repair = Some(42);

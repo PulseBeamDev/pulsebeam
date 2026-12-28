@@ -9,7 +9,7 @@ from pathlib import Path
 PATHS = ("same-worker", "cross-worker", "direct-lan", "direct-wan", "regional")
 PROTECTION = "protected-base"
 KEY = ("endpoint", "direction", "codec", "structure", "capability")
-ENDPOINTS = {"native-rtc", "native-rtc-encoded-h264", "web-rtc", "lite", "rtc-wire", "whip", "whep"}
+ENDPOINTS = {"libwebrtc", "web-rtc", "native", "rtc-wire", "whip", "whep"}
 VIDEO = {"AV1", "H264", "VP8", "VP9"}
 CORPUS_SELECTORS = {"other-corpus", "other-corpus+DD"}
 QUALIFIED = {"qualified-encoded", "qualified-decoded", "qualified-displayed"}
@@ -21,48 +21,47 @@ WITNESS_FIELDS = (
 SIM = "//crates/pulsebeam-simulator:media_fast"
 CORPUS = "//crates/pulsebeam-testdata:corpus_inventory"
 REPLAY = "//agents/pulsebeam-agent-core:codec_matrix"
-CROSS_WORKER_TEMPORAL = "lite_temporal_targets_change_native_decode_cadence_across_workers"
+CROSS_WORKER_TEMPORAL = "native_temporal_targets_change_webrtc_decode_cadence_across_workers"
 PROOFS = {
     "local-h264": f"{SIM} filter=whole_source_fabric_h264_reaches_",
-    "native-h264-temporal": f"{SIM} filters=dependency_descriptor_stream_is_forwarded_decodably_test,dependency_descriptor_stream_is_forwarded_decodably_across_workers_test",
-    "native-h264-selectable": (
+    "webrtc-h264-temporal": f"{SIM} filters=dependency_descriptor_stream_is_forwarded_decodably_test,dependency_descriptor_stream_is_forwarded_decodably_across_workers_test",
+    "webrtc-h264-selectable": (
         "//crates/pulsebeam-simulator:endpoint_media_temporal_switch and "
-        f"{SIM} filter=selected_fabric_temporal_dd_reaches_cross_worker_native_decoder "
+        f"{SIM} filter=selected_fabric_temporal_dd_reaches_cross_worker_webrtc_decoder "
         "(15 to 30 fps on the same receiver after settling)"
     ),
-    "lite-vp8-temporal": f"{SIM} filters=lite_temporal_vp8_targets_change_native_decode_cadence,{CROSS_WORKER_TEMPORAL} (bounded reacquisition, not gapless)",
-    "lite-h264-temporal": f"{SIM} filters=lite_temporal_h264_targets_change_native_decode_cadence,provisioned_wan_h264_temporal_targets_change_native_decode_cadence,{CROSS_WORKER_TEMPORAL} (bounded reacquisition, not gapless)",
-    "native-av1": f"{SIM} filter=native_claims_h264_and_av1_senders_after_join",
-    "av1-no-dd": f"{SIM} filters=native_state_av1_decodes_with_adopted_fid,provisioned_av1_warm_whole_without_dd",
-    "av1-dd": f"{SIM} filters=native_state_av1_carries_dd_without_selection,provisioned_av1_warm_whole_with_dd",
-    "vp9-lite-whole": f"{SIM} filter=lite_whole_vp9_preserves_encoded_units (DD-free local only)",
-    "av1-lite-wan": f"{SIM} filter=provisioned_wan_av1_whole_preserves_encoded_units",
-    "lite-vp9-key-picture": f"{SIM} filter=lite_key_picture_vp9_targets_decode_complete_pictures (projected markers and native spatial decode)",
-    "lite-av1-spatial": f"{SIM} filters=lite_spatial_av1_targets_decode_complete_pictures,provisioned_wan_av1_remote_only_cold_start",
-    "lite-av1-key-picture": f"{SIM} filter=lite_key_picture_av1_targets_decode_complete_pictures (projected markers and native spatial decode)",
-    "lite-av1-temporal": f"{SIM} filters=lite_temporal_av1_targets_change_native_decode_cadence,{CROSS_WORKER_TEMPORAL} (explicit DD emission, bounded reacquisition)",
-    "av1-rtc-to-lite-dd": f"{SIM} filter=lite_whole_stock_av1_with_dd_decodes (whole-source only; RTC ingress does not guarantee DD)",
-    "vp8-lite-whole": f"{SIM} filter=lite_whole_vp8_preserves_encoded_units (DD-free local only)",
-    "vp9": f"{SIM} filter=lite_spatial_vp9_native_receiver",
-    "vp9-independent": f"{SIM} filter=lite_independent_vp9_targets_decode_and_switch_on_one_subscription",
-    "vp9-temporal": f"{SIM} filters=lite_temporal_vp9_targets_change_native_decode_cadence,{CROSS_WORKER_TEMPORAL} (bounded reacquisition, not gapless)",
-    "vp9-structure": f"{SIM} filter=lite_vp9_replaces_dependency_structure_on_one_binding (L1T2 to L1T3 at fixed target 1)",
-    "browser": "//agents/pulsebeam-agent-web:web_runtime_browser native_platform_smoke (live-agent-contract and lite-agent-smoke)",
-    "descriptor-h264": f"{SIM} filter=lite_descriptor_h264_preserves_selection_and_order",
-    "h264-whole": f"{SIM} filters=provisioned_wan_h264_whole_preserves_encoded_units,lite_h264",
-    "opus": f"{SIM} filters=lite_opus,lite_mixed,provisioned_wan_opus_repairs_exact_position; browser native_platform_smoke",
+    "native-vp8-temporal": f"{SIM} filters=native_temporal_vp8_targets_change_webrtc_decode_cadence,{CROSS_WORKER_TEMPORAL} (bounded reacquisition, not gapless)",
+    "native-h264-temporal": f"{SIM} filters=native_temporal_h264_targets_change_webrtc_decode_cadence,provisioned_wan_h264_temporal_targets_change_webrtc_decode_cadence,{CROSS_WORKER_TEMPORAL} (bounded reacquisition, not gapless)",
+    "webrtc-av1": f"{SIM} filter=webrtc_claims_h264_and_av1_senders_after_join",
+    "av1-no-dd": f"{SIM} filters=webrtc_state_av1_decodes_with_adopted_fid,provisioned_av1_warm_whole_without_dd",
+    "av1-dd": f"{SIM} filters=webrtc_state_av1_carries_dd_without_selection,provisioned_av1_warm_whole_with_dd",
+    "vp9-native-whole": f"{SIM} filter=native_whole_vp9_preserves_encoded_units (DD-free local only)",
+    "av1-native-wan": f"{SIM} filter=provisioned_wan_av1_whole_preserves_encoded_units",
+    "native-vp9-key-picture": f"{SIM} filter=native_key_picture_vp9_targets_decode_complete_pictures (projected markers and native spatial decode)",
+    "native-av1-spatial": f"{SIM} filters=native_spatial_av1_targets_decode_complete_pictures,provisioned_wan_av1_remote_only_cold_start",
+    "native-av1-key-picture": f"{SIM} filter=native_key_picture_av1_targets_decode_complete_pictures (projected markers and native spatial decode)",
+    "native-av1-temporal": f"{SIM} filters=native_temporal_av1_targets_change_webrtc_decode_cadence,{CROSS_WORKER_TEMPORAL} (explicit DD emission, bounded reacquisition)",
+    "av1-rtc-to-native-dd": f"{SIM} filter=native_whole_stock_av1_with_dd_decodes (whole-source only; RTC ingress does not guarantee DD)",
+    "vp8-native-whole": f"{SIM} filter=native_whole_vp8_preserves_encoded_units (DD-free local only)",
+    "vp9": f"{SIM} filter=native_spatial_vp9_webrtc_receiver",
+    "vp9-independent": f"{SIM} filter=native_independent_vp9_targets_decode_and_switch_on_one_subscription",
+    "vp9-temporal": f"{SIM} filters=native_temporal_vp9_targets_change_webrtc_decode_cadence,{CROSS_WORKER_TEMPORAL} (bounded reacquisition, not gapless)",
+    "vp9-structure": f"{SIM} filter=native_vp9_replaces_dependency_structure_on_one_binding (L1T2 to L1T3 at fixed target 1)",
+    "browser": "//agents/pulsebeam-agent-web:web_runtime_browser native_platform_smoke (live-agent-contract and native-agent-smoke)",
+    "descriptor-h264": f"{SIM} filter=native_descriptor_h264_preserves_selection_and_order",
+    "h264-whole": f"{SIM} filters=provisioned_wan_h264_whole_preserves_encoded_units,native_h264",
+    "opus": f"{SIM} filters=native_opus,native_mixed,provisioned_wan_opus_repairs_exact_position; browser native_platform_smoke",
     "data": f"//crates/pulsebeam-simulator:mixed_topics, :regional_receipt_history; {SIM} filters=local_ordered_,provisioned_wan_,sibling_regions_share_a_wan_branch; browser native_platform_smoke",
     "rtc-admission": "//crates/pulsebeam:unit_tests control::rtp::policy (applied binding and publication check)",
     "rtc-deferred-modes": "//crates/pulsebeam:unit_tests native_publication_rejects_deferred_modes_without_redefining_negotiation (publication binding only)",
-    "native-admission": "//agents/pulsebeam-agent-native:unit_tests native_source (source shape and codec validation)",
     "one-encoding": "cutover: public shape and raw RTC admission in //crates/pulsebeam:unit_tests and SDK owner gates",
     "codecs": f"codecs: {SIM}, {REPLAY} and browser owner smoke where applicable",
 }
 
 
 SIM_PACKAGE = "//crates/pulsebeam-simulator:"
-REGIONAL_CASE = "tests::native_runtime::provisioned::"
-NATIVE_CASE = "tests::native_state::"
+REGIONAL_CASE = "tests::webrtc_runtime::provisioned::"
+WEBRTC_CASE = "tests::webrtc_state::"
 
 
 def witness(cell, owner, case, minimum, *, source, receiver, codec, structure, capability,
@@ -76,41 +75,41 @@ def witness(cell, owner, case, minimum, *, source, receiver, codec, structure, c
 
 COLD_AV1 = tuple(
     witness("regional", "media_fast", REGIONAL_CASE + "regional_wan_av1_remote_only_cold_start", 10,
-            source="lite", receiver="rtc-wire", codec="av1", structure="l3t1-dd", capability="selectable", startup=startup)
+            source="native", receiver="rtc-wire", codec="av1", structure="l3t1-dd", capability="selectable", startup=startup)
     for startup in ("cold-180p", "cold-180p-promoted-720p")
 )
 RECOVERED_H264 = tuple(
     witness("regional", "production_soak", REGIONAL_CASE + "regional::regional_h264_protected_" + name, 14,
-            source="lite", receiver="native-rtc", codec="h264", structure="l1t3-dd", capability="selectable",
+            source="native", receiver="libwebrtc", codec="h264", structure="l1t3-dd", capability="selectable",
             predicate="recovered-source-base-pictures-decoded-on-time", fault=fault)
     for name, fault in (("playback_recovers_after_abrupt_primary_loss", "abrupt-primary-loss"),
                         ("playback_recovers_after_planned_primary_drain", "planned-primary-drain"))
 )
 LOCAL_H264 = tuple(
-    witness(path, owner, NATIVE_CASE + "sdp::" + owner, 3,
+    witness(path, owner, WEBRTC_CASE + "sdp::" + owner, 3,
             source="whip", receiver="whep", codec="h264", structure="l1t1", capability="whole")
     for path, owner in (("same-worker", "public_rtc_same_worker"), ("cross-worker", "public_rtc_cross_worker"))
 )
 REGIONAL_H264 = (
     witness("regional", "public_rtc_regional", REGIONAL_CASE + "public_rtc::public_rtc_regional", 1,
-            source="whip", receiver="native-rtc", codec="h264", structure="l1t1", capability="whole"),
+            source="whip", receiver="libwebrtc", codec="h264", structure="l1t1", capability="whole"),
 )
 EXECUTED_WITNESSES = {
     "cold-regional-av1": COLD_AV1,
     "recovered-regional-h264": RECOVERED_H264,
     "wan-opus-exact-repair": (
         witness("direct-wan", "media_fast", REGIONAL_CASE + "provisioned_wan_opus_direct_repair_reaches_listener", 1,
-                source="native-rtc", receiver="native-rtc", codec="opus", structure="stereo", capability="audio",
+                source="libwebrtc", receiver="libwebrtc", codec="opus", structure="stereo", capability="audio",
                 predicate="exact-source-position-repaired", grade="encoded", fault="lost-rtx-then-distinct-delayed-original"),
     ),
     "whep-opus-identified-pcm": tuple(
-        witness(path, owner, NATIVE_CASE + "native_opus_resource_lifetime" + suffix, 36,
+        witness(path, owner, WEBRTC_CASE + "webrtc_opus_resource_lifetime" + suffix, 36,
                 source="rtc-wire", receiver="whep", codec="opus", structure="mono", capability="audio", predicate="source-pcm-identified")
         for path, owner, suffix in (("same-worker", "endpoint_media_opus_lifetime_same_worker", "_same_worker"),
                                      ("cross-worker", "endpoint_media_opus_lifetime", ""))
     ),
     "whip-opus-encoded": tuple(
-        witness(path, owner, NATIVE_CASE + "sdp::" + owner, 5,
+        witness(path, owner, WEBRTC_CASE + "sdp::" + owner, 5,
                 source="whip", receiver="whep", codec="opus", structure="mono", capability="audio",
                 predicate="source-frames-received", grade="encoded")
         for path, owner in (("same-worker", "public_rtc_same_worker"), ("cross-worker", "public_rtc_cross_worker"))
@@ -121,7 +120,7 @@ EXECUTED_WITNESSES = {
 }
 
 INVENTORY_EVIDENCE = {
-    "cold-regional-av1": "lite-av1-spatial",
+    "cold-regional-av1": "native-av1-spatial",
     "regional-whip-h264": "local-h264",
 }
 
@@ -213,7 +212,7 @@ def matrix(contract, corpus):
         witnesses = EXECUTED_WITNESSES.get(evidence_key, ())
         inventory_key = INVENTORY_EVIDENCE.get(evidence_key, evidence_key)
         if evidence_key == "recovered-regional-h264":
-            inventory_key = "native-h264-selectable" if row["endpoint"] == "native-rtc" else "lite-h264-temporal"
+            inventory_key = "webrtc-h264-selectable" if row["endpoint"] == "libwebrtc" else "native-h264-temporal"
         inventory = PROOFS.get(inventory_key, "unqualified inventory") if witnesses else PROOFS[inventory_key]
         for endpoint in row["endpoint"].split(","):
             require(endpoint in ENDPOINTS, f"unknown endpoint: {endpoint}")

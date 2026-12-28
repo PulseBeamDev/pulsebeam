@@ -73,7 +73,7 @@
     RTCPeerConnection.prototype.createDataChannel;
   RTCPeerConnection.prototype.createDataChannel = function (...args) {
     const channel = originalCreateDataChannel.apply(this, args);
-    if (channel.label.startsWith("native/payload/")) {
+    if (channel.label.startsWith("webrtc/payload/")) {
       const observed = { peer: this, channel, messages: 0, records: [] };
       payloadChannels.push(observed);
       channel.addEventListener("message", ({ data }) => {

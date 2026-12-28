@@ -78,8 +78,6 @@ pub(crate) use event_log::{
 pub use field_trials::{FieldTrials, FieldTrialsError};
 pub(crate) use readiness::{RustReadiness, notify_readiness};
 
-#[cfg(feature = "native")]
-pub use audio::AudioDevice;
 pub use audio::{
     AudioFrameError, AudioPcmFrame, DecodedAudioFrame, EncodedAudioFrame, OpusAudioLevel,
     OpusInputError, OpusInputFrame,
@@ -104,8 +102,6 @@ pub use execution::{
     BuildEnvironmentError, ControlledPeerDriver, ControlledWorld, Environment, EnvironmentBuilder,
     MAX_CONTROLLED_TIME, ManualClock, PumpResult, TaskQueueFactory, WorldAcquireError,
 };
-#[cfg(feature = "native")]
-pub use ffi::AudioDeviceLayer;
 pub use ffi::SrtpPreference;
 pub use network::{
     ControlledSimulatedNetwork, NetworkAddress, NetworkEndpoint, NetworkError, OutboundKind,
@@ -124,11 +120,6 @@ pub use production::{
     SessionConfig, SessionEvent, SessionPeerId, SessionReceiverId, SessionRuntime,
     SessionSctpAssociation, SessionSenderId, SessionSourceId, SessionTransceiverId,
     ThreadedRuntime,
-};
-#[cfg(feature = "native")]
-pub use video::{
-    CameraCaptureStatus, CameraDevice, CameraFormat, CameraPixelFormat, ScreenCaptureStatus,
-    ScreenSource,
 };
 pub use video::{
     DecodeTargetIndication, EncodedReceivedVideoFrame, MediaType, RtpHeaderExtensionCapability,

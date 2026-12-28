@@ -1,6 +1,6 @@
 use super::common::{LinkProfile, LocalNodeSim, Participant, Reorder, Room, Step};
-use pulsebeam_agent_native::agent_core::DataDelivery;
 use std::time::Duration;
+use webrtc_peer::agent_core::DataDelivery;
 
 /// Validates end-to-end data-channel pub/sub forwarding through the SFU.
 #[test]

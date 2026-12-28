@@ -1,10 +1,12 @@
 #[path = "support/destination.rs"]
 mod destination;
-#[path = "support/lite.rs"]
-mod lite;
+#[path = "support/native.rs"]
+mod native;
 #[path = "support/placement.rs"]
 mod placement;
 mod support;
+#[path = "support/webrtc.rs"]
+mod webrtc;
 
 use destination::DestinationServer;
 use pulsebeam_core::identity::{ParticipantId, RoomId};
@@ -51,9 +53,6 @@ async fn recovery_slice(
     camera_mime: &str,
     expires_at: u64,
 ) -> TestResult<()> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::time::{Duration, timeout};
-
     let room = RoomId::new("collection-recovery")?;
     let publisher = mint_development_token(
         &room,
@@ -77,25 +76,6 @@ async fn recovery_slice(
     };
     let viewer = token("collection-viewer", true)?;
     let viewer_withdraw = token("collection-viewer", false)?;
-    let recorder = token("collection-recorder", true)?;
-    let recorder_withdraw = token("collection-recorder", false)?;
-    let mut child = tokio::process::Command::new(
-        std::env::var_os("PULSEBEAM_FOREIGN_SMOKE").ok_or("missing Python recorder fixture")?,
-    )
-    .arg("--record-recovery")
-    .arg(camera_mime)
-    .arg(destination.endpoint())
-    .arg(&recorder.token)
-    .arg(room.as_str())
-    .env_remove("LD_LIBRARY_PATH")
-    .env_remove("LD_PRELOAD")
-    .stdin(std::process::Stdio::piped())
-    .stdout(std::process::Stdio::piped())
-    .kill_on_drop(true)
-    .spawn()?;
-    let mut commands = child.stdin.take().ok_or("missing recorder commands")?;
-    let mut reports =
-        BufReader::new(child.stdout.take().ok_or("missing recorder reports")?).lines();
     let config = serde_json::json!({
         "endpoint": destination.endpoint(), "room": room.as_str(),
         "publisher": publisher, "viewer": viewer.token, "protocol": protocol, "cameraMime": camera_mime,
@@ -104,54 +84,21 @@ async fn recovery_slice(
     let start = format!(
         "import('./main.js').then(m => {{ globalThis.recovery = m.recoveryFixture({config}); return recovery.first(); }})"
     );
-    let (view, recording) = tokio::join!(
-        evaluate_json::<[String; 3]>(bidi, context, &start),
-        timeout(Duration::from_secs(12), reports.next_line()),
-    );
-    let report = recording??;
     let [publication, screen, microphone] =
-        view.map_err(|error| format!("{error}; recorder checkpoint: {report:?}"))?;
+        evaluate_json::<[String; 3]>(bidi, context, &start).await?;
     assert_ne!(publication, screen, "same ID for camera and screen");
     assert!(microphone != publication && microphone != screen);
-    assert_eq!(
-        report,
-        Some(format!("segment 1 {publication} {screen} {microphone}"))
-    );
-    let mut expect = async |message: &str| -> TestResult<()> {
-        let line = timeout(Duration::from_secs(12), reports.next_line()).await??;
-        assert_eq!(line.as_deref(), Some(message), "native recorder checkpoint");
-        Ok(())
-    };
     assert!(evaluate_json::<bool>(bidi, context, "recovery.swap()").await?);
-    expect("input swapped").await?;
-    commands
-        .write_all(format!("withdraw {}\n", recorder_withdraw.token).as_bytes())
-        .await?;
     let withdraw = serde_json::to_string(&viewer_withdraw.token)?;
     assert!(evaluate_json::<bool>(bidi, context, &format!("recovery.withdraw({withdraw})")).await?);
-    expect("segment ended").await?;
-    commands
-        .write_all(format!("readmit {}\n", recorder.token).as_bytes())
-        .await?;
-    let (view, recording) = tokio::join!(
-        evaluate_json::<bool>(bidi, context, "recovery.readmit()"),
-        timeout(Duration::from_secs(12), reports.next_line()),
-    );
-    assert!(view.map_err(|error| format!("{error}; recorder readmission: {recording:?}"))?);
-    assert_eq!(recording??, Some(format!("segment 2 {publication}")));
-    commands.write_all(b"stop\n").await?;
-    assert!(
-        timeout(Duration::from_secs(5), child.wait())
-            .await??
-            .success()
-    );
+    assert!(evaluate_json::<bool>(bidi, context, "recovery.readmit()").await?);
     assert!(evaluate_json::<bool>(bidi, context, "recovery.close()").await?);
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn native_platform_smoke() -> TestResult<()> {
-    let (destination, lite_endpoint) = DestinationServer::with_lite().await?;
+    let (destination, native_endpoint) = DestinationServer::with_native().await?;
     let server = StaticServer::start(root()?).await?;
     let room = RoomId::new("public-web-contract")?;
     let expires_at = authorization_expiry()?;
@@ -240,11 +187,11 @@ async fn native_platform_smoke() -> TestResult<()> {
         navigate(&bidi, &context, fixture.url("tests/uniffi-fixture.html")).await?;
         let _: () = evaluate_json(&bidi, &context, LOAD).await?;
         let protocol = native_ice_protocol()?;
-        lite::witness(
+        native::witness(
             &bidi,
             &context,
             &destination,
-            &lite_endpoint,
+            &native_endpoint,
             expires_at,
             protocol,
         )
@@ -311,19 +258,6 @@ async fn installed_exchange(
             .ok_or("missing generated React fixture assets")?,
     )
     .await?;
-    let mut producer = tokio::process::Command::new(
-        std::env::var_os("PULSEBEAM_FOREIGN_SMOKE").ok_or("missing Python producer fixture")?,
-    )
-    .arg("--publish")
-    .arg(camera_mime)
-    .arg(destination.endpoint())
-    .arg(publisher_token)
-    .arg(source_room.as_str())
-    .env_remove("LD_LIBRARY_PATH")
-    .env_remove("LD_PRELOAD")
-    .stdin(std::process::Stdio::piped())
-    .kill_on_drop(true)
-    .spawn()?;
     let config = serde_json::json!({
         "endpoint": destination.endpoint(),
         "token": receiver_token.token,
@@ -396,24 +330,16 @@ async fn installed_exchange(
                 "generated browser ABI: {field}"
             );
         }
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(publications.join(" "))
-    }
-    .await;
-    use tokio::io::AsyncWriteExt as _;
-    let publication = received.as_deref().unwrap_or_default();
-    producer
-        .stdin
-        .take()
-        .ok_or("missing producer shutdown pipe")?
-        .write_all(format!("stop {publication}\n").as_bytes())
-        .await?;
-    let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), producer.wait()).await;
-    received?;
-    let stopped = stopped.map_err(|_| "installed Python producer shutdown timed out")??;
-    assert!(
-        stopped.success(),
-        "installed Python producer failed: {stopped}"
-    );
+        Ok(publications)
+    };
+    webrtc::exchange(
+        &destination.endpoint(),
+        publisher_token,
+        source_room.as_str(),
+        camera_mime,
+        received,
+    )
+    .await?;
     recovery_slice(
         bidi,
         context,
@@ -631,13 +557,13 @@ async fn restart(
     assert!(fresh.iter().all(|id| !old.contains(id)));
     let close = "globalThis.__serverRestart.close()";
     tokio::try_join!(chrome.finish(close), gecko.finish(close))?;
-    if std::env::var_os("PULSEBEAM_LITE_AV1").is_some() {
-        let (destination, lite_endpoint) = DestinationServer::with_lite().await?;
-        lite::witness(
+    if std::env::var_os("PULSEBEAM_NATIVE_AV1").is_some() {
+        let (destination, native_endpoint) = DestinationServer::with_native().await?;
+        native::witness(
             &gecko.bidi,
             &gecko.context,
             &destination,
-            &lite_endpoint,
+            &native_endpoint,
             authorization_expiry()?,
             native_ice_protocol()?,
         )

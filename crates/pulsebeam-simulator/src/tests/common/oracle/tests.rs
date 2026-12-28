@@ -1,12 +1,12 @@
 use super::*;
-use pulsebeam_agent_native::agent_core::{
+use pulsebeam_core::identity::ParticipantId;
+use webrtc_peer::agent_core::{
     DataDelivery, Snapshot, TopicPublisher, TopicSubscriber,
     ffi::{
         DataPublicationState, DataSubscriptionState, PublicationAdmissionStatus,
         PublicationExecution, SubscriptionSourceStatus, TrackSelector,
     },
 };
-use pulsebeam_core::identity::ParticipantId;
 
 type Mutation<T> = (&'static str, fn(&mut T));
 
@@ -214,7 +214,7 @@ fn transition_safety_allows_pending_withdrawal_but_rejects_invalid_assignments()
         ApplicationStateOracle::check_client_safety(&client, &BTreeSet::new(), |_| false).is_err()
     );
 
-    use pulsebeam_agent_native::agent_core as core;
+    use webrtc_peer::agent_core as core;
     let mut agent = core::Agent::new(core::AgentConfig {
         endpoint: "https://sfu.test/".into(),
         token: "token".into(),
@@ -236,7 +236,7 @@ fn transition_safety_allows_pending_withdrawal_but_rejects_invalid_assignments()
     client
         .owned_receivers
         .push(super::super::client::OwnedReceiverEvidence {
-            track: pulsebeam_agent_native::NativeReceiverInfo {
+            track: webrtc_peer::WebRtcReceiverInfo {
                 generation: generation.get(),
                 receiver: 1,
                 publication_id: "native-receiver".into(),

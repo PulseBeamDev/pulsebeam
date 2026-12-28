@@ -365,18 +365,11 @@ impl Default for PeerConfiguration {
     }
 }
 
-impl Default for ffi::AudioDeviceLayer {
-    fn default() -> Self {
-        Self::Headless
-    }
-}
-
 /// Owned registrations only. Runtime-affine resources are added on the build thread.
 #[derive(Default)]
 pub(crate) struct FactorySettings {
     pub(crate) loopback_only: bool,
     pub(crate) h264_level_4: bool,
-    pub(crate) audio_layer: ffi::AudioDeviceLayer,
     pub(crate) event_log_factory: Option<std::sync::Arc<dyn crate::RtcEventLogFactory>>,
     pub(crate) audio_processing: Option<crate::AudioProcessingConfig>,
 }
@@ -417,20 +410,18 @@ impl FactorySettings {
         } else {
             None
         };
-        let device = self.audio_layer != ffi::AudioDeviceLayer::Headless;
-        if (device || self.audio_processing.is_some()) && !pcm_audio {
+        if self.audio_processing.is_some() && !pcm_audio {
             return Err(PeerError {
                 kind: PeerErrorKind::InvalidParameter,
-                message: "Opus-frame factories cannot share a platform microphone or PCM audio processing module".into(),
+                message: "Opus-frame factories cannot share a PCM audio processing module".into(),
             });
         }
         let environment = environment.build().map_err(native_build_error)?;
         let environment = if let Some(driver) = driver {
-            if device || !driver.is_current() || !environment.uses_controlled_clock(driver.clock())
-            {
+            if !driver.is_current() || !environment.uses_controlled_clock(driver.clock()) {
                 return Err(PeerError {
                     kind: PeerErrorKind::InvalidParameter,
-                    message: "controlled peers require headless audio, their creator thread and matching cooperative clock/queues".into(),
+                    message: "controlled peers require their creator thread and matching cooperative clock/queues".into(),
                 });
             }
             environment
@@ -471,7 +462,6 @@ impl FactorySettings {
                 pcm_audio,
                 self.h264_level_4,
                 video_encoder,
-                self.audio_layer,
                 optional_ptr(
                     event_log_factory
                         .as_ref()
@@ -615,66 +605,6 @@ impl PeerConnectionFactory {
             .collect()
     }
 
-    /// Enumerate input or output devices for this native-audio factory.
-    /// No hardware is required: an empty list is a valid result.
-    #[cfg(feature = "native")]
-    pub fn audio_devices(&self, recording: bool) -> Result<Vec<crate::AudioDevice>, PeerError> {
-        let mut devices = Vec::new();
-        let mut error = String::new();
-        if !ffi::factory_audio_devices(self.native(), recording, &mut devices, &mut error) {
-            return Err(PeerError {
-                kind: PeerErrorKind::UnsupportedOperation,
-                message: error,
-            });
-        }
-        Ok(devices
-            .into_iter()
-            .map(|device| crate::AudioDevice {
-                index: device.index,
-                name: device.name,
-                id: device.id,
-            })
-            .collect())
-    }
-
-    /// Select a currently enumerated recording or playout device. The native
-    /// ADM decides whether switching is possible while audio is active.
-    #[cfg(feature = "native")]
-    pub fn select_audio_device(&self, recording: bool, index: u16) -> Result<(), PeerError> {
-        let mut error = String::new();
-        ffi::factory_select_audio_device(self.native(), recording, index, &mut error)
-            .then_some(())
-            .ok_or(PeerError {
-                kind: PeerErrorKind::InvalidState,
-                message: error,
-            })
-    }
-
-    /// Create a microphone track backed by the selected platform ADM. This
-    /// requires a native-audio factory and does not use injected PCM.
-    #[cfg(feature = "native")]
-    pub fn create_microphone_track(&self, id: &str) -> Result<AudioTrack, PeerError> {
-        if self.uses_opus_frames() {
-            return Err(PeerError {
-                kind: PeerErrorKind::UnsupportedOperation,
-                message: "Opus-frame factories cannot encode microphone PCM".into(),
-            });
-        }
-        if id.is_empty() || id.as_bytes().contains(&0) {
-            return Err(PeerError {
-                kind: PeerErrorKind::InvalidParameter,
-                message: "invalid audio track id".into(),
-            });
-        }
-        let native = ffi::create_microphone_track(self.native(), id);
-        if native.is_null() {
-            return Err(PeerError {
-                kind: PeerErrorKind::UnsupportedOperation,
-                message: "platform microphone requires an available native audio device".into(),
-            });
-        }
-        Ok(AudioTrack::microphone(native, self.0.clone()))
-    }
     pub fn create_peer_connection(
         &self,
         configuration: PeerConfiguration,
@@ -756,17 +686,9 @@ impl PeerConnectionFactory {
     }
 
     fn create_audio_source_inner(&self) -> Result<AudioSource, PeerError> {
-        let mut failure = 0;
-        let native = ffi::create_audio_source(
-            self.0.native.as_ref().expect("validated peer factory"),
-            &mut failure,
-        );
-        if failure == 1 {
-            Err(PeerError {
-                kind: PeerErrorKind::UnsupportedOperation,
-                message: "custom PCM cannot share a processing capture thread with native devices; use a microphone track or a separate headless factory".into(),
-            })
-        } else if native.is_null() {
+        let native =
+            ffi::create_audio_source(self.0.native.as_ref().expect("validated peer factory"));
+        if native.is_null() {
             Err(native_build_error("failed to create audio source"))
         } else {
             Ok(AudioSource::from_native(native, self.0.clone()))
@@ -1355,32 +1277,6 @@ impl PeerConnection {
             admitted_operations: value.admitted_operations,
             pending_operations: value.pending_operations,
         }
-    }
-
-    /// Enable or disable WebRTC's native microphone recording or speaker
-    /// playout for the audio state shared by peers from this factory. WebRTC
-    /// starts the selected device only while matching media streams exist.
-    /// This accepts the request; device startup failures inside WebRTC are not
-    /// reported synchronously by the upstream API. Headless peers reject it.
-    #[cfg(feature = "native")]
-    pub fn set_native_audio_enabled(
-        &self,
-        recording: bool,
-        enabled: bool,
-    ) -> Result<(), PeerError> {
-        if self.inner.closed.get() {
-            return Err(PeerError {
-                kind: PeerErrorKind::Closed,
-                message: "peer connection is closed".into(),
-            });
-        }
-        let mut error = String::new();
-        ffi::peer_set_native_audio_enabled(self.native(), recording, enabled, &mut error)
-            .then_some(())
-            .ok_or(PeerError {
-                kind: PeerErrorKind::UnsupportedOperation,
-                message: error,
-            })
     }
 
     pub fn close(&mut self) -> Result<(), PeerError> {

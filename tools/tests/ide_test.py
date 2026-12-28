@@ -113,7 +113,7 @@ class EditorMirrorTests(unittest.TestCase):
             packages = ("agents/pulsebeam-agent-web", "agents/react", "agents/react/tests/consumer", "apps/meet", "docs")
             for package in packages:
                 (root / package).mkdir(parents=True, exist_ok=True)
-            inputs = {name: artifact for name in ("web", "react", "bindings", "next", "native")}
+            inputs = {name: artifact for name in ("web", "react", "bindings", "next")}
             inputs.update({name: artifact / "lib.rs" for name in ("rust-lib", "web-module", "core-module", "entrypoint")})
             inputs["pnpm"] = runtime / "bin/pnpm"
             argv = ["ide"] + [arg for name, path in inputs.items() for arg in ("--" + name, str(path))]

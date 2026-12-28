@@ -22,13 +22,13 @@ SPEC = importlib.util.spec_from_file_location(
 RUNNER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RUNNER)
 
-EXCEPTION = "tests::native_runtime::native_agents_prove_media_topics_reconnect_and_close"
+EXCEPTION = "tests::webrtc_runtime::webrtc_agents_prove_media_topics_reconnect_and_close"
 FAST = "tests::smoke"
 SLOW = "tests::slow::pressure"
 IGNORED = "tests::exploration"
 ENCODED_CLAIM = {
     "predicate": "source_frames_received",
-    "source_endpoint": "native_rtc", "receiver_endpoint": "native_rtc",
+    "source_endpoint": "libwebrtc", "receiver_endpoint": "libwebrtc",
     "source_slot": 1, "receiver_slot": 2, "source_generation": 2, "receiver_generation": 1,
     "direction": "publish_to_subscribe", "path": "single_node",
     "grade": "encoded", "fault": "corrupt_h264_payload", "sample_min_frames": 3,
@@ -156,10 +156,10 @@ class SimulationRunnerContract(unittest.TestCase):
         self.assertEqual(executed[0][2][1:], ["--exact", FAST, "--nocapture", "--test-threads=1"])
 
     def test_partition_exclusion_retains_other_cases_and_rejects_stale_prefix(self):
-        status, executed, output = self.invoke("--exclude-prefix", "tests::native_runtime::")
+        status, executed, output = self.invoke("--exclude-prefix", "tests::webrtc_runtime::")
         self.assertEqual(status, 0, output)
         self.assertEqual([item[0] for item in executed], [FAST, SLOW])
-        self.assertEqual(self.manifest["selection"]["exclude_prefix"], ["tests::native_runtime::"])
+        self.assertEqual(self.manifest["selection"]["exclude_prefix"], ["tests::webrtc_runtime::"])
         status, executed, output = self.invoke("--exclude-prefix", "tests::nonexistent::")
         self.assertEqual(status, 1, output)
         self.assertEqual(executed, [])

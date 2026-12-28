@@ -5,9 +5,6 @@ edition = "2024"
 license = "Apache-2.0"
 publish = false
 
-[features]
-native = []
-
 [dependencies]
 cxx = "=1.0.205"
 

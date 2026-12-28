@@ -6,14 +6,14 @@ use std::{
 };
 
 use pulsebeam_agent_core::{DataEvent, ffi as api};
-use pulsebeam_agent_native::{
+use webrtc_peer::{
     Agent as RuntimeAgent, AsyncHttpClient, Config, Host, HttpRequest, HttpResult,
-    ffi::{Agent, DataPublication, DataSubscription},
+    observations::{Agent, DataPublication, DataSubscription},
 };
 
 use super::common::{
-    client::create_http_client, native::NativeHost, reserve_subnet, run_sim_or_timeout,
-    sfu_node_builder, sim_seed, subnet_ip,
+    client::create_http_client, reserve_subnet, run_sim_or_timeout, sfu_node_builder, sim_seed,
+    subnet_ip, webrtc::WebRtcHost,
 };
 
 fn evidence(claim: &str, event: &str, details: serde_json::Value) {
@@ -96,12 +96,11 @@ async fn peer(ip: IpAddr, server: IpAddr, name: &str, publishes: bool) -> anyhow
         inner: create_http_client(),
         statuses: statuses.clone(),
     };
-    let host = NativeHost::bind(ip)?;
-    let (runtime, actor) = RuntimeAgent::managed_with_services(
-        Config::new(session),
-        Host::new(Box::new(http)),
-        move || host.runtime(),
-    )?;
+    let host = WebRtcHost::bind(ip)?;
+    let (runtime, actor) =
+        RuntimeAgent::controlled(Config::new(session), Host::new(Box::new(http)), move || {
+            host.runtime()
+        })?;
     tokio::task::spawn_local(actor);
     let agent = Agent::from_runtime(runtime);
     let delivery = api::DataDelivery::Unreliable;

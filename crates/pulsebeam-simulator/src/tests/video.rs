@@ -11,12 +11,12 @@ fn cross_worker_video_room() -> super::common::Room {
 }
 
 #[test]
-fn whole_source_fabric_h264_reaches_native_decoder() {
+fn whole_source_fabric_h264_reaches_webrtc_decoder() {
     prove_whole_source_fabric_h264(2, false);
 }
 
 #[test]
-fn whole_source_fabric_h264_reaches_local_native_decoder() {
+fn whole_source_fabric_h264_reaches_local_webrtc_decoder() {
     prove_whole_source_fabric_h264(1, false);
 }
 
@@ -31,11 +31,11 @@ fn prove_whole_source_fabric_h264(workers: usize, churn: bool) {
     let viewer = Participant::subscriber("viewer")
         .starts_disconnected()
         .hearing(1)
-        .with_native_decoded_audio();
+        .with_webrtc_decoded_audio();
     let viewer = if churn {
-        viewer.with_native_playback()
+        viewer.with_webrtc_playback()
     } else {
-        viewer.with_native_decoded_video()
+        viewer.with_webrtc_decoded_video()
     };
     let room = Room::new("fabric-h264")
         .with_participant(
@@ -43,7 +43,7 @@ fn prove_whole_source_fabric_h264(workers: usize, churn: bool) {
                 .marker_only()
                 .suppress_natural_keyframe_repeats()
                 .speaking_at(-30)
-                .with_native_pcm_audio(),
+                .with_webrtc_pcm_audio(),
         )
         .with_participant(viewer);
     let mut plan = vec![
@@ -64,14 +64,14 @@ fn prove_whole_source_fabric_h264(workers: usize, churn: bool) {
             participant: "source",
             min: 1,
         },
-        Step::CheckNativeDecodedVideo {
-            description: "Native decoder renders the authenticated DD-free whole-source stream",
+        Step::CheckWebRtcDecodedVideo {
+            description: "WebRTC decoder renders the authenticated DD-free whole-source stream",
             participant: "viewer",
             dimensions,
             min_fresh_frames: 20,
         },
-        Step::CheckNativeAudioDecoded {
-            description: "The same publisher's Opus encoding also reaches the Native decoder",
+        Step::CheckWebRtcAudioDecoded {
+            description: "The same publisher's Opus encoding also reaches the WebRTC decoder",
             participant: "viewer",
             min_samples: 4_800,
             min_receivers: 1,
@@ -87,7 +87,7 @@ fn prove_whole_source_fabric_h264(workers: usize, churn: bool) {
                 description: "Drive the installed cross-worker path while the controller is held",
                 duration: Duration::from_secs(2),
             },
-            Step::CheckNativeDecodedVideo {
+            Step::CheckWebRtcDecodedVideo {
                 description: "Cross-worker video advances without controller service",
                 participant: "viewer",
                 dimensions,
@@ -127,7 +127,7 @@ fn prove_whole_source_fabric_h264(workers: usize, churn: bool) {
                 description: "Install the new subscription and deliver fresh media",
                 duration: Duration::from_secs(6),
             },
-            Step::CheckNativeVideoDecodedFromInterval {
+            Step::CheckWebRtcVideoDecodedFromInterval {
                 description: "The readmitted viewer decodes using the new subscription",
                 participant: "viewer",
                 publisher: "source",
@@ -162,17 +162,17 @@ fn prove_whole_source_fabric_h264(workers: usize, churn: bool) {
 }
 
 #[test]
-fn selected_fabric_temporal_dd_reaches_local_native_decoder() {
+fn selected_fabric_temporal_dd_reaches_local_webrtc_decoder() {
     prove_selected_fabric_temporal_dd(1);
 }
 
 #[test]
-fn selected_fabric_temporal_dd_reaches_cross_worker_native_decoder() {
+fn selected_fabric_temporal_dd_reaches_cross_worker_webrtc_decoder() {
     prove_selected_fabric_temporal_dd(2);
 }
 
 fn prove_selected_fabric_temporal_dd(workers: usize) {
-    use super::common::{Capacity, harness::VideoSubscription, media::native_temporal_fixture};
+    use super::common::{Capacity, harness::VideoSubscription, media::webrtc_temporal_fixture};
 
     let target = |min_fps| VideoSubscription {
         participant_id: "source".into(),
@@ -188,10 +188,10 @@ fn prove_selected_fabric_temporal_dd(workers: usize) {
             Room::new("fabric-temporal-dd")
                 .with_participant(
                     Participant::publisher("source", &["f"])
-                        .with_native_video_fixture(native_temporal_fixture(&["f"])),
+                        .with_webrtc_video_fixture(webrtc_temporal_fixture(&["f"])),
                 )
                 .with_participant(
-                    Participant::manual_subscriber("viewer", 1).with_native_decoded_video(),
+                    Participant::manual_subscriber("viewer", 1).with_webrtc_decoded_video(),
                 ),
         )
         .run(vec![
@@ -216,7 +216,7 @@ fn prove_selected_fabric_temporal_dd(workers: usize) {
                 duration: Duration::from_secs(15),
             },
             Step::CheckDirectDelivery { split: workers > 1 },
-            Step::BeginNativePlayback {
+            Step::BeginWebRtcPlayback {
                 description: "Start measuring only the settled 15 fps window",
                 participant: "viewer",
                 after_pause: false,
@@ -225,8 +225,8 @@ fn prove_selected_fabric_temporal_dd(workers: usize) {
                 description: "Deliver fresh pictures at the middle target",
                 duration: Duration::from_secs(1),
             },
-            Step::CheckNativeDecodedCadence {
-                description: "Native decoder renders fresh 720p at 15 fps",
+            Step::CheckWebRtcDecodedCadence {
+                description: "WebRTC decoder renders fresh 720p at 15 fps",
                 participant: "viewer",
                 dimensions: (1280, 720),
                 min_fresh_frames: 7,
@@ -247,7 +247,7 @@ fn prove_selected_fabric_temporal_dd(workers: usize) {
                 description: "Settle the upgraded receiver policy and deliver a switch point",
                 duration: Duration::from_secs(15),
             },
-            Step::BeginNativePlayback {
+            Step::BeginWebRtcPlayback {
                 description: "Start measuring only the settled 30 fps window",
                 participant: "viewer",
                 after_pause: false,
@@ -256,8 +256,8 @@ fn prove_selected_fabric_temporal_dd(workers: usize) {
                 description: "Deliver fresh pictures at the full target",
                 duration: Duration::from_secs(1),
             },
-            Step::CheckNativeDecodedCadence {
-                description: "The same native receiver renders fresh 720p at 30 fps",
+            Step::CheckWebRtcDecodedCadence {
+                description: "The same WebRTC receiver renders fresh 720p at 30 fps",
                 participant: "viewer",
                 dimensions: (1280, 720),
                 min_fresh_frames: 7,
@@ -520,14 +520,14 @@ fn audio_and_video_selections_keep_independent_source_scopes_test() {
         ];
         for (participant, publisher, _) in viewers {
             plan.extend([
-                Step::WaitForNativeVideo {
+                Step::WaitForWebRtcVideo {
                     description: "Require bounded source-authenticated visibility per viewer",
                     participant,
                     publisher,
                     min_resolution: expected.min_resolution,
                     timeout: Duration::from_secs(5),
                 },
-                Step::BeginNativePlayback {
+                Step::BeginWebRtcPlayback {
                     description: "Measure steady pictures separately from first visibility",
                     participant,
                     after_pause: false,
@@ -535,11 +535,11 @@ fn audio_and_video_selections_keep_independent_source_scopes_test() {
             ]);
         }
         plan.push(Step::Run {
-            description: "Measure both independent native playbacks with audio active",
+            description: "Measure both independent WebRTC playbacks with audio active",
             duration: Duration::from_secs(2),
         });
         for (participant, publisher, fresh_receiver) in viewers {
-            plan.push(Step::CheckNativePlayback {
+            plan.push(Step::CheckWebRtcPlayback {
                 description: "Only the selected camera keeps playing with bounded gaps",
                 participant,
                 publisher,
@@ -553,7 +553,7 @@ fn audio_and_video_selections_keep_independent_source_scopes_test() {
                 participant: "listener",
                 expected: audio_sources,
             },
-            Step::CheckNativeAudioDecoded {
+            Step::CheckWebRtcAudioDecoded {
                 description: "Actual PCM advances in the current audio scope",
                 participant: "listener",
                 min_samples: 4_800,
@@ -571,10 +571,10 @@ fn audio_and_video_selections_keep_independent_source_scopes_test() {
                 .with_participant(
                     Participant::manual_subscriber("listener", 1)
                         .hearing(1)
-                        .with_native_playback(),
+                        .with_webrtc_playback(),
                 )
                 .with_participant(
-                    Participant::manual_subscriber("viewer", 1).with_native_playback(),
+                    Participant::manual_subscriber("viewer", 1).with_webrtc_playback(),
                 ),
         )
         .run(plan);
@@ -808,7 +808,7 @@ fn stable_receiver_decodes_after_the_first_pli_response_is_lost_test() {
                 .with_participant(
                     Participant::publisher("source", &["q"]).suppress_natural_keyframe_repeats(),
                 )
-                .with_participant(Participant::subscriber("viewer").with_encoded_and_native_decoded_video()),
+                .with_participant(Participant::subscriber("viewer").with_encoded_and_webrtc_decoded_video()),
         )
         .run(vec![
             Step::Run {
@@ -830,7 +830,7 @@ fn stable_receiver_decodes_after_the_first_pli_response_is_lost_test() {
                 quality: VideoQuality::min_frames(1),
             },
             Step::RecoverVideoAfterLostKeyframe {
-                description: "Reset decoding, send one native PLI, and discard its first q response",
+                description: "Reset decoding, send one WebRTC PLI, and discard its first q response",
                 publisher: "source",
                 subscriber: "viewer",
                 encoding: "q",
@@ -839,8 +839,8 @@ fn stable_receiver_decodes_after_the_first_pli_response_is_lost_test() {
                 description: "Observe server retry and the returned usable keyframe",
                 duration: Duration::from_secs(5),
             },
-            Step::CheckNativeVideoDecodedFromInterval {
-                description: "Native I420 advances on the actual source after repair, not just at the encoded tap",
+            Step::CheckWebRtcVideoDecodedFromInterval {
+                description: "WebRTC I420 advances on the actual source after repair, not just at the encoded tap",
                 participant: "viewer",
                 publisher: "source",
                 min_frames: 10,
@@ -870,7 +870,7 @@ fn a_pli_starts_late_subscription_without_natural_keyframe_repeats_test() {
                         .starts_disconnected()
                         .suppress_natural_keyframe_repeats(),
                 )
-                .with_participant(Participant::manual_subscriber("viewer", 1).with_encoded_and_native_decoded_video()),
+                .with_participant(Participant::manual_subscriber("viewer", 1).with_encoded_and_webrtc_decoded_video()),
         )
         .run(vec![
             Step::Run {
@@ -890,8 +890,8 @@ fn a_pli_starts_late_subscription_without_natural_keyframe_repeats_test() {
                 participant: "viewer",
                 targets: &[("source", 180)],
             },
-            Step::WaitForNativeVideo {
-                description: "Bound the late viewer's first current-source native picture",
+            Step::WaitForWebRtcVideo {
+                description: "Bound the late viewer's first current-source WebRTC picture",
                 participant: "viewer",
                 publisher: "source",
                 min_resolution: (320, 180),
@@ -901,15 +901,15 @@ fn a_pli_starts_late_subscription_without_natural_keyframe_repeats_test() {
                 description: "Measure continued decode after first visibility",
                 duration: Duration::from_secs(2),
             },
-            Step::CheckNativeVideoDecodedFromInterval {
-                description: "The late viewer receives continuing native pictures from the selected source",
+            Step::CheckWebRtcVideoDecodedFromInterval {
+                description: "The late viewer receives continuing WebRTC pictures from the selected source",
                 participant: "viewer",
                 publisher: "source",
                 min_frames: 10,
                 min_resolution: (320, 180),
             },
             Step::CheckVideoQuality {
-                description: "The late receiver got a decodable encoded keyframe as well as native output",
+                description: "The late receiver got a decodable encoded keyframe as well as WebRTC output",
                 participant: "viewer",
                 quality: VideoQuality::min_frames(1).min_keyframes(1).allow_gaps(5),
             },
@@ -921,8 +921,8 @@ fn a_pli_starts_late_subscription_without_natural_keyframe_repeats_test() {
         ]);
 }
 
-/// Genuine stock-encoder L1T3 elementary frames pass through the native sender,
-/// the real SFU and the native receiver. Require actual DD metadata, all three
+/// Genuine stock-encoder L1T3 elementary frames pass through the WebRTC sender,
+/// the real SFU and the WebRTC receiver. Require actual DD metadata, all three
 /// temporal indices and independently decoded payload on the same live receiver.
 /// The fixture never fabricates a dependency descriptor or reference schedule.
 #[test]
@@ -949,11 +949,11 @@ fn prove_fabric_l1t3(workers: usize) {
                 duration: Duration::from_secs(10),
             },
             Step::CheckVideoQuality {
-                description: "Bob decodes native L1T3 output with actual DD and temporal indices",
+                description: "Bob decodes WebRTC L1T3 output with actual DD and temporal indices",
                 participant: "bob",
                 quality: VideoQuality::min_frames(150)
                     .allow_gaps(3)
-                    .require_native_temporal_indices(&[0, 1, 2]),
+                    .require_webrtc_temporal_indices(&[0, 1, 2]),
             },
         ]);
     super::common::media_claims::assert_direct_delivery(workers > 1, 0);
@@ -1005,11 +1005,11 @@ fn dependency_descriptor_stream_survives_congestion_test() {
         ]);
 }
 
-/// A single L1T3 source carries native Dependency Descriptor metadata. A
+/// A single L1T3 source carries WebRTC Dependency Descriptor metadata. A
 /// subscribe forces a switch-up, which must replay the DD keyframe segment;
-/// before the DD-native keyframe/cache path that replay returned nothing and
+/// before the DD-WebRTC keyframe/cache path that replay returned nothing and
 /// the subscriber would have been starved. Opaque-payload interpretation is
-/// covered below the native sender boundary, where ciphertext is valid input.
+/// covered below the WebRTC sender boundary, where ciphertext is valid input.
 #[test]
 fn dependency_descriptor_stream_forwards_from_descriptor_metadata_test() {
     LocalNodeSim::new()
@@ -1024,7 +1024,7 @@ fn dependency_descriptor_stream_forwards_from_descriptor_metadata_test() {
                 duration: Duration::from_secs(10),
             },
             Step::CheckVideoReceivedFrom {
-                description: "Bob keeps receiving frames selected from native DD metadata",
+                description: "Bob keeps receiving frames selected from WebRTC DD metadata",
                 participant: "bob",
                 publisher: "alice",
                 min_frames: 120,
@@ -1040,7 +1040,7 @@ fn dependency_descriptor_stream_forwards_from_descriptor_metadata_test() {
         ]);
 }
 
-/// One Native L1T3 encoding must sustain decoded frame rate under real loss
+/// One WebRTC L1T3 encoding must sustain decoded frame rate under real loss
 /// without a keyframe request storm.
 #[test]
 fn single_encoding_dependency_descriptor_holds_framerate_under_loss_test() {
@@ -1129,7 +1129,7 @@ fn dd_free_whole_source_streams_to_a_dd_subscriber_test() {
 /// Correlate both receiver observation paths to the same live publication
 /// throughout a room roundtrip.
 #[test]
-fn same_receiver_encoded_and_native_decoded_video_test() {
+fn same_receiver_encoded_and_webrtc_decoded_video_test() {
     let mut plan = vec![
         Step::WaitForPublication {
             description: "Resolve the stationary source before retaining its explicit room interest",
@@ -1145,7 +1145,7 @@ fn same_receiver_encoded_and_native_decoded_video_test() {
                 ..Default::default()
             }],
         },
-        Step::WaitForNativeVideo {
+        Step::WaitForWebRtcVideo {
             description: "Acquire Alice's 720p source before measuring steady delivery",
             participant: "bob",
             publisher: "alice",
@@ -1160,7 +1160,7 @@ fn same_receiver_encoded_and_native_decoded_video_test() {
                     description: "Move the same Agent while retaining logical reception and outbound owners",
                     participant: "bob", room, timeout: Duration::from_secs(5),
                 },
-                Step::WaitForNativeVideo {
+                Step::WaitForWebRtcVideo {
                     description: "Reacquire fresh 720p from Alice's current room admission before steady measurement",
                     participant: "bob", publisher: "alice", min_resolution: (1280, 720),
                     timeout: Duration::from_secs(15),
@@ -1176,12 +1176,12 @@ fn same_receiver_encoded_and_native_decoded_video_test() {
                 description: "Authenticated encoded AUs remain independently decodable",
                 participant: "bob", publisher: "alice", min_frames: 50, min_resolution: (1280, 720),
             },
-            Step::CheckNativeDecodedVideo {
-                description: "Actual native decoder delivers changing fresh 720p I420 with advancing stats",
+            Step::CheckWebRtcDecodedVideo {
+                description: "Actual WebRTC decoder delivers changing fresh 720p I420 with advancing stats",
                 participant: "bob", dimensions: (1280, 720), min_fresh_frames: 50,
             },
-            Step::CheckNativeVideoDecodedFromInterval {
-                description: "Native pixels correlate to Alice's actual current HTTP admission in every room phase",
+            Step::CheckWebRtcVideoDecodedFromInterval {
+                description: "WebRTC pixels correlate to Alice's actual current HTTP admission in every room phase",
                 participant: "bob", publisher: "alice", min_frames: 50, min_resolution: (1280, 720),
             },
             Step::CheckVideoDecodedFromInterval {
@@ -1189,13 +1189,13 @@ fn same_receiver_encoded_and_native_decoded_video_test() {
                 participant: if room == "breakout" { "charlie" } else { "alice" },
                 publisher: "bob", min_frames: 50, min_resolution: (320, 180),
             },
-            Step::CheckNativeDecodedVideo {
-                description: "The admitted-room viewer decodes changing native pictures from the moving publisher",
+            Step::CheckWebRtcDecodedVideo {
+                description: "The admitted-room viewer decodes changing WebRTC pictures from the moving publisher",
                 participant: if room == "breakout" { "charlie" } else { "alice" },
                 dimensions: (320, 180), min_fresh_frames: 50,
             },
-            Step::CheckNativeVideoDecodedFromInterval {
-                description: "Outbound native pixels correlate to Bob's current admission after every room move",
+            Step::CheckWebRtcVideoDecodedFromInterval {
+                description: "Outbound WebRTC pixels correlate to Bob's current admission after every room move",
                 participant: if room == "breakout" { "charlie" } else { "alice" },
                 publisher: "bob", min_frames: 50, min_resolution: (320, 180),
             },
@@ -1207,7 +1207,7 @@ fn same_receiver_encoded_and_native_decoded_video_test() {
     });
     let mut bob = Participant::publisher("bob", &["q"])
         .and_subscribes()
-        .with_encoded_and_native_decoded_video();
+        .with_encoded_and_webrtc_decoded_video();
     bob.auto_subscribe = false;
     LocalNodeSim::new()
         .with_link(LinkProfile::fiber())
@@ -1216,12 +1216,12 @@ fn same_receiver_encoded_and_native_decoded_video_test() {
                 .with_participant(
                     Participant::publisher("alice", &["f"])
                         .and_subscribes()
-                        .with_encoded_and_native_decoded_video(),
+                        .with_encoded_and_webrtc_decoded_video(),
                 )
                 .with_participant(bob),
         )
         .with_room(Room::new("breakout").with_participant(
-            Participant::subscriber("charlie").with_encoded_and_native_decoded_video(),
+            Participant::subscriber("charlie").with_encoded_and_webrtc_decoded_video(),
         ))
         .run(plan);
 }
@@ -1233,7 +1233,7 @@ fn fast_initial_ramp_up_on_good_network_test() {
             Room::new("room1")
                 .with_participant(Participant::publisher("alice", &["f"]))
                 .with_participant(
-                    Participant::subscriber("bob").with_encoded_and_native_decoded_video(),
+                    Participant::subscriber("bob").with_encoded_and_webrtc_decoded_video(),
                 ),
         )
         .run(vec![
@@ -1260,8 +1260,8 @@ fn fast_initial_ramp_up_on_good_network_test() {
                 participant: "bob",
                 quality: VideoQuality::min_frames(200).allow_gaps(3),
             },
-            Step::CheckNativeDecodedVideo {
-                description: "Bob received native-decoded 720p frames throughout ramp",
+            Step::CheckWebRtcDecodedVideo {
+                description: "Bob received webrtc-decoded 720p frames throughout ramp",
                 participant: "bob",
                 dimensions: (1280, 720),
                 min_fresh_frames: 200,

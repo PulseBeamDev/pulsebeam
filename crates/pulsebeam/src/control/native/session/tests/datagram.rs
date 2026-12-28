@@ -13,7 +13,7 @@ pub(super) fn datagrams(capacity: usize) -> NativeSession {
     let mut model = NativeSession::new(
         NonZeroU64::MIN,
         NonZeroUsize::new(capacity).unwrap(),
-        ResourceCarrier::Lite,
+        ResourceCarrier::Native,
     );
     model
         .authorization(10_000, 1, ResourcePermissions::RoomBound)
@@ -217,7 +217,7 @@ fn revisions_are_independent_and_exact_replay_reoffers_the_owned_result() {
     assert!(matches!(
         model.apply_control_intent(
             wire::ResourceRequest {
-                attachment: Some(Attachment::Lite(wire::LiteRtpInstance {
+                attachment: Some(Attachment::Native(wire::NativeRtpInstance {
                     require_descriptor: false,
                     mid: "changed".into(),
                     primary: 17,

@@ -10,10 +10,11 @@ use crate::{
     DesiredState, MediaSlot, SignalingError, TopicSubscriber, TrackOwner, TrackSelector,
     VideoSubscription,
     ffi::{ErrorCode, ErrorInfo},
-    native_state::{NativeState, Resource},
+    webrtc_state::{Resource, WebRtcState},
 };
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Enum))]
 pub enum SelectorTrackKind {
     Audio,
     Video,
@@ -31,7 +32,8 @@ impl SelectorTrackKind {
 }
 
 /// `None` matches any value within the authenticated subscription authority.
-#[derive(Clone, Debug, Default, Eq, PartialEq, uniffi::Record)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct SubscriptionSelector {
     pub project_id: Option<String>,
     pub room: Option<String>,
@@ -60,7 +62,8 @@ impl SubscriptionSelector {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Enum))]
 pub enum SelectorStatus {
     Pending,
     Complete,
@@ -68,7 +71,8 @@ pub enum SelectorStatus {
     Rejected,
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, uniffi::Record)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct SelectorMatch {
     pub room: String,
     pub participant_id: String,
@@ -100,18 +104,20 @@ impl SelectorMatch {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct SelectorState {
     pub status: SelectorStatus,
     pub matches: Vec<SelectorMatch>,
     pub error: Option<ErrorInfo>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, uniffi::Record)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct TrackFilter {
-    #[uniffi(default = None)]
+    #[cfg_attr(feature = "bindings", uniffi(default = None))]
     pub participant_id: Option<String>,
-    #[uniffi(default = None)]
+    #[cfg_attr(feature = "bindings", uniffi(default = None))]
     pub track_id: Option<String>,
 }
 
@@ -155,7 +161,8 @@ impl AdmittedMedia {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Enum))]
 pub enum CollectionStatus {
     Waiting,
     Live,
@@ -231,7 +238,7 @@ impl Selectors {
         self.declarations.remove(&owner).is_some()
     }
 
-    pub(super) fn observe_memberships(&mut self, owner: TrackOwner, native: &NativeState) {
+    pub(super) fn observe_memberships(&mut self, owner: TrackOwner, native: &WebRtcState) {
         if !self.declarations.contains_key(&owner) {
             return;
         }
@@ -251,7 +258,7 @@ impl Selectors {
     pub(super) fn state(
         &self,
         owner: TrackOwner,
-        native: Option<&NativeState>,
+        native: Option<&WebRtcState>,
     ) -> Option<SelectorState> {
         self.declarations.get(&owner)?;
         let mut state = SelectorState {
@@ -292,7 +299,7 @@ impl Selectors {
         &self,
         owner: TrackOwner,
         source: &SelectorMatch,
-        native: &NativeState,
+        native: &WebRtcState,
     ) -> bool {
         self.any_match(owner, native, |matched| {
             matched.room == source.room
@@ -305,7 +312,7 @@ impl Selectors {
     pub(super) fn contains_data_match(
         &self,
         owner: TrackOwner,
-        native: &NativeState,
+        native: &WebRtcState,
         subscriber: &TopicSubscriber,
     ) -> bool {
         self.any_match(owner, native, |matched| {
@@ -319,7 +326,7 @@ impl Selectors {
     pub(super) fn contains_data_source(
         &self,
         owner: TrackOwner,
-        native: &NativeState,
+        native: &WebRtcState,
         source: &TrackSelector,
     ) -> bool {
         self.any_match(owner, native, |matched| {
@@ -333,7 +340,7 @@ impl Selectors {
     fn any_match(
         &self,
         owner: TrackOwner,
-        native: &NativeState,
+        native: &WebRtcState,
         predicate: impl FnMut(&wire::LogicalSourceAddress) -> bool,
     ) -> bool {
         self.declarations.contains_key(&owner)
@@ -344,7 +351,7 @@ impl Selectors {
 
     fn matches<'a>(
         &'a self,
-        native: &'a NativeState,
+        native: &'a WebRtcState,
     ) -> impl Iterator<Item = &'a wire::LogicalSourceAddress> {
         self.declarations
             .keys()
@@ -354,7 +361,7 @@ impl Selectors {
 
     pub(super) fn inherited_data<'a>(
         &'a self,
-        native: &'a NativeState,
+        native: &'a WebRtcState,
     ) -> impl Iterator<Item = TrackSelector> + 'a {
         self.matches(native)
             .filter(|source| source.kind() == wire::TrackKind::Data)
@@ -367,7 +374,7 @@ impl Selectors {
 
     pub(super) fn receiver_demand<'a>(
         &self,
-        native: &NativeState,
+        native: &WebRtcState,
         explicit: &'a DesiredState,
     ) -> Cow<'a, DesiredState> {
         let mut matches = self
@@ -404,7 +411,7 @@ impl Selectors {
         Cow::Owned(project_receivers(explicit, matches, previous_video_slots()))
     }
 
-    pub(super) fn reconcile(&self, native: &mut NativeState) -> Result<(), SignalingError> {
+    pub(super) fn reconcile(&self, native: &mut WebRtcState) -> Result<(), SignalingError> {
         let removed: Vec<_> = native
             .resources()
             .filter_map(|resource| match resource {
@@ -664,7 +671,7 @@ mod tests {
         selectors.insert(owner, selector.clone()).unwrap();
         let resource = Resource::SubscriptionSelector(owner.id());
         let new_connection = || {
-            NativeState::new(
+            WebRtcState::new(
                 64 * 1024,
                 None,
                 1,

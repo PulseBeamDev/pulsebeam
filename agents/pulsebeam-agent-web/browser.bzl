@@ -3,11 +3,11 @@
 load("@crates//:defs.bzl", "aliases", "crate_deps", "crate_edition")
 load("@rules_rust//rust:defs.bzl", "rust_test")
 
-def browser_test(name, source, assets, env, contracts = [], live = False, features = [], host_crates = []):
+def browser_test(name, source, assets, env, contracts = [], live = False, interop = False, features = [], host_crates = []):
     rust_test(
         name = name,
         crate_root = source,
-        srcs = [source] + native.glob(["tests/support/**/*.rs"], exclude = [] if live else ["tests/support/destination.rs"]),
+        srcs = [source] + native.glob(["tests/support/**/*.rs"], exclude = ([] if live else ["tests/support/destination.rs"]) + ([] if interop else ["tests/support/webrtc.rs", "tests/support/native.rs", "tests/support/placement.rs"])),
         compile_data = contracts,
         crate_features = features,
         edition = crate_edition(),
@@ -19,15 +19,18 @@ def browser_test(name, source, assets, env, contracts = [], live = False, featur
             "//server/rust:pulsebeam-server",
         ] + ([
             "//agents/pulsebeam-agent-core:pulsebeam-agent-core",
-            "//agents/pulsebeam-agent-lite",
-            "//agents/pulsebeam-agent-lite:packet_client",
+            "//agents/pulsebeam-agent-native:pulsebeam-agent-native-udp",
+            "//agents/pulsebeam-agent-native:packet_client-udp",
             "//crates/pulsebeam-proto:pulsebeam-proto-json",
-            "//crates/pulsebeam:lite_fixture",
+            "//crates/pulsebeam:native_fixture",
             "//crates/pulsebeam:pulsebeam",
             "//crates/pulsebeam-runtime:pulsebeam-runtime",
+        ] if live else []) + ([
             "//crates/pulsebeam-rtc/simulation:pulsebeam-rtc-simulation",
+            "//crates/pulsebeam-rtc/simulation:webrtc_peer",
+            "@crates//:reqwest",
             "//crates/pulsebeam-testdata",
-        ] if live else []),
+        ] if interop else []),
         data = assets + [
             ":logged_chromedriver",
             "@browser_chromium//:executable",

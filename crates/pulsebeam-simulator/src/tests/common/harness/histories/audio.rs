@@ -59,7 +59,7 @@ pub(super) async fn progress(
         .audio_rx
         .lock()
         .unwrap()
-        .native_pcm
+        .webrtc_pcm
         .begin_window();
     let mut baseline: Option<(u64, Vec<u8>)> = None;
     let mut last = String::new();
@@ -120,14 +120,14 @@ pub(super) async fn progress(
                         .audio_rx
                         .lock()
                         .unwrap()
-                        .native_pcm
+                        .webrtc_pcm
                         .begin_window();
                     anyhow::bail!("audio receiver generation retired; awaiting a fresh baseline");
                 }
                 let required = pinned.len().max(1);
                 // Signal and intentional silence are both valid. PCM must be fresh
                 // and continuous; decoder counters separately reject concealment.
-                let tracks = handle.audio_rx().native_pcm.require_progress(
+                let tracks = handle.audio_rx().webrtc_pcm.require_progress(
                     generation,
                     2,
                     required,
@@ -151,7 +151,7 @@ pub(super) async fn progress(
                     None
                 };
                 // Every credited MID must join fresh PCM to its own decoder progress.
-                super::super::super::native_audio::require_decoder_receivers(
+                super::super::super::webrtc_audio::require_decoder_receivers(
                     before,
                     &stats.report_json,
                     &tracks,
@@ -164,7 +164,7 @@ pub(super) async fn progress(
                         .audio_rx
                         .lock()
                         .unwrap()
-                        .native_pcm
+                        .webrtc_pcm
                         .begin_window();
                     anyhow::bail!("audio window opened");
                 }

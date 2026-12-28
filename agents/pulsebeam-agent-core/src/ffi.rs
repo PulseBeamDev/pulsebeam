@@ -13,9 +13,11 @@ pub use pipe::*;
 pub use publication::*;
 pub use subscription::*;
 
+#[cfg(feature = "bindings")]
 uniffi::setup_scaffolding!();
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct RetryPolicy {
     pub initial_delay_ms: u64,
     pub maximum_delay_ms: u64,
@@ -32,7 +34,8 @@ impl Default for RetryPolicy {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct AgentConfig {
     pub endpoint: String,
     pub token: String,
@@ -52,7 +55,8 @@ impl core::fmt::Debug for AgentConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct PublicationConfig {
     pub enabled: bool,
 }
@@ -63,23 +67,24 @@ impl Default for PublicationConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct PacketPublishOptions {
-    #[uniffi(default = None)]
+    #[cfg_attr(feature = "bindings", uniffi(default = None))]
     pub clock_rate: Option<u32>,
-    #[uniffi(default = false)]
+    #[cfg_attr(feature = "bindings", uniffi(default = false))]
     pub low_delay: bool,
-    #[uniffi(default = false)]
+    #[cfg_attr(feature = "bindings", uniffi(default = false))]
     pub require_descriptor: bool,
-    #[uniffi(default = false)]
+    #[cfg_attr(feature = "bindings", uniffi(default = false))]
     pub require_capture_time: bool,
-    #[uniffi(default = false)]
+    #[cfg_attr(feature = "bindings", uniffi(default = false))]
     pub refreshable: bool,
 }
 
 impl PacketPublishOptions {
     pub fn publication(self, label: String) -> Result<crate::PacketIntent, ErrorInfo> {
-        use pulsebeam_proto::native_lite::{OpaqueForwarding, OpaqueRequirements, OpaqueService};
+        use pulsebeam_proto::native::{OpaqueForwarding, OpaqueRequirements, OpaqueService};
         let clock = self.clock_rate.unwrap_or(90_000).try_into().map_err(|_| {
             ErrorInfo::new(ErrorCode::InvalidArgument, "Unsupported packet clock rate")
         })?;
@@ -105,7 +110,8 @@ impl PacketPublishOptions {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct RejectedPacket {
     pub packet: crate::PacketPayload,
     pub reason: ErrorCode,
@@ -127,7 +133,8 @@ impl RejectedPacket {
 }
 
 /// Message continuity policy for a topic.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Enum))]
 pub enum DataDelivery {
     #[default]
     Reliable,
@@ -135,14 +142,16 @@ pub enum DataDelivery {
     Latest,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct DataPublishOptions {
     /// Omission selects Reliable.
-    #[uniffi(default = None)]
+    #[cfg_attr(feature = "bindings", uniffi(default = None))]
     pub delivery: Option<DataDelivery>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Enum))]
 pub enum ErrorCode {
     InvalidArgument,
     Conflict,
@@ -168,7 +177,8 @@ pub enum ErrorCode {
     PlaybackFailed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct ErrorInfo {
     pub code: ErrorCode,
     pub message: String,
@@ -191,7 +201,8 @@ impl ErrorInfo {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Enum))]
 pub enum AgentStatus {
     Idle,
     Joining,
@@ -202,12 +213,14 @@ pub enum AgentStatus {
 }
 
 /// Name-free correlation data for the current confirmed connection.
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct SupportReport {
     pub connection_id: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct AgentState {
     pub observation_revision: u64,
     pub desired_join_revision: u64,
@@ -450,7 +463,7 @@ fn duration_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "bindings"))]
 mod tests {
     use alloc::{string::ToString, vec};
     use core::fmt::Debug;

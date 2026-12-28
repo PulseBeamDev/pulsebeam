@@ -12,14 +12,14 @@ use serde_json::json;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let target = args.next().ok_or("missing fixture directory")?;
-    if target == "--lite-offer" {
+    if target == "--native-offer" {
         let address = args.next().ok_or("missing candidate")?.parse()?;
-        let (attempt, association) = lite_fixture::Client::prepare_attempt(
+        let (attempt, association) = native_fixture::Client::prepare_attempt(
             1,
             vec![address],
             pulsebeam_proto::state::CodecFormat::stock_h264(),
         )?;
-        let offer = pulsebeam_proto::native_lite::Create {
+        let offer = pulsebeam_proto::native::Create {
             room: args.next().ok_or("missing room")?,
             association,
             capabilities: attempt.capabilities().clone(),

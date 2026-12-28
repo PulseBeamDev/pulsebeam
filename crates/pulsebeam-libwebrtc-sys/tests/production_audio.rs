@@ -31,17 +31,6 @@ fn encoded_selection_is_explicit_and_preserves_the_pcm_default() {
         encoded.create_opus_source(3).unwrap_err().kind,
         PeerErrorKind::InvalidParameter
     );
-    #[cfg(feature = "native")]
-    assert_eq!(
-        Session::builder(Default::default())
-            .encoded_audio()
-            .native_audio(AudioDeviceLayer::PlatformDefault)
-            .build()
-            .err()
-            .unwrap()
-            .kind,
-        PeerErrorKind::InvalidParameter
-    );
     for kind in [
         MediaType::Data,
         MediaType::Unsupported,

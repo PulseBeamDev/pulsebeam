@@ -9,15 +9,15 @@ pub mod cross_worker;
 pub mod data_channel;
 pub mod histories;
 mod http_client;
-mod lite;
-mod lite_media;
 mod locked_corpus;
-pub mod native_runtime;
-pub mod native_state;
+mod native;
+mod native_media;
 pub mod properties;
 pub mod room_isolation;
 pub mod subscriptions;
 pub mod video;
+pub mod webrtc_runtime;
+pub mod webrtc_state;
 mod workload;
 
 #[cfg(test)]

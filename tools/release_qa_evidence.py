@@ -152,7 +152,7 @@ def validate_closure(path):
         require(match is not None and "//" in match[1], "malformed ARM configured closure")
         label = match[1][match[1].index("//"):]
         require(not re.match(r"//(?:agents/pulsebeam-agent-native|crates/pulsebeam-libwebrtc-sys)(?:/|:)", label),
-                f"native client SDK or libwebrtc in ARM release closure: {label}")
+                f"Native packet client or libwebrtc in ARM release closure: {label}")
         labels.add(label)
     roots = {f"//release:{owner}" for owner in PORTABLE} | {"//crates/pulsebeam:server", "//release:local"}
     require(roots <= labels, "ARM configured closure missing portable release roots or payload")

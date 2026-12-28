@@ -1,5 +1,11 @@
 # Simulation evidence
 
+## Independent interoperability
+
+Native and WebRTC interoperability MUST be verified against real libwebrtc peers in both directions for supported profiles. Native-to-Native tests alone can miss defects shared by both endpoints.
+
+libwebrtc MUST remain independently usable for testing and MUST NOT be a production Native dependency.
+
 ## Observation boundaries
 
 Derive expected recipients, origins and demand from application intent, never
@@ -21,10 +27,10 @@ pre-repair frames from recovery evidence. Negative isolation checks cover the
 entire forbidden interval. Independent service MUST progress before quiescence.
 
 Strict source service uses independent application source-event ledgers joined
-to actual encoded and native decoded output. Its complete-window deadline is
+to actual encoded and libwebrtc decoded output. Its complete-window deadline is
 derived from declared cadence, explicit normalized fixed playout and the clean
 link allowance. Sparse uniform content and intentional silence are legitimate;
-adaptive playout does not acquire a fabricated fixed age bound. The native ICE
+adaptive playout does not acquire a fabricated fixed age bound. The libwebrtc ICE
 report correlation used to identify active fixture admissions is qualified
 against the pinned backend, not a new portable SDK statistics schema.
 
@@ -53,7 +59,7 @@ again on release. Partition drops queued traffic.
 
 Simulation models segment boundaries and accepted prefixes, not kernel
 offload or Linux syscalls. TCP proof needs partial writes and FIN under
-backpressure, not just connection success. Native decoding does not establish
+backpressure, not just connection success. Native packet delivery does not prove decoding. Controlled libwebrtc decoding does not establish
 browser SDP behavior, UI presentation or perceptual quality. Replaying an
 encoded capture cannot qualify a deployed endpoint or route.
 

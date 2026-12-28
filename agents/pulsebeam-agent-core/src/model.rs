@@ -43,7 +43,8 @@ impl core::fmt::Debug for AgentConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Enum))]
 pub enum LogLevel {
     Off,
     Error,
@@ -100,8 +101,8 @@ pub struct DesiredState {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OpaquePublication {
     pub label: String,
-    pub clock: pulsebeam_proto::native_lite::OpaqueClock,
-    pub requirements: pulsebeam_proto::native_lite::OpaqueRequirements,
+    pub clock: pulsebeam_proto::native::OpaqueClock,
+    pub requirements: pulsebeam_proto::native::OpaqueRequirements,
 }
 
 /// Receive packet payloads without assuming a topic or interpreting the label.
@@ -112,7 +113,8 @@ pub struct OpaqueSubscription {
 }
 
 /// Out-of-band source facts for a pinned RTP subscription without discovery.
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct RtpSource {
     pub publication_id: String,
     pub room: String,
@@ -122,7 +124,8 @@ pub struct RtpSource {
     pub parameters: Vec<RtpSourceParameter>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct RtpSourceParameter {
     pub name: String,
     pub value: String,
@@ -174,7 +177,8 @@ impl RtpSource {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 #[serde(deny_unknown_fields)]
 pub struct PublicationIntent {
     pub slot: String,
@@ -207,7 +211,8 @@ impl AudioSubscription {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct TrackSelector {
     pub room: String,
     pub participant_id: String,
@@ -231,9 +236,8 @@ pub struct SlotBinding {
     pub direction: MediaDirection,
 }
 
-#[derive(
-    Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, uniffi::Enum,
-)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Enum))]
 #[serde(rename_all = "lowercase")]
 pub enum MediaKind {
     Video,
@@ -285,7 +289,8 @@ pub enum ConnectionState {
     TerminalFailure,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Enum))]
 pub enum CredentialStatus {
     Accepted,
     Rejected,
@@ -359,7 +364,8 @@ impl Default for Snapshot {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Enum))]
 pub enum FailureClass {
     InvalidConfiguration,
     Authorization,
@@ -373,7 +379,8 @@ pub enum FailureClass {
     Initialization,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct Failure {
     pub class: FailureClass,
     pub message: String,

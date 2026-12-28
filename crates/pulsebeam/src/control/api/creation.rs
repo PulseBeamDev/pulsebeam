@@ -19,7 +19,7 @@ use pulsebeam_core::{
 };
 use pulsebeam_proto::state::RtpCapabilities;
 
-use super::NativeResponse;
+use super::WebRtcResponse;
 #[cfg(test)]
 use crate::control::controller::ownership::MAX_RESULT_BYTES;
 use crate::{control::controller::ownership::MAX_IMAGE_BYTES, entity::ConnectionId};
@@ -134,14 +134,14 @@ impl Image {
         connection: ConnectionId,
         capabilities: &RtpCapabilities,
         answer: &str,
-        resources: &pulsebeam_proto::native_lite::WebResourceBootstrap,
+        resources: &pulsebeam_proto::native::WebResourceBootstrap,
     ) -> Result<Self, Error> {
         Self::encode(
             base_path,
             authorization,
             connection,
             answer.len(),
-            &NativeResponse::new(
+            &WebRtcResponse::new(
                 authorization,
                 connection,
                 capabilities,

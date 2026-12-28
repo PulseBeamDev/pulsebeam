@@ -104,7 +104,7 @@ pub(crate) fn publication(
                         .map_err(|_| Unsupported)?,
                     &parameters.header_extensions,
                     &codec.feedback,
-                    pulsebeam_proto::native_lite::OpaqueService::LowDelay,
+                    pulsebeam_proto::native::OpaqueService::LowDelay,
                 )
                 .map_err(|_| Unsupported)
                 .and_then(check_projection)
@@ -385,8 +385,8 @@ mod tests {
 
     #[test]
     fn opaque_admission_uses_installed_facts_and_not_clock_or_label() {
-        use super::super::lite;
-        use pulsebeam_proto::native_lite::{
+        use super::super::native;
+        use pulsebeam_proto::native::{
             CCFB, Direction, DirectionCapabilities, DirectionalCapabilities, ExtensionForm,
             OpaqueCapability, OpaqueClock,
         };
@@ -409,18 +409,18 @@ mod tests {
                 })
                 .into(),
         };
-        let (profiles, rtc) = lite::select(&DirectionalCapabilities {
+        let (profiles, rtc) = native::select(&DirectionalCapabilities {
             client_to_edge: direction.clone(),
             edge_to_client: direction,
         })
         .unwrap();
         let compiler = pulsebeam_rtc::RtpBindingCompiler::new(rtc).unwrap();
-        let capabilities = lite::media_capabilities(&profiles);
+        let capabilities = native::media_capabilities(&profiles);
         let admission = Admission {
             compiler: Some(&compiler),
             capabilities: &capabilities,
         };
-        let instance = wire::LiteRtpInstance {
+        let instance = wire::NativeRtpInstance {
             primary: 19,
             mid: "data".into(),
             cname: "sender".into(),
@@ -447,7 +447,7 @@ mod tests {
             };
             let prepare = |profile, options| {
                 publication(
-                    &lite::resolve_media(profile, &declare(options), &instance).unwrap(),
+                    &native::resolve_media(profile, &declare(options), &instance).unwrap(),
                     admission,
                     true,
                 )

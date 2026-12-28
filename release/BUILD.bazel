@@ -129,7 +129,7 @@ rust_binary(
     edition = "2024",
     testonly = True,
     deps = [
-        "//crates/pulsebeam:lite_fixture",
+        "//crates/pulsebeam:native_fixture",
         "//crates/pulsebeam-auth",
         "//crates/pulsebeam-proto:pulsebeam-proto-json",
         "//server/rust:packaged_server",
@@ -144,7 +144,7 @@ rust_binary(
     edition = "2024",
     testonly = True,
     deps = [
-        "//agents/pulsebeam-agent-native",
+        "//crates/pulsebeam-rtc/simulation:webrtc_peer",
         "@crates//:anyhow",
         "@crates//:reqwest",
         "@crates//:serde",

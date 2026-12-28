@@ -53,8 +53,8 @@ impl Delivery {
         }
     }
 
-    pub fn mode(self) -> pulsebeam_agent_native::agent_core::DataDelivery {
-        use pulsebeam_agent_native::agent_core::DataDelivery;
+    pub fn mode(self) -> webrtc_peer::agent_core::DataDelivery {
+        use webrtc_peer::agent_core::DataDelivery;
         match self {
             Self::Latest => DataDelivery::Latest,
             Self::Lossy => DataDelivery::Unreliable,
@@ -699,7 +699,7 @@ fn execute_local(history: &History) -> Result<Witness, (String, Witness)> {
         let viewer = Participant::manual_subscriber("viewer", 4);
         let mut room = Room::new("history")
             .with_participant(if audio {
-                anchor.speaking_at(-20).with_native_pcm_audio()
+                anchor.speaking_at(-20).with_webrtc_pcm_audio()
             } else {
                 anchor
             })

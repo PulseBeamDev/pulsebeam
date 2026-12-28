@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 
-CASE = "tests::native_runtime::application_profile::application_subscription_profile"
+CASE = "tests::webrtc_runtime::application_profile::application_subscription_profile"
 PREFIX = "application-profile "
 
 

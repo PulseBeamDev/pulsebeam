@@ -132,7 +132,8 @@ pub enum TrackResourceError {
     ReceiveFailed(crate::ffi::ErrorInfo),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Enum))]
 pub enum DataEvent {
     Message {
         participant_id: String,
@@ -162,7 +163,8 @@ pub enum DataEvent {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Enum))]
 pub enum DataUpdate {
     Event { event: DataEvent },
     Closed,
@@ -224,7 +226,8 @@ impl DataEvent {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct VideoObservation {
     pub visible: bool,
     pub height: u32,

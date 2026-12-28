@@ -47,7 +47,7 @@ fn rejected_topic_claims_do_not_outlive_the_conflict() {
         };
         desired.opaque_publications.push(crate::OpaquePublication {
             label: "state".into(),
-            clock: pulsebeam_proto::native_lite::OpaqueClock::Khz48,
+            clock: pulsebeam_proto::native::OpaqueClock::Khz48,
             requirements: Default::default(),
         });
         agent
@@ -352,7 +352,7 @@ fn owned_send_requires_authoritative_installation_not_just_preparation() {
             .is_err()
     );
     assert!(finished(&mut agent).is_empty());
-    control.install_publication(&mut agent, &publication, native_connection::SOURCE);
+    control.install_publication(&mut agent, &publication, webrtc_connection::SOURCE);
     let ticket = agent
         .send_data(spec(DataDelivery::Unreliable), vec![255])
         .unwrap();
@@ -456,7 +456,7 @@ fn send_queued_during_join_enters_only_the_verified_binding() {
     control.activate(&mut agent);
     let publication = control.prepare_data(&mut agent);
     assert!(finished(&mut agent).is_empty());
-    control.install_publication(&mut agent, &publication, native_connection::SOURCE);
+    control.install_publication(&mut agent, &publication, webrtc_connection::SOURCE);
     assert_eq!(finished(&mut agent), vec![(send, None)]);
     loop {
         match next_effect(&mut agent) {
@@ -471,11 +471,11 @@ fn send_queued_during_join_enters_only_the_verified_binding() {
     let (mut sink, remote) = control::connected();
     let subscription = subscriber("state", DataDelivery::Unreliable);
     let owner = receive_data_owner(&mut sink, &subscription);
-    let target = remote.subscribe(&mut sink, &subscription, native_connection::SOURCE);
+    let target = remote.subscribe(&mut sink, &subscription, webrtc_connection::SOURCE);
     let read = |sink: &mut Agent| sink.resource(ResourceCommand::ReadData { owner }).unwrap();
     acknowledge_send(&mut agent, control.generation, channel, operation);
     assert_eq!(read(&mut sink), ResourceResult::Event { event: None });
-    native_connection::relay_primary(
+    webrtc_connection::relay_primary(
         &mut sink,
         remote.generation,
         control::data_channel(&target),
@@ -488,7 +488,7 @@ fn send_queued_during_join_enters_only_the_verified_binding() {
             event: Some(DataEvent::Message {
                 participant_id: subscription.participant_id,
                 track_id: subscription.topic,
-                publication_id: native_connection::SOURCE.into(),
+                publication_id: webrtc_connection::SOURCE.into(),
                 delivery: subscription.mode,
                 sequence: 0,
                 data: vec![0, 255],

@@ -4,12 +4,12 @@ pub mod harness;
 mod install_witness;
 pub mod media;
 pub(in crate::tests) mod media_claims;
-pub mod native;
-pub mod native_audio;
-pub mod native_origin;
-pub mod native_video;
 pub mod oracle;
 pub mod provenance;
+pub mod webrtc;
+pub mod webrtc_audio;
+pub mod webrtc_origin;
+pub mod webrtc_video;
 
 pub(super) use install_witness::publish_install_witness;
 
@@ -161,7 +161,7 @@ pub fn run_sim_or_timeout(
             .into());
         }
 
-        let is_finished = native::step(sim)?;
+        let is_finished = webrtc::step(sim)?;
         if is_finished {
             return Ok(());
         }

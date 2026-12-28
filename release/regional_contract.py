@@ -280,9 +280,9 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
             udp.bind(("::1", 0))
             candidate = f"[::1]:{udp.getsockname()[1]}"
             offer = json.loads(subprocess.check_output(
-                [fixture_tool, "--lite-offer", candidate, room], env=env, timeout=5,
+                [fixture_tool, "--native-offer", candidate, room], env=env, timeout=5,
             ))
-            status, body, location = request(port, "/api/v1/native/lite", method="POST",
+            status, body, location = request(port, "/api/v1/native/rtp", method="POST",
                                              body=offer, token=token, idempotency_key=uuid.uuid4())
             if status == 201:
                 answer = json.loads(body)
@@ -344,7 +344,7 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
                 "host": {"kernel": platform.release(), "architecture": platform.machine(),
                          "available_logical_cpus": len(os.sched_getaffinity(0))},
                 "topology": "two processes, one routed loopback path, clients on the same host",
-                "workload": "one numbered 160x96 I420 source at 10 FPS, native SDK encoding",
+                "workload": "one numbered 160x96 I420 source at 10 FPS, libwebrtc peer encoding",
                 "requested_codec": profile_codec,
                 "requested_transport": profile_transport,
                 "interest_capacity": interests,

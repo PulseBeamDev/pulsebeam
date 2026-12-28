@@ -1,6 +1,6 @@
 # pulsebeam-cli
 
-Operate and benchmark PulseBeam. Verify the checksum of the release archive
+Operate PulseBeam. Verify the checksum of the release archive
 for your platform, extract it, then run `./pulsebeam-cli --help` inside it.
 
 To create a project and its first key, run `./pulsebeam-cli key` in a private

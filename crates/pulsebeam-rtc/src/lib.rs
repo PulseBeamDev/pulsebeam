@@ -29,13 +29,13 @@ mod transport;
 
 use pulsebeam_core::packet;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "interop"))]
 extern crate self as pulsebeam_rtc;
 #[cfg(test)]
 mod feedback_trace;
-#[cfg(test)]
+#[cfg(all(test, feature = "interop"))]
 mod network_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "interop"))]
 #[path = "../tests/support/mod.rs"]
 mod test_support;
 

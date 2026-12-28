@@ -1,9 +1,9 @@
 use super::*;
-use pulsebeam_agent_native::agent_core::{
+use webrtc_peer::agent_core::{
     AgentError, DataEvent, ResourceCommand, ResourceResult, TopicPublisher, TrackResourceError,
     TrackSelector, TrackSpec, ffi::PublicationExecution,
 };
-use pulsebeam_agent_native::{Agent, DataPublication, Error};
+use webrtc_peer::{Agent, DataPublication, Error};
 
 const BURST: u8 = 4;
 const WARMUP_SENDS: u8 = 50;
@@ -182,7 +182,7 @@ impl DataLane {
                 match self.publication.send(payload.clone()).await {
                     Ok(()) => break,
                     Err(Error::Core(AgentError::InvalidTopic(
-                        pulsebeam_agent_native::agent_core::TopicError::SendQueueFull(_),
+                        webrtc_peer::agent_core::TopicError::SendQueueFull(_),
                     ))) => tokio::time::sleep(Duration::from_millis(10)).await,
                     Err(error) => return Err(error.into()),
                 }

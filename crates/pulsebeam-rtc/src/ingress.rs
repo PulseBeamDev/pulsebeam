@@ -1165,11 +1165,11 @@ impl IngressOwner {
             .unwrap()
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_queue_feedback(&mut self, feedback: FeedbackBatch) {
-        self.prepare_control(vec![feedback], Vec::new(), Vec::new(), 0)
-            .unwrap()
+    #[cfg(all(test, feature = "interop"))]
+    pub(crate) fn test_queue_feedback(&mut self, feedback: FeedbackBatch) -> Option<()> {
+        self.prepare_control(vec![feedback], Vec::new(), Vec::new(), 0)?
             .commit(self);
+        Some(())
     }
 
     pub(crate) fn poll_keyframes(&mut self) -> impl Iterator<Item = rtcp::KeyframeRequest> + '_ {

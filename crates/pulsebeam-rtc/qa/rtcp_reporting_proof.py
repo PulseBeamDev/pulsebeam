@@ -50,7 +50,7 @@ def main():
     properties = tuple(name for tests in WITNESSES.values() for name in tests)
     identity = proof_identity(
         owner=OWNER,
-        engine="rust-libtest-wire-and-native-rtc",
+        engine="rust-libtest-wire-and-libwebrtc",
         sources=sources,
         features=("literal-wire", "control:wrong-expected-reporter", "native-peer-srtcp"),
         tools={"test-executor": f"Python {sys.version.split()[0]} over Bazel Rust test binaries"},

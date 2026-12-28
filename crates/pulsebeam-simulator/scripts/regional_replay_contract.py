@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 
-CASE = "tests::native_runtime::provisioned::regional::replay::directed_cut_and_repair"
+CASE = "tests::webrtc_runtime::provisioned::regional::replay::directed_cut_and_repair"
 PROGRAM = "outputs/regional-program.history"
 FAILURE = "outputs/regional-failure.json"
 

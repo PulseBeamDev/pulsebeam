@@ -15,48 +15,42 @@ filegroup(
 
 RUST_OWNERS = [
     "crates/pulsebeam", "crates/pulsebeam-cli", "crates/pulsebeam-auth", "crates/pulsebeam-core", "crates/pulsebeam-membership", "crates/pulsebeam-feedback", "crates/pulsebeam-clock", "crates/pulsebeam-dtls",
-    "crates/pulsebeam-proto", "crates/pulsebeam-steer", "crates/pulsebeam-rtc", "crates/pulsebeam-cc", "crates/pulsebeam-libwebrtc-sys",
+    "crates/pulsebeam-proto", "crates/pulsebeam-steer", "crates/pulsebeam-rtc", "crates/pulsebeam-cc",
     "crates/pulsebeam-sim-net", "crates/pulsebeam-runtime", "crates/pulsebeam-queue", "crates/pulsebeam-link", "crates/pulsebeam-transport", "crates/pulsebeam-udp", "crates/pulsebeam-testdata",
-    "agents/pulsebeam-agent-core", "agents/pulsebeam-agent-lite", "agents/pulsebeam-agent-native", "agents/pulsebeam-agent-web",
+    "agents/pulsebeam-agent-core", "agents/pulsebeam-agent-native", "agents/pulsebeam-agent-web",
 ]
 
 build_test(
     name = "artifacts",
     targets = [
         "//crates/pulsebeam:server", "//crates/pulsebeam-cli:pulsebeam-cli",
-        "//agents/pulsebeam-agent-native:native", "//agents/pulsebeam-agent-native:node_package.pack", "//agents/pulsebeam-agent-native:python_wheel", "//agents/pulsebeam-agent-web:package",
-        "//agents/pulsebeam-agent-lite:packet_client", "//agents/react:package",
+        "//agents/pulsebeam-agent-web:package",
+        "//agents/pulsebeam-agent-native:packet_client", "//agents/react:package",
         "//apps/meet:export", "//docs:site",
         "//server/typescript:package.pack", "//server/go:package", "//server/python:package", "//server/rust:package",
-        "//crates/pulsebeam-simulator:replay", "//crates/pulsebeam-simulator:sweep",
-        "//crates/pulsebeam-simulator:scoreboard", "//crates/pulsebeam-rtc:benchmark", "//crates/pulsebeam-udp:benchmark",
+        "//crates/pulsebeam-udp:benchmark",
     ],
 )
 
 test_suite(
     name = "rust_clippy",
     tests = ["//%s:clippy" % owner for owner in RUST_OWNERS + [
-        "crates/pulsebeam-simulator", "crates/pulsebeam-rtc/simulation",
-        "server/auth", "server/rust", "release", "tools/verus",
+        "server/auth", "server/rust", "tools/verus",
     ]],
 )
 
 test_suite(
     name = "check",
-    tests = ["//%s:format" % owner for owner in RUST_OWNERS + ["crates/pulsebeam-simulator"]] + [
+    tests = ["//%s:format" % owner for owner in RUST_OWNERS] + [
         ":rust_clippy",
-        "//crates/pulsebeam:transport_conformance", "//crates/pulsebeam-udp:transport_conformance",
-        "//crates/pulsebeam-simulator:scenario_driver_contract",
+        "//crates/pulsebeam-simulator:membership_clippy", "//crates/pulsebeam-udp:transport_conformance",
         ":artifacts", "//agents/pulsebeam-agent-web:js_format", "//agents/pulsebeam-agent-web:js_unit_tests", "//agents/pulsebeam-agent-web:public_contract",
         "//agents/pulsebeam-agent-web:uniffi_types", "//agents/pulsebeam-agent-web:node_runtime_tests",
-        "//agents/pulsebeam-agent-native:generated_api_contract",
         "//agents/react:format", "//agents/react:fast", "//apps/meet:check", "//tools:qa_evidence_contract", "//tools:workflow_contract", "//tools:simulation_runner_contract", "//tools:calibration_contract", "//tools:scoreboard_contract", "//tools:ide_contract", "//tools:verification_oss_contract", "//tools:formal_toolchain_contract", "//tools:rust_pins_contract", "//tools:runtime_boundary_contract", "//tools:clippy_fix_contract", "//tools:fix_contract",
         "//server/auth:fast", "//server/typescript:fast", "//server/go:fast", "//server/python:fast", "//server/rust:fast",
-        "//crates/pulsebeam-testdata:codec_interop",
-        "//release/npm:contract", "//release/npm:agent_synthetic", "//release/pypi:contract_test",
+        "//release/npm:contract",
         "//release:regional_qualification_contract", "//release:regional_stage_contract",
         "//tools:qa_cost_contract", "//tools:release_qa_evidence_contract",
-        "//tools/native_licenses:generator_test", "//tools/native_licenses:aspect_test", "//tools/native_addon_licenses:inventory_test", "//agents/pulsebeam-agent-native:node_addon_elf", "//crates/pulsebeam-cli:installed_foreign",
     ],
 )
 
@@ -65,18 +59,16 @@ test_suite(
     tests = ["//%s:unit_tests" % owner for owner in RUST_OWNERS] + [
         "//crates/pulsebeam:cluster_tests", "//crates/pulsebeam:cli_tests", "//crates/pulsebeam:selector_scan_model",
         "//crates/pulsebeam-core:core_wire_values", "//crates/pulsebeam-core:dd_eligibility_histories", "//crates/pulsebeam-core:dd_projection_wire_owner",
-        "//crates/pulsebeam-rtc:integration_tests", "//crates/pulsebeam-rtc:negotiation_offer_boundary",
-        "//crates/pulsebeam-rtc:sctp_lifetime_proof", "//crates/pulsebeam-rtc/simulation:scream_differential", "//crates/pulsebeam-transport:shared_port_test",
+        "//crates/pulsebeam-rtc:negotiation_offer_boundary",
+        "//crates/pulsebeam-rtc:sctp_lifetime_proof", "//crates/pulsebeam-transport:shared_port_test",
         "//crates/pulsebeam-transport:association_transport_transitions",
         "//crates/pulsebeam-runtime:steering_tests",
         "//crates/pulsebeam-udp:simulation_tests",
-        "//crates/pulsebeam-cli:production_native", "//agents/pulsebeam-agent-native:package_versions",
         "//crates/pulsebeam-simulator:fast",
         "//server/auth:contract", "//server/go:conformance",
         "//agents/pulsebeam-agent-web:js_format", "//agents/pulsebeam-agent-web:js_unit_tests",
         "//agents/react:format", "//agents/react:component_tests",
         "//apps/meet:component_tests", "//server/typescript:format",
-        "//crates/pulsebeam-libwebrtc-sys:fast",
         "//crates/pulsebeam-testdata:corpus_inventory", "//agents/pulsebeam-agent-core:codec_matrix",
         "//tools:workflow_contract", "//tools:simulation_runner_contract", "//tools:calibration_contract", "//tools:scoreboard_contract",
         "//tools:ide_contract", "//tools:launcher_contract", "//tools:rust_pins_contract", "//tools:runtime_boundary_contract", "//tools:fix_contract",
@@ -87,11 +79,35 @@ test_suite(
 test_suite(
     name = "slow",
     tests = [
-        "//crates/pulsebeam-rtc/simulation:interop",
-        "//agents/pulsebeam-agent-web:browser",
         "//apps/meet:browser_contract",
     ],
     tags = ["slow"],
+)
+
+build_test(
+    name = "interop_artifacts",
+    targets = [
+        "//crates/pulsebeam-simulator:replay", "//crates/pulsebeam-simulator:sweep",
+        "//crates/pulsebeam-simulator:scoreboard", "//crates/pulsebeam-rtc:benchmark",
+    ],
+)
+
+test_suite(
+    name = "interop",
+    tests = [
+        ":interop_artifacts",
+        "//crates/pulsebeam-testdata:codec_interop",
+        "//agents/pulsebeam-agent-web:browser",
+        "//agents/pulsebeam-agent-web:interop_format", "//agents/pulsebeam-agent-web:interop_clippy",
+        "//crates/pulsebeam:transport_conformance", "//crates/pulsebeam:interop_format", "//crates/pulsebeam:interop_clippy",
+        "//crates/pulsebeam-cli:loopback_webrtc",
+        "//crates/pulsebeam-libwebrtc-sys:fast", "//crates/pulsebeam-libwebrtc-sys:format", "//crates/pulsebeam-libwebrtc-sys:clippy",
+        "//crates/pulsebeam-rtc:controlled_tests", "//crates/pulsebeam-rtc:integration_tests",
+        "//crates/pulsebeam-rtc:interop_format", "//crates/pulsebeam-rtc:interop_clippy",
+        "//crates/pulsebeam-rtc/simulation:clippy", "//crates/pulsebeam-rtc/simulation:peer_format", "//crates/pulsebeam-rtc/simulation:interop", "//crates/pulsebeam-rtc/simulation:scream_differential",
+        "//crates/pulsebeam-simulator:interop", "//crates/pulsebeam-simulator:scenario_driver_contract",
+        "//crates/pulsebeam-simulator:format", "//crates/pulsebeam-simulator:media_clippy", "//release:clippy",
+    ],
 )
 
 qa_test_gate(
@@ -163,7 +179,7 @@ alias(name = "benchmark", actual = "//crates/pulsebeam-rtc:benchmark")
 alias(name = "rust_ide", actual = "//tools:rust_ide")
 alias(name = "ide", actual = "//tools:ide")
 alias(name = "fix", actual = "//tools:fix")
-alias(name = "native", actual = "//agents/pulsebeam-agent-native:native")
+alias(name = "native", actual = "//agents/pulsebeam-agent-native")
 alias(name = "release_artifacts", actual = "//release:all")
 alias(name = "image", actual = "//release:image")
 
@@ -171,5 +187,5 @@ filegroup(
     name = "workflow_inputs",
     srcs = glob(["*.md", "design/*.md", ".cargo/*.toml", ".github/**/*.yml", ".github/**/*.yaml", "scripts/*.sh"], allow_empty = True) +
            ["//%s:workflow_inputs" % owner for owner in RUST_OWNERS + ["crates/pulsebeam-simulator", "agents/react", "apps/meet", "docs", "tools", "server/auth", "server/typescript", "server/go", "server/python", "server/rust"]
-            if owner not in ["agents/pulsebeam-agent-lite", "crates/pulsebeam-libwebrtc-sys"]],
+            if owner not in ["agents/pulsebeam-agent-native", "crates/pulsebeam-libwebrtc-sys"]],
 )

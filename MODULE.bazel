@@ -48,12 +48,7 @@ pip.parse(
     python_version = PYTHON_VERSION,
     requirements_lock = "//server/python:requirements.lock",
 )
-pip.parse(
-    hub_name = "native_agent_pypi",
-    python_version = PYTHON_VERSION,
-    requirements_lock = "//agents/pulsebeam-agent-native:requirements.lock",
-)
-use_repo(pip, "server_pypi", "native_agent_pypi")
+use_repo(pip, "server_pypi")
 
 node = use_extension("@rules_nodejs//nodejs:extensions.bzl", "node")
 node.toolchain(node_version = "22.24.0")
@@ -66,13 +61,12 @@ use_repo(pnpm, "pnpm", "pnpm__links")
 
 npm = use_extension("@aspect_rules_js//npm:extensions.bzl", "npm")
 npm.npm_translate_lock(name = "web_npm", pnpm_lock = "//agents/pulsebeam-agent-web:pnpm-lock.yaml")
-npm.npm_translate_lock(name = "native_agent_npm", pnpm_lock = "//agents/pulsebeam-agent-native:pnpm-lock.yaml")
 npm.npm_translate_lock(name = "react_npm", pnpm_lock = "//agents/react:pnpm-lock.yaml", npm_package_target_name = "package")
 npm.npm_translate_lock(name = "consumer_npm", pnpm_lock = "//agents/react/tests/consumer:pnpm-lock.yaml", npm_package_target_name = "package")
 npm.npm_translate_lock(name = "meet_npm", pnpm_lock = "//apps/meet:pnpm-lock.yaml", npm_package_target_name = "package")
 npm.npm_translate_lock(name = "docs_npm", pnpm_lock = "//docs:pnpm-lock.yaml")
 npm.npm_translate_lock(name = "server_npm", pnpm_lock = "//server/typescript:pnpm-lock.yaml", npm_package_target_name = "package")
-use_repo(npm, "web_npm", "native_agent_npm", "react_npm", "consumer_npm", "meet_npm", "docs_npm", "server_npm", ubrn_core = "web_npm__at_ubjs_core__0.31.0-6")
+use_repo(npm, "web_npm", "react_npm", "consumer_npm", "meet_npm", "docs_npm", "server_npm", ubrn_core = "web_npm__at_ubjs_core__0.31.0-6")
 
 browsers = use_extension("//tools:browsers.bzl", "browsers")
 use_repo(browsers, "browser_chromedriver", "browser_chromium", "browser_firefox", "browser_geckodriver")
@@ -180,22 +174,6 @@ use_repo(webrtc, "webrtc_upstream", "webrtc_host", "webrtc_test_tools")
 include("//crates/pulsebeam-libwebrtc-sys:deps.MODULE.bazel")
 
 include("//tools:rust-pins.MODULE.bazel")
-
-rust_std_notices = use_repo_rule("//tools/native_licenses:repositories.bzl", "rust_std_notices")
-rust_std_notices(
-    name = "native_agent_rust_std_notices",
-    host_build = "@pulsebeam_rust_host_tools//:BUILD.bazel",
-    version_file = "//:rust-toolchain.toml",
-)
-
-addon_sources = use_repo_rule("//tools/native_addon_licenses:repositories.bzl", "addon_sources")
-addon_sources(
-    name = "native_agent_node_addon_sources",
-    graph = "//tools/native_addon_licenses:graph.py",
-    inventory = "//tools/native_addon_licenses:inventory.py",
-    mpl = "//tools/native_licenses:supplemental/uniffi-MPL-2.0.txt",
-    python = "@python_3_12_16_host//:python",
-)
 
 oci = use_extension("@rules_oci//oci:extensions.bzl", "oci")
 oci.pull(

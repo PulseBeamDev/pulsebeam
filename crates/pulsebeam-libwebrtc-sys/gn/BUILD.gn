@@ -2,7 +2,6 @@ import("//webrtc.gni")
 import("//build/config/rust.gni")
 
 declare_args() {
-  pulsebeam_native = false
   # Native Linux ARM64 uses the matching Cargo-locked cxxbridge from Bazel.
   pulsebeam_bazel_cxxbridge = false
 }
@@ -83,11 +82,6 @@ rtc_static_library("pulsebeam") {
     deps += [ ":cxx_cpp" ]
   } else {
     deps += [ "//build/rust:cxx_cppdeps_lib" ]
-  }
-  if (pulsebeam_native) {
-    defines = [ "PULSEBEAM_WEBRTC_NATIVE_AUDIO=1" ]
-    deps += [ "//modules/desktop_capture" ]
-    configs += [ "//modules/portal:gio" ]
   }
 }
 

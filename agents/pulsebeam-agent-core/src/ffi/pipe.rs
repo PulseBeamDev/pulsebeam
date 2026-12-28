@@ -1,4 +1,5 @@
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Enum))]
 pub enum PipeStatus {
     Pending,
     Available,
@@ -7,7 +8,8 @@ pub enum PipeStatus {
 }
 
 /// Input availability is independent of publication admission and receiver demand.
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct PipeState {
     pub observation_revision: u64,
     pub status: PipeStatus,

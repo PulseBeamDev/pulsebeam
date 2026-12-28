@@ -19,6 +19,7 @@ from proof_receipt import ReceiptError, check_receipt, proof_identity, require
 
 
 SUITE = "//:test"
+INTEROP_SUITE = "//:interop"
 CONFIG = "nativelink"
 NATIVELINK_ENDPOINT = "grpcs://127.0.0.1:50051"
 ZIP_OUTPUT = "test.outputs__outputs.zip"
@@ -352,7 +353,7 @@ SIM_CASES = {
         "tests::tcp_transport::retransmitted_fin_drains_after_receive_backpressure",
     },
     SIM_PACKAGE + "membership_fast": {"membership::membership_discovery_partition_restart_and_stale_replay"},
-    SIM_PACKAGE + "mixed_topics": {"tests::lite::topics::mixed_topic_lifetimes"},
+    SIM_PACKAGE + "mixed_topics": {"tests::native::topics::mixed_topic_lifetimes"},
 }
 BASE_WITNESSES = {
     "//crates/pulsebeam:catalog_watch_contract": ("tlc/rust-owner-replay", (r"catalog_watch_replay\.json",)),
@@ -364,7 +365,7 @@ BASE_WITNESSES = {
     )),
 
     "//crates/pulsebeam-simulator:admission_refinement": ("simulation/tlc", (
-        r"owner-witness\.json", r"model-trace\.json", r"rtc-install-witness\.json", r"lite-install-witness\.json",
+        r"owner-witness\.json", r"model-trace\.json", r"rtc-install-witness\.json", r"native-install-witness\.json",
     )),
     "//apps/meet:bombadil_contract": ("bombadil", (r"lobby\.json", r"inverted\.json", r"missing-premise\.json")),
     "//agents/pulsebeam-agent-web:web_runtime_browser": ("browser", ()),
@@ -376,7 +377,7 @@ MEDIA_STAGE = "media-qualification"
 MEDIA_SUITE = SIM_PACKAGE + "media_qualification_stage"
 MEDIA_LINT = SIM_PACKAGE + "media_qualification"
 REGIONAL_SUITE = SIM_PACKAGE + "regional_contract_histories"
-REGIONAL_CASE = "tests::native_runtime::provisioned::regional::"
+REGIONAL_CASE = "tests::webrtc_runtime::provisioned::regional::"
 CATALOG_OWNER = "//crates/pulsebeam:catalog_watch_contract"
 DIRECTED_REPLAY_OWNER = SIM_PACKAGE + "regional_replay_contract"
 MISSING_CLAIM_OWNER = SIM_PACKAGE + "weighted_fanout_replay"
@@ -394,13 +395,13 @@ class RegionalSimulation:
 
 REGIONAL_SIMULATIONS = {
     SIM_PACKAGE + "regional_latest": RegionalSimulation(
-        "tests::native_runtime::provisioned::fabric_wan_diamond_converges",
+        "tests::webrtc_runtime::provisioned::fabric_wan_diamond_converges",
         ("latest-diamond-recover-withdraw",)),
     SIM_PACKAGE + "regional_reliable": RegionalSimulation(
-        "tests::native_runtime::provisioned::provisioned_wan_ordered_repair_stops_at_relay_cache_miss",
+        "tests::webrtc_runtime::provisioned::provisioned_wan_ordered_repair_stops_at_relay_cache_miss",
         ("reliable-transit-repair",)),
     SIM_PACKAGE + "regional_unreliable": RegionalSimulation(
-        "tests::native_runtime::provisioned::provisioned_wan_delivers_lossy_sdk_fragments",
+        "tests::webrtc_runtime::provisioned::provisioned_wan_delivers_lossy_webrtc_fragments",
         ("unreliable-wan-fragments",)),
     SIM_PACKAGE + "branch_lifetime_replay": RegionalSimulation(
         REGIONAL_CASE + "sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source",
@@ -475,7 +476,7 @@ def same_keys(expected, actual, context):
     require(not missing and not extra, f"{context}: missing {sorted(missing)}; excluded/unexpected {sorted(extra)}")
 
 
-def invocation(events, candidate, invocation_id, workspace):
+def invocation(events, candidate, invocation_id, workspace, suite=SUITE):
     info = {key: one(events[key], key)[payload] for key, payload in SINGLETONS.items()}
     started, finished = info["started"], info["buildFinished"]
     require(started["uuid"] == invocation_id and started["command"] == "test"
@@ -495,7 +496,7 @@ def invocation(events, candidate, invocation_id, workspace):
         require([arg for arg in options if arg.startswith(f"--{name}=")] == [f"--{name}={NATIVELINK_ENDPOINT}"],
                 f"wrong effective {CONFIG} {name}")
     require_unfiltered(options)
-    labels = suite_selection(events, SUITE)
+    labels = suite_selection(events, suite)
     return labels, *invocation_interval(started, finished), fingerprint
 
 
@@ -750,18 +751,40 @@ def test_evidence(label, outputs, workspace, proofs, witnesses, selectors):
             "members": members}
 
 
-def check(path, candidate, invocation_id, workspace, *, proofs=PROOFS, witnesses=None,
+def interop_owner(label):
+    if label.startswith(SIM_PACKAGE):
+        return label not in SIM_REPLAY_TARGETS and label != MEDIA_LINT
+    return label in {
+        CATALOG_OWNER,
+        "//agents/pulsebeam-agent-web:web_runtime_browser",
+        "//crates/pulsebeam:transport_conformance",
+        "//crates/pulsebeam-rtc:controlled_tests",
+        "//crates/pulsebeam-rtc/simulation:interop",
+        "//crates/pulsebeam-cli:loopback_webrtc",
+    }
+
+
+def check(path, candidate, invocation_id, workspace, *, suite=SUITE, proofs=PROOFS, witnesses=None,
           required_checks=REQUIRED_CHECKS):
     require(re.fullmatch(r"[0-9a-f]{40}", candidate) and str(UUID(invocation_id)) == invocation_id,
             "expected a candidate Git SHA and canonical invocation UUID")
     workspace = workspace.resolve()
     events = read_events(path)
-    labels, start, finish, fingerprint = invocation(events, candidate, invocation_id, workspace)
+    labels, start, finish, fingerprint = invocation(events, candidate, invocation_id, workspace, suite)
     media = {}
     if witnesses is None:
         media = media_requirements(workspace)
         witnesses = ci_witnesses(media)
-        required_checks = required_checks | {MEDIA_LINT}
+        required_checks = required_checks | {
+            MEDIA_LINT, "//agents/pulsebeam-agent-native:unit_tests",
+            "//crates/pulsebeam-rtc:controlled_tests", "//crates/pulsebeam-rtc/simulation:interop",
+            "//crates/pulsebeam-cli:loopback_webrtc",
+        }
+        def selected(label):
+            return interop_owner(label) == (suite == INTEROP_SUITE)
+        proofs = {label: claim for label, claim in proofs.items() if selected(label)}
+        witnesses = {label: claim for label, claim in witnesses.items() if selected(label)}
+        required_checks = {label for label in required_checks if selected(label)}
     required = proofs.keys() | witnesses.keys()
     excluded = (required | required_checks) - set(labels)
     require(not excluded, f"excluded required evidence owners: {sorted(excluded)}")
@@ -978,6 +1001,7 @@ def check_media(path, workspace, *, exercise_missing_claim_control=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--suite", choices=("test", "interop"), default="test")
     parser.add_argument("--stage", choices=("ci", REGIONAL_STAGE, MEDIA_STAGE, "native-release", "cost"), default="ci")
     parser.add_argument("--bep", type=Path)
     parser.add_argument("--artifacts", type=Path)
@@ -1014,7 +1038,7 @@ def main():
             scope = args.cost_scope or (Path(scope_file) if scope_file else None)
             report = check_cost(args.artifacts, scope, args.workspace)
         elif args.stage == "ci":
-            report = check(args.bep, args.candidate, args.invocation_id, args.workspace)
+            report = check(args.bep, args.candidate, args.invocation_id, args.workspace, suite="//:" + args.suite)
         else:
             checker = check_regional if args.stage == REGIONAL_STAGE else check_media
             report = checker(args.bep, args.workspace,

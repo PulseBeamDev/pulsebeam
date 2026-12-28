@@ -1,4 +1,4 @@
-load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_test", "rustfmt_test")
 
 package(default_visibility = ["//visibility:public"])
 exports_files(["Cargo.toml"])
@@ -58,4 +58,27 @@ rust_test(
     ],
 )
 
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-rtc-simulation", ":h264_fixture", ":packet_bridge", ":scream_differential", ":interop"])
+rust_clippy_test(name = "clippy", targets = [":webrtc_peer", ":pulsebeam-rtc-simulation", ":h264_fixture", ":packet_bridge", ":scream_differential", ":interop"])
+
+rustfmt_test(name = "peer_format", targets = [":webrtc_peer"])
+
+rust_library(
+    name = "webrtc_peer",
+    testonly = True,
+    crate_root = "peer/lib.rs",
+    srcs = glob(["peer/**/*.rs"]),
+    edition = "2024",
+    aliases = {"//agents/pulsebeam-agent-core:pulsebeam-agent-core": "agent_core"},
+    deps = [
+        "//agents/pulsebeam-agent-core:pulsebeam-agent-core",
+        "//crates/pulsebeam-libwebrtc-sys:pulsebeam-webrtc-sys",
+        "@crates//:http", "@crates//:reqwest", "@crates//:thiserror", "@crates//:tokio", "@crates//:tracing",
+    ],
+    visibility = [
+        "//crates/pulsebeam:__pkg__",
+        "//crates/pulsebeam-cli:__pkg__",
+        "//agents/pulsebeam-agent-web:__pkg__",
+        "//crates/pulsebeam-simulator:__pkg__",
+        "//release:__pkg__",
+    ],
+)

@@ -134,7 +134,7 @@ pub mod state {
 pub mod catalog;
 pub mod data_endpoint;
 #[cfg(feature = "json")]
-pub mod native_lite;
+pub mod native;
 pub mod prelude {
     pub use prost::Message;
 }

@@ -5,7 +5,7 @@ use crate::ffi::{
 };
 use crate::tests::{
     control::{Control, connected},
-    native_connection::{self, receive_control_packet},
+    webrtc_connection::{self, receive_control_packet},
 };
 use crate::{DataDelivery, ResourceCommand, ResourceResult, TrackSelector, TrackSpec};
 use pulsebeam_proto::state::{
@@ -90,7 +90,7 @@ fn rejected_data_publication_update_retains_admitted_execution() {
         &mut agent,
         &request,
         1,
-        track("p1", native_connection::SOURCE),
+        track("p1", webrtc_connection::SOURCE),
     );
     let resource = Resource::Publication {
         kind: state::TrackKind::Data,
@@ -291,7 +291,7 @@ fn closing_live_catalog_preserves_independently_owned_subscription() {
     let watch = agent
         .catalog_watch(room.into(), Default::default())
         .unwrap();
-    let requests = native_connection::catalog_requests(&mut agent, generation, catalog);
+    let requests = webrtc_connection::catalog_requests(&mut agent, generation, catalog);
     let [request] = requests.as_slice() else {
         panic!("one catalog request, got {requests:?}");
     };
@@ -308,7 +308,7 @@ fn closing_live_catalog_preserves_independently_owned_subscription() {
         assert_eq!(std::fs::read(path).unwrap(), open);
         replay_catalog_watch(&mut agent, generation, catalog, watch, dir)
     } else {
-        native_connection::catalog_page(&mut agent, generation, catalog, request)
+        webrtc_connection::catalog_page(&mut agent, generation, catalog, request)
     };
     assert_eq!(
         agent.catalog_watch_state(watch).unwrap().status,
@@ -323,7 +323,7 @@ fn closing_live_catalog_preserves_independently_owned_subscription() {
         agent.catalog_watch_state(watch).is_none(),
         "late page reopened a released watch"
     );
-    assert!(native_connection::catalog_requests(&mut agent, generation, catalog).is_empty());
+    assert!(webrtc_connection::catalog_requests(&mut agent, generation, catalog).is_empty());
     assert_eq!(agent.data_subscription_state(owner).unwrap(), before);
     assert_eq!(agent.snapshot().topics, topics);
     assert_eq!(agent.snapshot().generation, Some(generation));
@@ -366,7 +366,7 @@ fn replay_catalog_watch(
             "init" | "initial_page_1" | "publish_first" | "lose_wake" | "coalesce_wake"
             | "query_page_1" => {}
             "periodic_requery" => {
-                assert!(native_connection::catalog_requests(agent, generation, channel).is_empty());
+                assert!(webrtc_connection::catalog_requests(agent, generation, channel).is_empty());
                 let (timer, deadline) = agent.data_expiry.expect("periodic catalog recheck");
                 assert_eq!(
                     deadline - agent.data_now,
@@ -375,7 +375,7 @@ fn replay_catalog_watch(
                 agent
                     .handle(HostEvent::Timer(crate::TimerEvent::Fired { timer }))
                     .unwrap();
-                let requests = native_connection::catalog_requests(agent, generation, channel);
+                let requests = webrtc_connection::catalog_requests(agent, generation, channel);
                 let [request] = requests.as_slice() else {
                     panic!("one periodic reread")
                 };
@@ -468,7 +468,7 @@ fn failed_data_binding_does_not_reject_the_logical_admission() {
             participant_id: "alice".into(),
             track_id: "events".into(),
         });
-        assert!(!super::super::native::logical_payload_ready(
+        assert!(!super::super::webrtc::logical_payload_ready(
             active, &resource
         ));
         control.install(

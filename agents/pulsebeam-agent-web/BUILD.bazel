@@ -104,8 +104,8 @@ rust_shared_library(
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
-    aliases = aliases() | {"//agents/pulsebeam-agent-core:pulsebeam-agent-core": "agent_core"},
-    deps = all_crate_deps(normal = True) + ["//agents/pulsebeam-agent-core:pulsebeam-agent-core"],
+    aliases = aliases() | {"//agents/pulsebeam-agent-core:pulsebeam-agent-core-bindings": "agent_core"},
+    deps = all_crate_deps(normal = True) + ["//agents/pulsebeam-agent-core:pulsebeam-agent-core-bindings"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
 )
 
@@ -119,8 +119,8 @@ rust_library(
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
-    aliases = aliases() | {"//agents/pulsebeam-agent-core:pulsebeam-agent-core": "agent_core"},
-    deps = all_crate_deps(normal = True) + ["//agents/pulsebeam-agent-core:pulsebeam-agent-core"],
+    aliases = aliases() | {"//agents/pulsebeam-agent-core:pulsebeam-agent-core-bindings": "agent_core"},
+    deps = all_crate_deps(normal = True) + ["//agents/pulsebeam-agent-core:pulsebeam-agent-core-bindings"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
 )
 
@@ -162,7 +162,7 @@ rust_shared_library(
     # Pinned UBRN emits Rust 2021 extern blocks; do not patch generated output.
     edition = "2021",
     tags = ["no_clippy"],  # Generated UBRN Rust is compiler-only.
-    deps = [":uniffi_library", "//agents/pulsebeam-agent-core:pulsebeam-agent-core", "@wasm_crates//:uniffi-runtime-javascript", "@wasm_crates//:wasm-bindgen"],
+    deps = [":uniffi_library", "//agents/pulsebeam-agent-core:pulsebeam-agent-core-bindings", "@wasm_crates//:uniffi-runtime-javascript", "@wasm_crates//:wasm-bindgen"],
 )
 
 rust_wasm_bindgen(
@@ -277,10 +277,11 @@ browser_test(
     name = "web_runtime_browser",
     source = "tests/browser.rs",
     host_crates = ["openh264", "opus"],
+    interop = True,
     features = ["browser-tests"],
     contracts = glob(["tests/contracts/*.js"]),
     # Firefox resolves its runtime beside the launcher in remote runfiles.
-    assets = ["@browser_firefox//:executable", "@browser_firefox//:files", "@browser_geckodriver//:executable", ":browser_assets", ":test_utc_policy", "//agents/react:known_native_receiver", "//agents/react:generated_native_receiver", "//crates/pulsebeam-cli:native_foreign_smoke", "//agents/pulsebeam-agent-native:python_wheel"],
+    assets = ["@browser_firefox//:executable", "@browser_firefox//:files", "@browser_geckodriver//:executable", ":browser_assets", ":test_utc_policy", "//agents/react:known_native_receiver", "//agents/react:generated_native_receiver"],
     env = {
         "PULSEBEAM_WEB_FIXTURE_ROOT": "$(rootpath :browser_assets)",
         "PULSEBEAM_TEST_UTC_POLICY": "$(rootpath :test_utc_policy)",
@@ -288,8 +289,6 @@ browser_test(
         "PULSEBEAM_GECKODRIVER_BINARY": "$(rootpath @browser_geckodriver//:executable)",
         "PULSEBEAM_REACT_FIXTURE_ROOT": "$(rootpath //agents/react:known_native_receiver)",
         "PULSEBEAM_GENERATED_REACT_FIXTURE_ROOT": "$(rootpath //agents/react:generated_native_receiver)",
-        "PULSEBEAM_FOREIGN_SMOKE": "$(rootpath //crates/pulsebeam-cli:native_foreign_smoke)",
-        "PULSEBEAM_NATIVE_WHEEL": "$(rootpath //agents/pulsebeam-agent-native:python_wheel)",
     },
     live = True,
 )
@@ -349,14 +348,17 @@ tsls.typescript_language_server_binary(name = "lsp", args = ["--stdio"], data = 
 prettier.prettier_binary(name = "prettier")
 alias(name = "fix", actual = "//tools:fix")
 
-rustfmt_test(name = "format", targets = [":pulsebeam-agent-web", ":web_runtime_browser"])
+rustfmt_test(name = "format", targets = [":pulsebeam-agent-web", ":meet_product_browser"])
 rust_clippy_test(
     name = "host_clippy",
-    targets = [":pulsebeam-agent-web", ":unit_tests", ":uniffi_metadata", ":uniffi_library", ":web_runtime_browser", ":meet_product_browser"],
+    targets = [":pulsebeam-agent-web", ":unit_tests", ":uniffi_metadata", ":uniffi_library", ":meet_product_browser"],
 )
 rust_clippy_test(
     name = "wasm_clippy",
     platform = "@rules_rust//rust/platform:wasm32",
-    targets = [":uniffi_library", "//agents/pulsebeam-agent-core:pulsebeam-agent-core"],
+    targets = [":uniffi_library", "//agents/pulsebeam-agent-core:pulsebeam-agent-core-bindings"],
 )
 test_suite(name = "clippy", tests = [":host_clippy", ":wasm_clippy"])
+
+rustfmt_test(name = "interop_format", targets = [":web_runtime_browser"])
+rust_clippy_test(name = "interop_clippy", targets = [":web_runtime_browser"])

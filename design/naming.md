@@ -21,7 +21,7 @@ and treat the returned Location as opaque. State uses SDP for transport and
 declarations for media. Installed MID and channel ownership, not the bootstrap
 protocol, govern dispatch. Expiry fences negotiated ingress too.
 
-Route Native and Lite creation retries and Location to the original node.
+Route WebRTC and Native creation retries and Location to the original node.
 Reuse the UUID, token and body after uncertain completion. A pending retry
 cannot install twice; a retained success replays without extending authority
 or displacing a successor. Renewal requires the current authorization ETag.

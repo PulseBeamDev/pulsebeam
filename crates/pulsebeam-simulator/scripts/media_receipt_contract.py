@@ -34,7 +34,7 @@ def check_case(runner, runtime, output, name, predicate, grade, fault, sample_mi
     assert claim == {
         "predicate": predicate, "grade": grade, "fault": fault, "sample_min_frames": sample_min_frames,
         "direction": "publish_to_subscribe", "path": "single_node",
-        "source_endpoint": "native_rtc", "receiver_endpoint": "native_rtc",
+        "source_endpoint": "libwebrtc", "receiver_endpoint": "libwebrtc",
         "source_slot": 1, "receiver_slot": 2,
         "source_generation": claim["source_generation"], "receiver_generation": claim["receiver_generation"],
     }, claim

@@ -1,5 +1,5 @@
 use pulsebeam_rtc_simulation::{
-    NativeH264FixtureEncoding, SimulationWorld, stock_h264_fixture,
+    WebRtcH264FixtureEncoding, SimulationWorld, stock_h264_fixture,
     stock_h264_fixture_for_encoding, stock_h264_solid_fixture,
 };
 use std::collections::BTreeSet;
@@ -27,7 +27,7 @@ fn stock_h264_reports_genuine_three_temporal_layer_access_units() {
     );
     assert_ne!(solid[0].data, solid[1].data);
     for (width, height, bitrate_kbps) in [(320, 180, 100), (640, 360, 400), (1280, 720, 1_000)] {
-        let encoding = NativeH264FixtureEncoding {
+        let encoding = WebRtcH264FixtureEncoding {
             width,
             height,
             bitrate_kbps,
@@ -88,7 +88,7 @@ fn stock_h264_reports_genuine_three_temporal_layer_access_units() {
         assert!(
             stock_h264_fixture_for_encoding(
                 &world,
-                NativeH264FixtureEncoding {
+                WebRtcH264FixtureEncoding {
                     width,
                     height,
                     bitrate_kbps

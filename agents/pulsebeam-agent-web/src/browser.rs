@@ -1378,9 +1378,9 @@ impl RuntimeInner {
                 BrowserHost::new(self).publication_input_state(&control.state());
             }
             Effect::MediaObservation(control) => self.observation_control(control),
-            Effect::Lite(_) => self
+            Effect::Native(_) => self
                 .logger
-                .warn(LOG_TARGET, "browser host received a Lite effect"),
+                .warn(LOG_TARGET, "browser host received a Native effect"),
         }
     }
 

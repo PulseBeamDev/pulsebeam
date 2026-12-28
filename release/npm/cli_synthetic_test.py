@@ -38,7 +38,7 @@ class CliContract(unittest.TestCase):
         for platform in cli_package.PLATFORMS.values():
             binary.write_bytes(platform.encode())
             out = self.root / platform / "cli-artifacts"
-            cli_package.pack(base, platform, binary, doc, doc, out, doc)
+            cli_package.pack(base, platform, binary, doc, doc, out)
             wrappers.append(out / "cli.tgz")
             native.append(out / f"cli-{platform}.tgz")
         self.assertTrue(all(path.read_bytes() == wrappers[0].read_bytes() for path in wrappers))

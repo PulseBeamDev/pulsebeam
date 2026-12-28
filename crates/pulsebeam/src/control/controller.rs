@@ -280,7 +280,7 @@ pub(super) struct OwnedRtcCreate {
 
 pub(super) enum OwnedBootstrap {
     Web(pulsebeam_rtc::ValidatedOffer),
-    Lite(Box<pulsebeam_proto::native_lite::Create>),
+    Native(Box<pulsebeam_proto::native::Create>),
 }
 
 struct OwnedCreateCommand {
@@ -462,9 +462,9 @@ enum StagedAnswer {
     Web {
         capabilities: pulsebeam_proto::state::RtpCapabilities,
         answer: String,
-        resources: Box<pulsebeam_proto::native_lite::WebResourceBootstrap>,
+        resources: Box<pulsebeam_proto::native::WebResourceBootstrap>,
     },
-    Lite(Box<pulsebeam_proto::native_lite::Bootstrap>),
+    Native(Box<pulsebeam_proto::native::Bootstrap>),
 }
 
 struct OwnedMaterialization {
@@ -522,7 +522,7 @@ impl PendingMaterialization {
                 answer,
                 resources,
             ),
-            StagedAnswer::Lite(bootstrap) => {
+            StagedAnswer::Native(bootstrap) => {
                 creation::Image::encode(base_path, authority, self.connection_id(), 0, bootstrap)
             }
             StagedAnswer::Whip(_) | StagedAnswer::Whep(_) => {
@@ -1168,7 +1168,7 @@ impl ControllerActor {
         }
         let mut pending = match bootstrap {
             OwnedBootstrap::Web(offer) => self.begin_web_participant(state, offer),
-            OwnedBootstrap::Lite(request) => self.begin_lite_participant(state, *request),
+            OwnedBootstrap::Native(request) => self.begin_native_participant(state, *request),
         }?;
         pending.claim = claim;
         let image = match pending.creation_response(&base_path) {
@@ -2501,10 +2501,10 @@ impl ControllerActor {
         })
     }
 
-    fn begin_lite_participant(
+    fn begin_native_participant(
         &mut self,
         state: ParticipantState,
-        request: pulsebeam_proto::native_lite::Create,
+        request: pulsebeam_proto::native::Create,
     ) -> Result<PendingMaterialization, ControllerError> {
         let lease = &state.authorization;
         let room = lease
@@ -2517,14 +2517,14 @@ impl ControllerActor {
         lease
             .native_expiry()
             .map_err(|_| ControllerError::AuthorizationRejected)?;
-        let (profiles, capabilities) = super::rtp::lite::select(&request.capabilities)
+        let (profiles, capabilities) = super::rtp::native::select(&request.capabilities)
             .map_err(|_| NegotiatorError::InvalidResources)?;
         self.stage_rtc(state, Default::default(), |actor, state, _, creds, at| {
             let (rtc, association, control, resources) =
                 actor
                     .negotiator
-                    .answer_lite(request.association, creds, at, capabilities)?;
-            let answer = pulsebeam_proto::native_lite::Bootstrap {
+                    .answer_native(request.association, creds, at, capabilities)?;
+            let answer = pulsebeam_proto::native::Bootstrap {
                 room_id: room.as_str().to_owned(),
                 participant_id: state.participant_id().as_str().to_owned(),
                 connection_id: state.connection_id.to_string(),
@@ -2535,7 +2535,7 @@ impl ControllerActor {
             answer
                 .validate()
                 .map_err(|_| NegotiatorError::InvalidResources)?;
-            Ok((rtc, StagedAnswer::Lite(Box::new(answer)), resources))
+            Ok((rtc, StagedAnswer::Native(Box::new(answer)), resources))
         })
     }
 
@@ -2586,7 +2586,7 @@ impl ControllerActor {
                         .map(|applied| (capabilities.clone(), applied)),
                 ),
             ),
-            StagedAnswer::Lite(bootstrap) => (
+            StagedAnswer::Native(bootstrap) => (
                 SignalingProtocol::State,
                 Some(
                     bootstrap
@@ -2594,11 +2594,11 @@ impl ControllerActor {
                         .resource_generation()
                         .ok_or(super::native::OutputError::InvalidObservation)
                         .and_then(|generation| {
-                            DatagramResources::lite(generation, &bootstrap.profiles)
+                            DatagramResources::native(generation, &bootstrap.profiles)
                         })
                         .map(|applied| {
                             (
-                                super::rtp::lite::media_capabilities(&bootstrap.profiles),
+                                super::rtp::native::media_capabilities(&bootstrap.profiles),
                                 applied,
                             )
                         }),
@@ -2803,7 +2803,7 @@ impl ControllerActor {
             StagedAnswer::Whip(answer)
             | StagedAnswer::Whep(answer)
             | StagedAnswer::Web { answer, .. } => answer,
-            StagedAnswer::Lite(_) => String::new(),
+            StagedAnswer::Native(_) => String::new(),
         })
     }
 
@@ -3369,7 +3369,7 @@ mod replacement_tests {
     const RECEIVER: u64 = pulsebeam_proto::state::datagram::WEB_RESOURCE_KEY_BIT + 1;
 
     fn receiver_resources() -> DatagramResources {
-        use pulsebeam_proto::native_lite::{Direction, ExtensionForm, ResourceCarrier, RtpProfile};
+        use pulsebeam_proto::native::{Direction, ExtensionForm, ResourceCarrier, RtpProfile};
         let (parameters, _) = crate::control::native::fixture::audio_receiver_parameters();
         let profile = RtpProfile::from_applied_media(
             1,
@@ -4839,7 +4839,7 @@ mod replacement_tests {
                 authorization: next_lease.clone(),
             },
             bootstrap: OwnedBootstrap::Web(
-                Negotiator::parse_native_web_offer(offer.to_owned()).unwrap(),
+                Negotiator::parse_webrtc_offer(offer.to_owned()).unwrap(),
             ),
         };
         let one = uuid::Uuid::from_u128(2);
@@ -6622,9 +6622,7 @@ mod replacement_tests {
                 connection_id: candidate,
                 authorization: lease.clone(),
             },
-            bootstrap: OwnedBootstrap::Web(
-                Negotiator::parse_native_web_offer(offer.clone()).unwrap(),
-            ),
+            bootstrap: OwnedBootstrap::Web(Negotiator::parse_webrtc_offer(offer.clone()).unwrap()),
         };
         let attempt = |key, body: &[u8]| OwnershipAttempt {
             key,
@@ -7895,9 +7893,7 @@ mod replacement_tests {
                     participant,
                 ),
             },
-            bootstrap: OwnedBootstrap::Web(
-                Negotiator::parse_native_web_offer(offer.clone()).unwrap(),
-            ),
+            bootstrap: OwnedBootstrap::Web(Negotiator::parse_webrtc_offer(offer.clone()).unwrap()),
         };
         let admit = |successor: &mut ControllerActor, key| {
             successor.begin_owned_create(

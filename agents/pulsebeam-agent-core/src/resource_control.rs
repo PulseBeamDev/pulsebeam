@@ -1,4 +1,4 @@
-//! Resource and catalog control shared by Lite and WebRTC, independent of RTP and I/O.
+//! Resource and catalog control shared by Native and WebRTC, independent of RTP and I/O.
 //!
 //! The host binds a ready, authenticated control carrier, gives it a monotonically
 //! increasing generation, and supplies monotonic times on one clock. Offer each
@@ -18,9 +18,9 @@ use std::{collections::BTreeMap, fmt, num::NonZeroU64, time::Duration};
 use catalog::Query;
 pub use catalog::{CatalogProblem, CatalogSnapshot, CatalogView};
 pub use pulsebeam_core::disclosure::CatalogDisclosure;
-use pulsebeam_proto::native_lite::Direction;
+use pulsebeam_proto::native::Direction;
 use pulsebeam_proto::state::{
-    self as wire, ControlIntent, ControlOwnershipRequest, ControlResult, LiteRtpInstance,
+    self as wire, ControlIntent, ControlOwnershipRequest, ControlResult, NativeRtpInstance,
     ResourceRefusal, ResourceRequest, SuccessorReceipt, control_intent::Action,
     control_result::Outcome, datagram, resource_request::Attachment,
     validation::is_application_name,
@@ -29,7 +29,7 @@ use read::Walk;
 
 /// Simultaneously active, reserved, or retiring resource lifetimes.
 pub const MAX_RESOURCES: usize = 128;
-/// Match the edge's concurrent Lite query slots.
+/// Match the edge's concurrent Native query slots.
 pub const MAX_QUERIES: usize = 8;
 
 pub(crate) const FAST_RETRY: [Duration; 3] = [
@@ -43,21 +43,21 @@ const RESOURCE_RECHECK: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Error {
-    #[error("wrong Lite control generation")]
+    #[error("wrong Native control generation")]
     Generation,
-    #[error("multiple wanted values for the same Lite resource")]
+    #[error("multiple wanted values for the same Native resource")]
     DuplicateTarget,
-    #[error("no Lite control payload budget")]
+    #[error("no Native control payload budget")]
     Budget,
-    #[error("Lite control capacity exhausted")]
+    #[error("Native control capacity exhausted")]
     Capacity,
-    #[error("unknown Lite resource lifetime")]
+    #[error("unknown Native resource lifetime")]
     UnknownResource,
-    #[error("stale or changed Lite resource revision")]
+    #[error("stale or changed Native resource revision")]
     Revision,
-    #[error("Lite resource is retiring")]
+    #[error("Native resource is retiring")]
     Retiring,
-    #[error("a new Lite binding needs a cold RTP instance")]
+    #[error("a new Native binding needs a cold RTP instance")]
     ColdInstanceRequired,
     #[error("use retire_resource for terminal retirement")]
     Retirement,
@@ -84,7 +84,7 @@ pub enum Update {
         room: String,
         problem: Option<CatalogProblem>,
     },
-    /// A literal subscription was resolved or withdrawn. Reconcile Lite bindings.
+    /// A literal subscription was resolved or withdrawn. Reconcile Native bindings.
     Source,
     Ownership(Option<SuccessorProof>),
     Session {
@@ -329,7 +329,7 @@ impl ResourceControl {
         &mut self,
         generation: u64,
         intent: ControlIntent,
-        instance: Option<LiteRtpInstance>,
+        instance: Option<NativeRtpInstance>,
         now: Duration,
     ) -> Result<(), Error> {
         if instance.is_none()
@@ -341,7 +341,7 @@ impl ResourceControl {
         {
             return Err(Error::ColdInstanceRequired);
         }
-        self.submit_shared(generation, intent, instance.map(Attachment::Lite), now)
+        self.submit_shared(generation, intent, instance.map(Attachment::Native), now)
     }
 
     pub(crate) fn submit_shared(

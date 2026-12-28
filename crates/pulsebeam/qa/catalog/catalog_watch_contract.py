@@ -17,7 +17,7 @@ from proof_receipt import proof_identity, require, write_receipt
 SERVER_REPLAY = WATCH + "empty_catalog_recovers_a_lost_first_publisher_wake"
 SERVER_CONTROLS = (
     WATCH + "catalog_query_capacity_refuses_only_excess_work",
-    WATCH + "lite::lite_catalog_retries_and_paginates_one_coherent_cut",
+    WATCH + "native::native_catalog_retries_and_paginates_one_coherent_cut",
 )
 AGENT_REPLAY = "agent::subscription::tests::closing_live_catalog_preserves_independently_owned_subscription"
 AGENT_CONTROLS = (

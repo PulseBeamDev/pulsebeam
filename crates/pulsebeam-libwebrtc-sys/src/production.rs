@@ -12,8 +12,6 @@ use std::{
     task::{Context, Poll},
 };
 
-#[cfg(feature = "native")]
-mod capture;
 mod retirement;
 mod runtime;
 use retirement::SessionRetirement;
@@ -146,8 +144,6 @@ enum Source {
     RawVideo(crate::VideoSource),
     Opus(EncodedAudioSource),
     Video(EncodedVideoSource),
-    #[cfg(feature = "native")]
-    Capture(capture::Capture, crate::VideoSource),
 }
 impl Source {
     fn audio_source(&self) -> Result<&crate::AudioSource, PeerError> {
@@ -167,8 +163,6 @@ impl Source {
                 .close()
                 .map_err(|e| error(PeerErrorKind::Internal, &e.to_string())),
             Self::Video(source) => source.close().map_err(codec_error),
-            #[cfg(feature = "native")]
-            Self::Capture(device, source) => device.stop(source),
         }
     }
     fn video_track(
@@ -179,8 +173,6 @@ impl Source {
         match self {
             Self::RawVideo(source) => factory.create_video_track(id, source),
             Self::Video(source) => source.create_track(factory, id),
-            #[cfg(feature = "native")]
-            Self::Capture(_, source) => factory.create_video_track(id, source),
             _ => Err(missing()),
         }
     }
@@ -362,14 +354,6 @@ impl<R: SessionRuntime> SessionBuilder<R> {
         self
     }
 
-    /// Explicitly select the native artifact's recording/playout device module.
-    /// This can fail on hosts without a usable sound service. It does not opt
-    /// into microphone capture; publish_microphone is a separate operation.
-    #[cfg(feature = "native")]
-    pub fn native_audio(mut self, layer: crate::AudioDeviceLayer) -> Self {
-        self.factory.audio_layer = layer;
-        self
-    }
     pub fn environment(mut self, environment: crate::EnvironmentBuilder) -> Self {
         self.environment = environment;
         self
@@ -993,29 +977,6 @@ impl<R: SessionRuntime> Session<R> {
         self.create_video_source_with_profile(input.default_profile())
     }
 
-    #[cfg(feature = "native")]
-    pub fn audio_devices(&mut self, recording: bool) -> Result<Vec<crate::AudioDevice>, PeerError> {
-        self.check_open()?;
-        self.factory.audio_devices(recording)
-    }
-    #[cfg(feature = "native")]
-    pub fn select_audio_device(&mut self, recording: bool, index: u16) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.factory.select_audio_device(recording, index)
-    }
-
-    #[cfg(feature = "native")]
-    pub fn set_native_audio_enabled(
-        &mut self,
-        peer: SessionPeerId,
-        recording: bool,
-        enabled: bool,
-    ) -> Result<(), PeerError> {
-        self.check_open()?;
-        self.peer(peer)?
-            .set_native_audio_enabled(recording, enabled)
-    }
-
     pub fn create_pcm_source(&mut self) -> Result<SessionSourceId, PeerError> {
         self.check_open()?;
         let id = SessionSourceId(next_id()?);
@@ -1225,27 +1186,6 @@ impl<R: SessionRuntime> Session<R> {
             return Err(missing());
         };
         let track = self.factory.create_audio_track(track_id, source)?;
-        let value = target.add_audio_transceiver(&track, direction)?;
-        self.bind_track(
-            peer,
-            value,
-            crate::video::LocalTrack::Audio { _track: track },
-        )
-    }
-
-    #[cfg(feature = "native")]
-    pub fn publish_microphone(
-        &mut self,
-        peer: SessionPeerId,
-        track_id: &str,
-        direction: RtpTransceiverDirection,
-    ) -> Result<SessionTransceiverId, PeerError> {
-        self.check_open()?;
-        let target = self.peer(peer)?;
-        if target.inner.closed.get() {
-            return Err(error(PeerErrorKind::Closed, "peer is closed"));
-        }
-        let track = self.factory.create_microphone_track(track_id)?;
         let value = target.add_audio_transceiver(&track, direction)?;
         self.bind_track(
             peer,

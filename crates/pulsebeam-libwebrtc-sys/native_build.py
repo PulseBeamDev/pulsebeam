@@ -301,7 +301,7 @@ def main():
     parser.add_argument("--host-config", type=Path)
     parser.add_argument("--target-os", choices=("linux", "mac"), default="linux")
     parser.add_argument("--target-cpu", choices=("x64", "arm64"), default="x64")
-    for name in ("bridge", "overlay", "host-bin", "build", "flavor", "owned-cargo-manifest"):
+    for name in ("bridge", "overlay", "host-bin", "build", "owned-cargo-manifest"):
         parser.add_argument("--" + name, required=True)
     for name in ("pulsebeam", "webrtc", "runtime", "notices", "license-manifest", "capture-source", "capture-output"):
         parser.add_argument("--" + name)
@@ -391,7 +391,6 @@ def build(args, lock_fd=None):
             stage_file(root, "build/config/siso/pulsebeam.star", siso_star.encode())
             stage_file(root, "pulsebeam/remote.sh", (overlay / "remote.sh.in").read_bytes().replace(b"@PULSEBEAM_HOST_TOOLS@", os.fsencode(host)))
             (package / "remote.sh").chmod(0o755)
-        native = args.flavor == "native"
         config = (overlay / "args.gn").read_text()
         clang = root / "third_party/llvm-build/Release+Asserts"
         if linux and not linux_x64:
@@ -414,13 +413,7 @@ def build(args, lock_fd=None):
                 config += "libyuv_use_sme = false\n"
         else:
             config += 'mac_deployment_target = "13.0"\n'
-        if not args.capture_source:
-            config += f"\npulsebeam_native = {str(native).lower()}\n"
-        config += f"rtc_include_internal_audio_device = {str(native).lower()}\n"
-        config += f"rtc_use_x11 = {str(native).lower()}\n"
-        config += f"rtc_use_pipewire = {str(native).lower()}\n"
-        if native:
-            config += "rtc_link_pipewire = false\nrtc_include_pulse_audio = true\n"
+        config += "rtc_include_internal_audio_device = false\nrtc_use_x11 = false\nrtc_use_pipewire = false\n"
         if args.asan:
             config += "is_asan = true\ndcheck_always_on = true\n"
         if linux:

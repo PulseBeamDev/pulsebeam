@@ -1,7 +1,7 @@
 use super::common::{LocalNodeSim, Participant, Room, Step};
-use pulsebeam_agent_native::agent_core::DataDelivery;
 use pulsebeam_testdata::QualityVideoSource;
 use std::time::Duration;
+use webrtc_peer::agent_core::DataDelivery;
 
 #[test]
 fn crashed_publications_retire_from_every_public_catalog() {
@@ -72,7 +72,7 @@ fn crashed_publications_retire_from_every_public_catalog() {
                 participant,
                 expected: &["publisher"],
             },
-            Step::CheckNativeAudioDecoded {
+            Step::CheckWebRtcAudioDecoded {
                 description: "Actual native PCM and SDK decode progress, without per-block source attribution",
                 participant,
                 min_samples: 4_800,
@@ -111,7 +111,7 @@ fn crashed_publications_retire_from_every_public_catalog() {
                 participant,
                 expected: &[],
             },
-            Step::CheckNativeAudioSilent {
+            Step::CheckWebRtcAudioSilent {
                 description: "No native ingress or nontrivial PCM for an excluded listener",
                 participant,
             },

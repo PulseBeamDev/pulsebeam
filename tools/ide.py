@@ -38,7 +38,7 @@ def copy(source, destination):
 def main():
     parser = argparse.ArgumentParser()
     for name in ("pnpm", "web", "react", "bindings", "rust-lib", "web-module", "core-module",
-                 "entrypoint", "next", "native"):
+                 "entrypoint", "next"):
         parser.add_argument("--" + name, required=True)
     args = parser.parse_args()
     # Preserve runfiles symlinks so child tool launchers can locate their runtime.
@@ -53,7 +53,6 @@ def main():
         copy(inputs[key], web / "generated/wasm/src" / name)
     copy(inputs["entrypoint"], web / "generated/index.web.ts")
     copy(inputs["next"], root / "apps/meet/.next")
-    copy(inputs["native"], root / "target/uniffi/native")
     for package in ("agents/pulsebeam-agent-web", "agents/react", "agents/react/tests/consumer", "apps/meet", "docs"):
         subprocess.run([str(inputs["pnpm"]), "install", "--frozen-lockfile", "--ignore-scripts"],
                        cwd=root / package, check=True,

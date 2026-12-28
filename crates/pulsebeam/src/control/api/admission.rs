@@ -11,8 +11,8 @@ use pulsebeam_queue::TrySendError;
 
 use super::{
     ApiError, AppState, MAX_NATIVE_BODY_BYTES, ProblemResponse, authenticate_bearer, bearer_token,
-    creation, ensure_json_content_type, native_message, native_participant_state,
-    parse_native_request,
+    creation, ensure_json_content_type, native_participant_state, parse_webrtc_request,
+    webrtc_message,
 };
 use crate::control::controller;
 
@@ -36,7 +36,7 @@ fn enqueue(state: &AppState, command: controller::AdmissionCommand) -> Result<()
 
 pub(super) enum RtcBootstrapKind {
     WebRtc,
-    Lite,
+    Native,
 }
 
 pub(super) async fn create(
@@ -54,7 +54,7 @@ pub(super) async fn create(
         .map_err(|_| ApiError::PayloadTooLarge)?;
     let (message, successor_receipt) = match kind {
         RtcBootstrapKind::WebRtc => {
-            let request = parse_native_request(&body)?;
+            let request = parse_webrtc_request(&body)?;
             let room = request
                 .room
                 .as_deref()
@@ -64,14 +64,12 @@ pub(super) async fn create(
             let authorization = principal
                 .authorize_presence(room)
                 .map_err(|_| controller::ControllerError::AuthorizationRejected)?;
-            let message = native_message(&authorization, request.offer, SystemTime::now())?;
+            let message = webrtc_message(&authorization, request.offer, SystemTime::now())?;
             (message, request.successor_receipt)
         }
-        RtcBootstrapKind::Lite => {
-            let mut request: pulsebeam_proto::native_lite::Create = serde_json::from_slice(&body)
-                .map_err(|_| {
-                ApiError::BadRequest("invalid Native Lite JSON request".to_owned())
-            })?;
+        RtcBootstrapKind::Native => {
+            let mut request: pulsebeam_proto::native::Create = serde_json::from_slice(&body)
+                .map_err(|_| ApiError::BadRequest("invalid Native JSON request".to_owned()))?;
             request
                 .validate()
                 .map_err(|err| ApiError::BadRequest(err.to_string()))?;
@@ -85,7 +83,7 @@ pub(super) async fn create(
             (
                 controller::OwnedRtcCreate {
                     state,
-                    bootstrap: controller::OwnedBootstrap::Lite(Box::new(request)),
+                    bootstrap: controller::OwnedBootstrap::Native(Box::new(request)),
                 },
                 successor_receipt,
             )

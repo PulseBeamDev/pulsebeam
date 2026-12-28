@@ -1,17 +1,17 @@
 use std::{cell::RefCell, fs, io, path::Path, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
-use pulsebeam_agent_native::agent_core::{
+use serde_json::{Value, json};
+use tokio::{sync::mpsc, task::JoinSet, time::Instant};
+use webrtc_peer::agent_core::{
     AgentConfig, ConnectionState, LogLevel, VideoObservation,
     ffi::{VideoCodec, VideoPublishOptions},
 };
-use pulsebeam_agent_native::{
+use webrtc_peer::{
     Agent, AsyncHttpClient, Config, DecodedVideoObserver, Host, HttpRequest, HttpResult, I420Frame,
-    InputFrame, MediaStreamUpdate, NativeStatistics, OutputFrame, ReceiveMode, RemoteMedia,
-    Subscription,
+    InputFrame, MediaStreamUpdate, OutputFrame, ReceiveMode, RemoteMedia, Subscription,
+    WebRtcStatistics,
 };
-use serde_json::{Value, json};
-use tokio::{sync::mpsc, task::JoinSet, time::Instant};
 
 const ROOM: &str = "release-roster";
 const CAMERA: &str = "camera";
@@ -182,7 +182,7 @@ impl AsyncHttpClient for ProfileHttp {
             let mut response = AsyncHttpClient::execute(&self.client, request).await?;
             if offer && response.status().is_success() {
                 let mut body: Value = serde_json::from_slice(response.body())?;
-                let answer = body["answer"].as_str().context("missing Native answer")?;
+                let answer = body["answer"].as_str().context("missing WebRTC answer")?;
                 let mut found = false;
                 let mut filtered = String::new();
                 for line in answer.split_inclusive('\n') {
@@ -199,7 +199,7 @@ impl AsyncHttpClient for ProfileHttp {
                     filtered.push_str(line);
                 }
                 if !found {
-                    return Err(format!("no {} candidate in Native answer", self.transport).into());
+                    return Err(format!("no {} candidate in WebRTC answer", self.transport).into());
                 }
                 body["answer"] = Value::String(filtered);
                 *response.body_mut() = serde_json::to_vec(&body)?;
@@ -834,7 +834,7 @@ async fn installed_recovery(
 
 // A client can negotiate several idle transceivers. Only the unique stream
 // with actual frame progress identifies the codec used by this one-camera run.
-fn video_stats(stats: Option<&NativeStatistics>, direction: &str, frames: &str) -> Value {
+fn video_stats(stats: Option<&WebRtcStatistics>, direction: &str, frames: &str) -> Value {
     let Some(stats) = stats else {
         return Value::Null;
     };
@@ -927,7 +927,7 @@ async fn observe(
     first_stamp: u32,
     start: Instant,
     sample: Duration,
-    statistics: tokio::sync::watch::Receiver<Option<NativeStatistics>>,
+    statistics: tokio::sync::watch::Receiver<Option<WebRtcStatistics>>,
 ) -> Value {
     let first = Instant::now();
     let mut error = None;

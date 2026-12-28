@@ -1,7 +1,7 @@
 use crate::control::ufrag::IceCredentials;
 use crate::media::{Direction, MediaKind, Mid};
 use crate::participant::EndpointRtc;
-use pulsebeam_proto::native_lite::{AssociationRole, ControlBinding, UdpAssociation};
+use pulsebeam_proto::native::{AssociationRole, ControlBinding, UdpAssociation};
 use pulsebeam_rtc::{
     AcceptError, AcceptedConnection, ConnectionConfig, ConnectionEntropy, LocalCandidate,
     LocalIceCredentials, MediaSectionKind, OfferedMediaSection, RtcConnection, SdpOffer,
@@ -232,7 +232,7 @@ impl Negotiator {
         Self::parse_offer_with_audio_template(offer, false)
     }
 
-    pub(super) fn parse_native_web_offer(offer: String) -> Result<ValidatedOffer, NegotiatorError> {
+    pub(super) fn parse_webrtc_offer(offer: String) -> Result<ValidatedOffer, NegotiatorError> {
         Self::parse_offer_with_audio_template(offer, true)
     }
 
@@ -399,7 +399,7 @@ impl Negotiator {
         Ok((accepted, answer, resources))
     }
 
-    pub(super) fn answer_lite(
+    pub(super) fn answer_native(
         &self,
         offer: UdpAssociation,
         creds: IceCredentials,
@@ -415,12 +415,12 @@ impl Negotiator {
         NegotiatorError,
     > {
         if offer.role() != AssociationRole::Client {
-            return Err(NegotiatorError::InvalidOffer("invalid Lite role".into()));
+            return Err(NegotiatorError::InvalidOffer("invalid Native role".into()));
         }
         let (ufrag, password, fingerprint, candidates) = offer.into_parameters();
         let peer = UdpRtpParameters {
             ice: LocalIceCredentials::new(ufrag, password).map_err(|_| {
-                NegotiatorError::InvalidOffer("invalid Lite ICE credentials".into())
+                NegotiatorError::InvalidOffer("invalid Native ICE credentials".into())
             })?,
             candidates,
             fingerprint,
@@ -468,7 +468,7 @@ impl Negotiator {
             edge: [edge_primary, edge_repair],
             payload_type: ControlBinding::PRIMARY_PT,
             repair_payload_type: ControlBinding::REPAIR_PT,
-            mid_extension_id: super::rtp::lite::MID_EXTENSION_ID,
+            mid_extension_id: super::rtp::native::MID_EXTENSION_ID,
         };
         let connection = bootstrap
             .connect_with_control(
@@ -486,7 +486,7 @@ impl Negotiator {
             )
             .map_err(|error| match error {
                 AcceptError::InvalidConfiguration => {
-                    NegotiatorError::InvalidOffer("invalid Lite association".into())
+                    NegotiatorError::InvalidOffer("invalid Native association".into())
                 }
                 other => NegotiatorError::from_accept(other),
             })?;
@@ -777,10 +777,10 @@ mod tests {
         };
         let single = offer(1);
         assert!(Negotiator::parse_offer(single.clone()).is_err());
-        assert!(Negotiator::parse_native_web_offer(offer(2)).is_err());
+        assert!(Negotiator::parse_webrtc_offer(offer(2)).is_err());
         let (_, answer, resources) = negotiator()
             .answer_validated(
-                Negotiator::parse_native_web_offer(single).unwrap(),
+                Negotiator::parse_webrtc_offer(single).unwrap(),
                 test_credentials(),
                 Instant::now(),
                 None,
@@ -835,7 +835,7 @@ mod tests {
             )
         };
         let accept = |sdp| {
-            let validated = Negotiator::parse_native_web_offer(sdp)?;
+            let validated = Negotiator::parse_webrtc_offer(sdp)?;
             let capabilities = rtp::bootstrap_capabilities(&validated);
             let transport = rtp::transport_capabilities(&capabilities).unwrap();
             negotiator().answer_validated(
@@ -911,7 +911,7 @@ mod tests {
             )
         };
         let accept = |sdp| {
-            let validated = Negotiator::parse_native_web_offer(sdp)?;
+            let validated = Negotiator::parse_webrtc_offer(sdp)?;
             let caps =
                 rtp::transport_capabilities(&rtp::bootstrap_capabilities(&validated)).unwrap();
             negotiator().answer_validated(validated, test_credentials(), Instant::now(), Some(caps))

@@ -21,7 +21,7 @@ fn pressure_and_terminal_failure_are_counted_once_with_bounded_labels() {
         let mut model = super::super::NativeSession::new(
             std::num::NonZeroU64::MIN,
             std::num::NonZeroUsize::MIN,
-            pulsebeam_proto::native_lite::ResourceCarrier::Web,
+            pulsebeam_proto::native::ResourceCarrier::Web,
         );
         for _ in 0..COMMANDS {
             assert!(
@@ -109,7 +109,7 @@ fn datagram_pressure_preserves_independent_execution_and_connection_local_failur
     let mut model = super::super::NativeSession::new(
         std::num::NonZeroU64::MIN,
         std::num::NonZeroUsize::MIN,
-        pulsebeam_proto::native_lite::ResourceCarrier::Web,
+        pulsebeam_proto::native::ResourceCarrier::Web,
     );
     assert!(
         controller

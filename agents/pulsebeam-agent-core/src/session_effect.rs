@@ -1,4 +1,4 @@
-// Decision leaves for the Agent and NativeState session-effect fences.
+// Decision leaves for the Agent and WebRtcState session-effect fences.
 
 pub(crate) fn session_matches(open: bool, current: u64, observed: u64) -> bool {
     open && current == observed

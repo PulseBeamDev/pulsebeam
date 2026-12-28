@@ -171,7 +171,7 @@ impl crate::DesiredState {
     ) -> impl Iterator<
         Item = (
             &String,
-            pulsebeam_proto::native_lite::OpaqueClock,
+            pulsebeam_proto::native::OpaqueClock,
             pulsebeam_proto::state::OpaqueOptions,
         ),
     > {
@@ -181,7 +181,7 @@ impl crate::DesiredState {
             .map(|topic| {
                 (
                     &topic.topic,
-                    pulsebeam_proto::native_lite::OpaqueClock::Khz90,
+                    pulsebeam_proto::native::OpaqueClock::Khz90,
                     pulsebeam_proto::state::OpaqueOptions::topic(topic.mode.delivery()),
                 )
             })

@@ -15,7 +15,7 @@ type FixtureResult<T> = Result<T, Box<dyn std::error::Error>>;
 /// Application-owned access unit produced by the pinned stock encoder. The
 /// temporal fields are copied from its callback, not assigned from a cadence.
 #[derive(Clone, Debug)]
-pub struct NativeH264AccessUnit {
+pub struct WebRtcH264AccessUnit {
     pub data: Vec<u8>,
     pub width: u32,
     pub height: u32,
@@ -26,20 +26,20 @@ pub struct NativeH264AccessUnit {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct NativeH264FixtureEncoding {
+pub struct WebRtcH264FixtureEncoding {
     pub width: u16,
     pub height: u16,
     pub bitrate_kbps: u32,
 }
 
-const H264_180P_500_KBPS: NativeH264FixtureEncoding = NativeH264FixtureEncoding {
+const H264_180P_500_KBPS: WebRtcH264FixtureEncoding = WebRtcH264FixtureEncoding {
     width: 320,
     height: 180,
     bitrate_kbps: 500,
 };
 
-fn capture_h264(image: EncodedPicture<'_>) -> NativeH264AccessUnit {
-    NativeH264AccessUnit {
+fn capture_h264(image: EncodedPicture<'_>) -> WebRtcH264AccessUnit {
+    WebRtcH264AccessUnit {
         data: image.data.to_vec(),
         width: image.width,
         height: image.height,
@@ -57,7 +57,7 @@ pub fn stock_h264_fixture(
     world: &SimulationWorld,
     temporal_layers: u8,
     frames: u32,
-) -> FixtureResult<Vec<NativeH264AccessUnit>> {
+) -> FixtureResult<Vec<WebRtcH264AccessUnit>> {
     encode_fixture(
         world,
         temporal_layers,
@@ -72,10 +72,10 @@ pub fn stock_h264_fixture(
 /// access-unit bytes, not this encoder request, establish the supplied load.
 pub fn stock_h264_fixture_for_encoding(
     world: &SimulationWorld,
-    encoding: NativeH264FixtureEncoding,
+    encoding: WebRtcH264FixtureEncoding,
     temporal_layers: u8,
     frames: u32,
-) -> FixtureResult<Vec<NativeH264AccessUnit>> {
+) -> FixtureResult<Vec<WebRtcH264AccessUnit>> {
     encode_fixture(
         world,
         temporal_layers,
@@ -89,7 +89,7 @@ pub fn stock_h264_fixture_for_encoding(
 /// Two independent solid-picture IDRs, constructed once for still/update inputs.
 pub fn stock_h264_solid_fixture(
     world: &SimulationWorld,
-) -> FixtureResult<Vec<NativeH264AccessUnit>> {
+) -> FixtureResult<Vec<WebRtcH264AccessUnit>> {
     encode_fixture(
         world,
         1,
@@ -119,9 +119,9 @@ fn encode_fixture(
     temporal_layers: u8,
     frames: u32,
     pattern: Pattern,
-    encoding: NativeH264FixtureEncoding,
+    encoding: WebRtcH264FixtureEncoding,
     max_bitrate_kbps: u32,
-) -> FixtureResult<Vec<NativeH264AccessUnit>> {
+) -> FixtureResult<Vec<WebRtcH264AccessUnit>> {
     encode_video(
         world,
         &h264_format(),

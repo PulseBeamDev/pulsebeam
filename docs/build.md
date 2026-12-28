@@ -192,15 +192,17 @@ worktree cleanup nor active cache eviction retires it.
 ./bazel build //:server //:cli //:native //:web //:react //:meet //:docs
 ./bazel test //:fast --test_output=errors
 ./bazel test //:test --test_output=errors
+./bazel test //:interop --test_output=errors
 ```
 
 | Gate | Purpose |
 | --- | --- |
-| `//:fast` | Unit/integration tests, ordinary isolated simulation, admission model and trace replay, live DATA receipts, source conformance, formatting and inexpensive tool contracts. No distribution assembly, browser fixtures, Meet export or docs site. |
-| `//:check` | Compiler, architectural, generated-interface, package-consumer and artifact contracts, including offline decoder interop. This is not the cheap feedback loop. |
-| `//:slow` | Controlled native RTC interoperability and required Web and Meet browser acceptance. Ordinary simulator coverage is entirely in `//:fast`. |
+| `//:fast` | Unit/integration tests, isolated TCP and membership simulation, source conformance, formatting and inexpensive tool contracts. No distribution assembly, browser fixtures, Meet export or docs site. |
+| `//:check` | Compiler, architectural, generated-interface, package-consumer and artifact contracts. This is not the cheap feedback loop. |
+| `//:slow` | Meet browser acceptance. |
 | `//:formal` | Required formal proofs and their owner witnesses. |
-| `//:test` | Integrated non-release acceptance: `//:fast`, `//:check`, `//:slow` and `//:formal`, including Rust-pin validation. |
+| `//:test` | Ordinary acceptance without libwebrtc: `//:fast`, `//:check`, `//:slow` and `//:formal`, including Rust-pin validation. |
+| `//:interop` | Separate required job for pinned libwebrtc, codec fixtures, Web browser interoperability, transport conformance, admission refinement and media simulation. |
 
 Test installed production binaries and image artifacts separately from
 `//:test`, with the actual [release configuration](./releasing.md). The root
@@ -223,8 +225,7 @@ the live Meet browser proof.
 Owner targets are authoritative for selection and dependencies. An owner's
 `:fast` may include package contracts and need not have the root cheap gate's
 cost. Ignored exploratory cases, advisory seed sweeps and privileged diagnostics
-remain outside ordinary acceptance. The native lifecycle case is required in
-the ordinary simulation gate, replay and sweep.
+remain outside ordinary acceptance. Run the media simulator through `//:interop`, replay or sweep.
 Focused simulation evidence does not waive shared browser or production checks.
 
 Targeted selection uses the owning target and its harness:
@@ -242,8 +243,8 @@ settings for libtest.
 
 ## Local client examples
 
-For caller-owned RTP, build the [Lite packet client](https://github.com/PulseBeamDev/pulsebeam/blob/main/agents/pulsebeam-agent-lite/examples/packet_client.rs)
-with `./bazel build //agents/pulsebeam-agent-lite:packet_client`. It is a library,
+For caller-owned RTP, build the [Native packet client](https://github.com/PulseBeamDev/pulsebeam/blob/main/agents/pulsebeam-agent-native/examples/packet_client.rs)
+with `./bazel build //agents/pulsebeam-agent-native:packet_client`. It is a library,
 not a capture or playback application.
 
 For Meet, start the server and `//:meet_dev` as shown under
@@ -258,26 +259,15 @@ enter room `demo` and the token, enable capture and join. Repeat with a
 different participant in another tab. Never expose public development
 credentials or use them against a hosted demo.
 
-## Native SDK archives
+## Native and WebRTC checks
 
-Use Linux x86_64 with glibc 2.39 or later. From the repository root:
+Build the caller-driven Rust library with `./bazel build //:native`. Run its unit
+tests with `./bazel test //agents/pulsebeam-agent-native:unit_tests`. These
+targets do not use a device stack or libwebrtc. For the optional socket helper,
+build `//agents/pulsebeam-agent-native:pulsebeam-agent-native-udp`.
 
-```sh
-./bazel build //:native //agents/pulsebeam-agent-native:node_package.pack //agents/pulsebeam-agent-native:python_wheel
-./bazel test //agents/pulsebeam-agent-native:generated_api_contract
-```
-
-For each archive, pass its full target label to `./bazel cquery --output=files`
-to locate the output. Use Node 22 or Python 3.12 respectively. Build through Bazel, not
-standalone Cargo. The repository rule in `crates/pulsebeam-libwebrtc-sys/repositories.bzl`
-fetches pinned WebRTC, depot_tools, DEPS and the Bullseye amd64 sysroot.
-Initial acquisition requires network access. Keep WebRTC and libvpx unmodified.
-For build failures, isolate the native build with
-`./bazel test --config=local //crates/pulsebeam-libwebrtc-sys:native_build_test`
-before diagnosing SDK behavior.
-Generated bindings alone do not establish mobile support. Controlled media
-checks do not qualify device capture, hardware acceleration or rendering.
-Local archive tests do not establish release readiness.
+Run `./bazel test //:interop` separately for the pinned libwebrtc peers,
+including the controlled network and loopback checks.
 
 ## Profile installed-binary media
 
@@ -414,7 +404,8 @@ the goal. Keep policy and lifetime matrices out of browser sessions.
 Root `//:fast` includes Web registry tests and React/Meet component tests.
 Component tests exercise generated Web handles without a Meet production
 export, package installation or browser provisioning. Artifact, package-consumer
-and browser proof remain required in `//:test`. The browser owner uses pinned
+and Meet browser checks remain required in `//:test`. The Web browser check runs
+in `//:interop`. The browser owner uses pinned
 tooling, shipped artifacts, an owned local SFU and a packed React fixture.
 
 ### Required Linux transport host
@@ -422,18 +413,18 @@ tooling, shipped artifacts, an owned local SFU and a packed React fixture.
 Root `//:check` and complete `//:test` require IPv4/IPv6 loopback, dual-stack
 UDP and actual UDP segmentation/GRO payload exercise. The UDP
 `//crates/pulsebeam-udp:transport_conformance` owner covers raw packet
-contracts. `//crates/pulsebeam:transport_conformance` adds one production SFU
-with concurrent threaded native IPv4/IPv6 selected pairs and bidirectional
+contracts. In `//:interop`, `//crates/pulsebeam:transport_conformance` adds one production SFU
+with concurrent threaded libwebrtc IPv4/IPv6 selected pairs and bidirectional
 recipient application payloads. Missing capability, missing evidence or failed
 cleanup fails qualification rather than passing as a skip.
 
 Use a Linux host with IPv6 enabled on loopback and kernel UDP offload support.
 No routed/global IPv6, hardware NIC, sysctl mutation or privileged test networking
-is required. The SDK witness supplies explicit loopback interface enumeration,
+is required. The WebRTC witness supplies explicit loopback interface enumeration,
 not a virtual packet network; stock native interface discovery retains its
 separate production-native proof. Simulation still owns behavioral matrices,
 while these small real-boundary witnesses catch kernel and native socket/family
-integration regressions it cannot establish. See the [native claim boundaries](#native-sdk-archives).
+integration regressions it cannot establish.
 
 The server requires Linux. Reuseport selection needs no privileged setup;
 a socket hint is not ICE authentication. Dataplane FIFO scheduling is best
@@ -539,7 +530,6 @@ Web-before-React preparation order. Outputs live under `bazel-bin`.
 ```sh
 ./bazel run //:fix
 ./bazel build //crates/pulsebeam-proto:pulsebeam-proto
-./bazel build //agents/pulsebeam-agent-native:bindings
 ./bazel build //agents/pulsebeam-agent-web:uniffi_bindings
 ```
 

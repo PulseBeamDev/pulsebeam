@@ -2,7 +2,7 @@ use super::*;
 use core::num::{NonZeroU16, NonZeroU64};
 use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
 use pulsebeam_proto::{
-    native_lite::{RtpProfile, WebResourceBootstrap},
+    native::{RtpProfile, WebResourceBootstrap},
     state::{
         self,
         datagram::{self, MAX_CONTROL_BYTES, Request},
@@ -33,7 +33,7 @@ pub(crate) fn bootstrap() -> WebResourceBootstrap {
 }
 
 pub(super) fn joining(topics: TopicRegistrations) -> (Agent, Control) {
-    let (agent, generation, channel) = native_connection::joining(topics);
+    let (agent, generation, channel) = webrtc_connection::joining(topics);
     (
         agent,
         Control {
@@ -50,7 +50,7 @@ pub(super) fn publisher(mode: DataDelivery) -> (Agent, Control, state::ResourceR
     });
     control.activate(&mut agent);
     let request = control.prepare_data(&mut agent);
-    control.install_publication(&mut agent, &request, native_connection::SOURCE);
+    control.install_publication(&mut agent, &request, webrtc_connection::SOURCE);
     assert_only_data_timers(&mut agent);
     (agent, control, request)
 }
@@ -82,7 +82,7 @@ fn data_track(name: &str, participant: &str, source: &str, delivery: i32) -> sta
 
 impl Control {
     pub(super) fn activate(&self, agent: &mut Agent) {
-        native_connection::activate(agent, self.generation, self.channel);
+        webrtc_connection::activate(agent, self.generation, self.channel);
         self.authorize(agent, 1);
     }
 
@@ -314,7 +314,7 @@ impl Control {
     }
 
     pub(crate) fn reply(&self, agent: &mut Agent, body: Vec<u8>) {
-        native_connection::receive_control_packet(agent, self.generation, self.channel, &body);
+        webrtc_connection::receive_control_packet(agent, self.generation, self.channel, &body);
     }
 
     pub(crate) fn selector_page(

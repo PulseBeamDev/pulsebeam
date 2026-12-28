@@ -19,7 +19,7 @@ The PATH entry selects the repository's checksum-verified launcher when the
 upstream integration invokes `bazel`; it does not install a separate host tool.
 Launch the editor with that same environment.
 
-`ide` builds real SDK/native/generated outputs and Meet framework types, copies
+`ide` builds real Web SDK and generated outputs and Meet framework types, copies
 only ignored editor assets into their familiar source-package locations, then
 uses Bazel's pinned pnpm to install frozen, script-disabled editor dependency
 trees. It does not compile through Cargo, execute package lifecycle scripts, or

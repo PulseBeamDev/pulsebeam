@@ -581,7 +581,7 @@ fn missing_source_preparation_deadlines_expire_cancel_or_resolve_without_ending_
         let mut model = NativeSession::new(
             NonZeroU64::MIN,
             NonZeroUsize::new(count).unwrap(),
-            ResourceCarrier::Lite,
+            ResourceCarrier::Native,
         );
         model
             .authorization(99, 1, ResourcePermissions::RoomBound)

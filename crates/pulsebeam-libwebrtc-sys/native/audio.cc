@@ -419,7 +419,6 @@ struct NativeAudioSource::State {
 struct NativeAudioTrack::State {
   bool opus_frames = false;
   webrtc::scoped_refptr<webrtc::AudioTrackInterface> track;
-  webrtc::scoped_refptr<webrtc::AudioSourceInterface> microphone_source;
 };
 
 NativeEncodedAudioSink::NativeEncodedAudioSink(std::unique_ptr<State> state) noexcept
@@ -454,16 +453,12 @@ const std::unique_ptr<NativeAudioTrack::State>& NativeAudioTrack::state() const 
 }
 
 std::unique_ptr<NativeAudioSource> create_audio_source(
-    const NativePeerConnectionFactory& factory, std::uint8_t& failure) noexcept {
-  failure = 0;
+    const NativePeerConnectionFactory& factory) noexcept {
   auto state = std::make_unique<NativeAudioSource::State>();
   state->signaling_thread = factory.signaling_thread();
   state->worker_thread = factory.worker_thread();
   state->processing = factory.audio_processing();
   state->processing_config = factory.audio_processing_config();
-  // Native capture owns the shared APM's capture thread. Do not call that
-  // instance from a second custom capture path or manufacture another module.
-  if (state->processing && factory.audio_device()) { failure = 1; return nullptr; }
   if (!state->signaling_thread || !state->worker_thread) return nullptr;
   state->signaling_thread->BlockingCall(
       [&] { state->source = webrtc::make_ref_counted<PushAudioSource>(); });
@@ -472,8 +467,7 @@ std::unique_ptr<NativeAudioSource> create_audio_source(
 std::unique_ptr<NativeAudioSource> create_encoded_audio_source(
     const NativePeerConnectionFactory& factory, std::uint8_t channels) noexcept {
   if (channels != 1 && channels != 2) return nullptr;
-  std::uint8_t failure = 0;
-  auto source = create_audio_source(factory, failure);
+  auto source = create_audio_source(factory);
   if (source) source->state()->encoded_channels = channels;
   return source;
 }
@@ -590,19 +584,6 @@ bool audio_source_push_opus_with_level_at(const NativeAudioSource& source,
                                   state.budget, state.budget_id, has_level,
                                   level_dbov, voice_activity);
   });
-}
-std::unique_ptr<NativeAudioTrack> create_microphone_track(
-    const NativePeerConnectionFactory& factory, rust::Str id) noexcept {
-  if (!factory.audio_device() || !factory.factory() || id.empty()) return nullptr;
-  auto source = factory.factory()->CreateAudioSource(webrtc::AudioOptions{});
-  if (!source) return nullptr;
-  auto track = factory.factory()->CreateAudioTrack(
-      std::string(id.data(), id.size()), source.get());
-  if (!track) return nullptr;
-  auto state = std::make_unique<NativeAudioTrack::State>();
-  state->track = std::move(track);
-  state->microphone_source = std::move(source);
-  return std::make_unique<NativeAudioTrack>(std::move(state));
 }
 std::unique_ptr<NativeAudioTrack> create_audio_track(
     const NativePeerConnectionFactory& factory, const NativeAudioSource& source,

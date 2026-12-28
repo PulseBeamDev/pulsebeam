@@ -84,8 +84,8 @@ MEDIA_CLAIMS_FILE = "media-claims.json"
 MEDIA_CLAIM_GRADES = {"source_frames_received": "encoded", "source_frames_decoded": "decoded"}
 MEDIA_CLAIM_ENUMS = {
     "predicate": MEDIA_CLAIM_GRADES.keys(),
-    "source_endpoint": {"native_rtc"},
-    "receiver_endpoint": {"native_rtc"},
+    "source_endpoint": {"libwebrtc"},
+    "receiver_endpoint": {"libwebrtc"},
     "direction": {"publish_to_subscribe"},
     "path": {"single_node"},
     "grade": set(MEDIA_CLAIM_GRADES.values()),

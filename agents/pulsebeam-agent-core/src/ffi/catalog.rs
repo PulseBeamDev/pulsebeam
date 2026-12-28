@@ -7,7 +7,8 @@ use alloc::{string::String, sync::Arc, vec::Vec};
 
 use super::{DataDelivery, EffectiveMediaFormat, ErrorInfo};
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct WatchConfig {
     pub limit: u32,
     pub cursor: Vec<u8>,
@@ -22,7 +23,8 @@ impl Default for WatchConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Enum))]
 pub enum WatchStatus {
     Loading,
     Live,
@@ -39,7 +41,8 @@ impl WatchStatus {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Enum))]
 pub enum CatalogPublicationKind {
     Audio,
     Video,
@@ -55,7 +58,8 @@ pub enum CatalogPublicationKind {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct CatalogPublicationInfo {
     pub id: String,
     pub track_id: String,
@@ -63,13 +67,15 @@ pub struct CatalogPublicationInfo {
     pub effective_format: Option<EffectiveMediaFormat>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct CatalogParticipantInfo {
     pub id: String,
     pub publications: Vec<CatalogPublicationInfo>,
 }
 
-#[derive(Debug, PartialEq, Eq, uniffi::Object)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Object))]
 pub struct CatalogPage {
     pub(crate) revision: u64,
     pub(crate) participants: Vec<CatalogParticipantInfo>,
@@ -83,7 +89,7 @@ impl CatalogPage {
     }
 }
 
-#[uniffi::export]
+#[cfg_attr(feature = "bindings", uniffi::export)]
 impl CatalogPage {
     pub fn revision(&self) -> u64 {
         self.revision
@@ -102,7 +108,8 @@ impl CatalogPage {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct WatchState {
     pub observation_revision: u64,
     pub room: String,

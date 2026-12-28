@@ -2,27 +2,27 @@ use super::decoder::{DecodeError, H264ReferenceDecoder, OpusReferenceDecoder, Re
 use super::media::{
     FixtureEncoding, KeyframeRecoveryProbe, VbrProfile, VbrSource, VideoSource, video_frames,
 };
-use super::native::NativeHost;
 use super::provenance::{self, FixturePublisher, FixturePublishers};
+use super::webrtc::WebRtcHost;
 use crate::tests::http_client::HttpClient;
 
 use anyhow::Context;
-use pulsebeam_agent_native::agent_core::{
-    AgentConfig, AudioSubscription, ConnectionState, DataDelivery, DataEvent, DataUpdate,
-    DesiredState, MediaKind, Publication as CatalogPublication, TopicPublisher, TopicSubscriber,
-    TrackSelector, VideoObservation, VideoSubscription,
-};
-use pulsebeam_agent_native::{
-    Agent, AgentEvent, AsyncHttpClient, AudioInput, Config, DataPublication, DataReceiver,
-    Encoding, Host, HttpRequest, HttpResult, InputFrame, MediaConfig, ProducerInput, VideoInput,
-    VideoPublicationConfig, VideoSourceConfig,
-};
 use pulsebeam_core::identity::{ParticipantId, RoomId};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::task::JoinSet;
+use webrtc_peer::agent_core::{
+    AgentConfig, AudioSubscription, ConnectionState, DataDelivery, DataEvent, DataUpdate,
+    DesiredState, MediaKind, Publication as CatalogPublication, TopicPublisher, TopicSubscriber,
+    TrackSelector, VideoObservation, VideoSubscription,
+};
+use webrtc_peer::{
+    Agent, AgentEvent, AsyncHttpClient, AudioInput, Config, DataPublication, DataReceiver,
+    Encoding, Host, HttpRequest, HttpResult, InputFrame, MediaConfig, ProducerInput, VideoInput,
+    VideoPublicationConfig, VideoSourceConfig,
+};
 // Compare participant and coordinator timestamps on the driver's shared clock.
 use std::time::Instant;
 
@@ -65,7 +65,7 @@ pub struct SimClientBuilder {
     participant_id: Option<&'static str>,
     admission: Arc<Mutex<AdmissionRecords>>,
     bootstrap_hold: BootstrapHold,
-    native_host: NativeHost,
+    webrtc_host: WebRtcHost,
     endpoint: String,
     video_layers: Option<Vec<FixtureEncoding>>,
     video_slots: usize,
@@ -79,12 +79,12 @@ pub struct SimClientBuilder {
     vbr_profile: Option<VbrProfile>,
     h264_level_4: bool,
     solid_picture: Option<Arc<super::media::SolidVideoInput>>,
-    native_video_fixture: Option<Arc<super::media::NativeVideoFixture>>,
+    webrtc_video_fixture: Option<Arc<super::media::WebRtcVideoFixture>>,
     /// Request an actual stock-encoder temporal fixture. Zero disables DD.
     temporal_dd: Option<u8>,
-    video_receive_mode: pulsebeam_agent_native::ReceiveMode,
-    native_playback_only: bool,
-    audio_receive_mode: pulsebeam_agent_native::ReceiveMode,
+    video_receive_mode: webrtc_peer::ReceiveMode,
+    webrtc_playback_only: bool,
+    audio_receive_mode: webrtc_peer::ReceiveMode,
     audio_input: AudioInput,
     /// Publish audio at this loudness, in negative dBov. `None` publishes no audio.
     audio_level_dbov: Option<i8>,
@@ -99,7 +99,7 @@ pub struct SimClientBuilder {
     corrupt_audio_payload: bool,
     suppress_natural_keyframe_repeats: bool,
     keyframe_recovery: Arc<Mutex<KeyframeRecoveryProbe>>,
-    initial_topics: pulsebeam_agent_native::agent_core::TopicRegistrations,
+    initial_topics: webrtc_peer::agent_core::TopicRegistrations,
     quality_references: Arc<Mutex<BTreeMap<String, &'static QualityVideoReference>>>,
     h264_publishers: Arc<Mutex<FixturePublishers>>,
 }
@@ -241,14 +241,14 @@ fn http_base_uri(ip: IpAddr, port: u16) -> String {
 
 impl SimClientBuilder {
     pub async fn bind(ip: IpAddr, server_ip: IpAddr) -> anyhow::Result<Self> {
-        let native_host = NativeHost::bind(ip)?;
+        let webrtc_host = WebRtcHost::bind(ip)?;
         let admission = Arc::new(Mutex::new(AdmissionRecords::default()));
         Ok(Self {
             ip,
             participant_id: None,
             admission,
             bootstrap_hold: BootstrapHold::default(),
-            native_host,
+            webrtc_host,
             endpoint: http_base_uri(server_ip, 7070),
             video_layers: None,
             video_slots: 0,
@@ -261,11 +261,11 @@ impl SimClientBuilder {
             vbr_profile: None,
             h264_level_4: false,
             solid_picture: None,
-            native_video_fixture: None,
+            webrtc_video_fixture: None,
             temporal_dd: None,
-            video_receive_mode: pulsebeam_agent_native::ReceiveMode::Encoded,
-            native_playback_only: false,
-            audio_receive_mode: pulsebeam_agent_native::ReceiveMode::Decoded,
+            video_receive_mode: webrtc_peer::ReceiveMode::Encoded,
+            webrtc_playback_only: false,
+            audio_receive_mode: webrtc_peer::ReceiveMode::Decoded,
             audio_input: AudioInput::Pcm,
             audio_level_dbov: None,
             audio_phase_offset: 0,
@@ -291,7 +291,7 @@ impl SimClientBuilder {
         self
     }
 
-    /// The native ICE agent selects the TCP candidates advertised by the
+    /// The WebRTC ICE agent selects the TCP candidates advertised by the
     /// TCP-only SFU. The same runtime providers carry both UDP and TCP.
     pub async fn bind_tcp(ip: IpAddr, server_ip: IpAddr) -> anyhow::Result<Self> {
         Self::bind(ip, server_ip).await
@@ -352,12 +352,12 @@ impl SimClientBuilder {
         self
     }
 
-    pub fn with_audio_receive_mode(mut self, mode: pulsebeam_agent_native::ReceiveMode) -> Self {
+    pub fn with_audio_receive_mode(mut self, mode: webrtc_peer::ReceiveMode) -> Self {
         self.audio_receive_mode = mode;
         self
     }
 
-    pub fn with_video_receive_mode(mut self, mode: pulsebeam_agent_native::ReceiveMode) -> Self {
+    pub fn with_video_receive_mode(mut self, mode: webrtc_peer::ReceiveMode) -> Self {
         self.video_receive_mode = mode;
         self
     }
@@ -367,12 +367,12 @@ impl SimClientBuilder {
         self
     }
 
-    pub fn with_native_video_fixture(
+    pub fn with_webrtc_video_fixture(
         mut self,
-        fixture: Arc<super::media::NativeVideoFixture>,
+        fixture: Arc<super::media::WebRtcVideoFixture>,
     ) -> Self {
         self.temporal_dd = Some(fixture.temporal_layers());
-        self.native_video_fixture = Some(fixture);
+        self.webrtc_video_fixture = Some(fixture);
         self
     }
 
@@ -382,8 +382,8 @@ impl SimClientBuilder {
         self
     }
 
-    pub fn with_native_playback_only(mut self, enabled: bool) -> Self {
-        self.native_playback_only = enabled;
+    pub fn with_webrtc_playback_only(mut self, enabled: bool) -> Self {
+        self.webrtc_playback_only = enabled;
         self
     }
 
@@ -412,7 +412,7 @@ impl SimClientBuilder {
 
     pub(crate) fn with_initial_topics(
         mut self,
-        topics: pulsebeam_agent_native::agent_core::TopicRegistrations,
+        topics: webrtc_peer::agent_core::TopicRegistrations,
     ) -> Self {
         self.initial_topics = topics;
         self
@@ -503,7 +503,7 @@ impl SimClientBuilder {
                     && !self.opaque_payload),
             "solid input needs its own decodable single-encoding fixture"
         );
-        if let Some(fixture) = &self.native_video_fixture {
+        if let Some(fixture) = &self.webrtc_video_fixture {
             anyhow::ensure!(
                 self.publishes_video
                     && self.solid_picture.is_none()
@@ -511,16 +511,16 @@ impl SimClientBuilder {
                     && self.vbr_profile.is_none()
                     && !self.opaque_payload
                     && fixture.temporal_layers() == temporal_layers,
-                "provided native input cannot be mixed with other fixture kinds or temporal declarations"
+                "provided WebRTC input cannot be mixed with other fixture kinds or temporal declarations"
             );
             fixture.validate_rids(&encodings)?;
         }
-        let native_fixture = if self.native_video_fixture.is_some() {
+        let native_fixture = if self.webrtc_video_fixture.is_some() {
             None
         } else if self.solid_picture.is_some() {
-            Some(self.native_host.solid_fixture()?)
+            Some(self.webrtc_host.solid_fixture()?)
         } else if self.publishes_video && temporal_layers > 1 {
-            Some(self.native_host.h264_fixture(temporal_layers)?)
+            Some(self.webrtc_host.h264_fixture(temporal_layers)?)
         } else {
             None
         };
@@ -532,14 +532,14 @@ impl SimClientBuilder {
         };
         anyhow::ensure!(
             vbr_source.is_none() || encodings.len() == 1,
-            "VBR fixture has one native encoding"
+            "VBR fixture has one WebRTC encoding"
         );
         let video_sources: Vec<_> = if self.publishes_video && vbr_source.is_none() {
             encodings
                 .iter()
                 .map(|encoding| {
                     let supplied = self
-                        .native_video_fixture
+                        .webrtc_video_fixture
                         .as_ref()
                         .and_then(|fixture| {
                             encoding.as_deref().and_then(|rid| fixture.encoding(rid))
@@ -547,9 +547,9 @@ impl SimClientBuilder {
                         .or(native_fixture.as_deref());
                     let mut source = if let Some(fixture) = supplied {
                         match &self.solid_picture {
-                            Some(picture) => VideoSource::from_native(fixture, 1)
+                            Some(picture) => VideoSource::from_webrtc(fixture, 1)
                                 .with_solid_picture(picture.clone()),
-                            None => VideoSource::from_native(fixture, 30),
+                            None => VideoSource::from_webrtc(fixture, 30),
                         }
                     } else if let Some((source, layer)) = self.quality_video {
                         let layer = if encodings.len() > 1 {
@@ -611,53 +611,51 @@ impl SimClientBuilder {
                 })
                 .collect(),
         };
-        // Install the complete native callback collector before creating or
+        // Install the complete WebRTC callback collector before creating or
         // attaching a receiver. It never depends on catalog assignments.
         let video_rx = self
             .video_rx
             .clone()
             .unwrap_or_else(|| Arc::new(Mutex::new(VideoReceiveLog::default())));
-        let dual =
-            self.video_receive_mode == pulsebeam_agent_native::ReceiveMode::EncodedAndDecoded;
+        let dual = self.video_receive_mode == webrtc_peer::ReceiveMode::EncodedAndDecoded;
         {
             let mut log = video_rx.lock().unwrap();
             anyhow::ensure!(
-                !self.native_playback_only || (dual && !self.corrupt_video_payload),
-                "native playback needs dual observations and cannot corrupt only a probe"
+                !self.webrtc_playback_only || (dual && !self.corrupt_video_payload),
+                "WebRTC playback needs dual observations and cannot corrupt only a probe"
             );
-            log.native_callback_enabled = true;
-            log.native_encoded_callback_enabled = dual;
-            log.native_origin_enabled = dual;
-            log.native_playback_only = self.native_playback_only;
+            log.webrtc_callback_enabled = true;
+            log.webrtc_encoded_callback_enabled = dual;
+            log.webrtc_origin_enabled = dual;
+            log.webrtc_playback_only = self.webrtc_playback_only;
         }
         let mut config = Config::new(session);
         let callback_log = video_rx.clone();
-        let callback_clock = super::native::callback_clock()?;
+        let callback_clock = super::webrtc::callback_clock()?;
         let callback_failures = video_rx
             .lock()
             .unwrap()
-            .native_decoded
+            .webrtc_decoded
             .callback_failure_counter();
         if dual {
             let callback_log = video_rx.clone();
             let publishers = self.h264_publishers.clone();
             let failures = callback_failures.clone();
-            config.encoded_video_observer = Some(
-                pulsebeam_agent_native::EncodedVideoObserver::new(move |observation| {
-                    // Collect actual native callbacks, never replay polling
-                    // records or retain an origin across native metadata loss.
+            config.encoded_video_observer =
+                Some(webrtc_peer::EncodedVideoObserver::new(move |observation| {
+                    // Collect actual WebRTC callbacks, never replay polling
+                    // records or retain an origin across WebRTC metadata loss.
                     let Ok(mut log) = callback_log.try_lock() else {
                         failures.fetch_add(1, std::sync::atomic::Ordering::Release);
                         return;
                     };
                     match observation {
-                        pulsebeam_agent_native::EncodedVideoObservation::Frame { frame } => {
+                        webrtc_peer::EncodedVideoObservation::Frame { frame } => {
                             let Ok(publishers) = publishers.try_lock() else {
                                 failures.fetch_add(1, std::sync::atomic::Ordering::Release);
                                 return;
                             };
-                            let pulsebeam_agent_native::OutputFrame::H264 { payload, .. } =
-                                &frame.frame
+                            let webrtc_peer::OutputFrame::H264 { payload, .. } = &frame.frame
                             else {
                                 failures.fetch_add(1, std::sync::atomic::Ordering::Release);
                                 return;
@@ -673,26 +671,22 @@ impl SimClientBuilder {
                                         .and_then(|event| publishers.get(&event.event.source))
                                         .map(|source| source.participant_id.as_str());
                                     log.record(publisher, &frame);
-                                    log.native_origin.encoded_event(&frame, event);
+                                    log.webrtc_origin.encoded_event(&frame, event);
                                 }
                                 Err(_) => {
                                     failures.fetch_add(1, std::sync::atomic::Ordering::Release);
                                 }
                             }
                         }
-                        pulsebeam_agent_native::EncodedVideoObservation::Dropped {
-                            skipped,
-                            ..
-                        } => {
+                        webrtc_peer::EncodedVideoObservation::Dropped { skipped, .. } => {
                             log.non_contiguous += skipped;
-                            log.native_origin.encoded_observation_lost();
+                            log.webrtc_origin.encoded_observation_lost();
                         }
                     }
-                }),
-            );
+                }));
         }
-        config.decoded_video_observer = Some(pulsebeam_agent_native::DecodedVideoObserver::new(
-            move |observation| {
+        config.decoded_video_observer =
+            Some(webrtc_peer::DecodedVideoObserver::new(move |observation| {
                 // Never wait on application log retention from a native
                 // callback. Any inability to collect a fact is a sticky failure.
                 let Ok(mut log) = callback_log.try_lock() else {
@@ -705,16 +699,15 @@ impl SimClientBuilder {
                 };
                 match observation.frame {
                     Ok(frame) if dual => {
-                        log.record_dual_native_decoded(&frame, at);
+                        log.record_dual_webrtc_decoded(&frame, at);
                     }
-                    Ok(frame) => log.record_native_decoded(&frame, at),
+                    Ok(frame) => log.record_webrtc_decoded(&frame, at),
                     Err(error) => {
-                        log.native_decoded.malformed_callback(&observation.track);
+                        log.webrtc_decoded.malformed_callback(&observation.track);
                         let _ = error; // Invalid is cumulative, never a fabricated frame.
                     }
                 }
-            },
-        ));
+            }));
         let publication = self.publishes_video.then(|| VideoPublicationConfig {
             slot: "v0".into(),
             source: source_profile.clone(),
@@ -741,16 +734,15 @@ impl SimClientBuilder {
         } else {
             host
         };
-        let runtime = move || self.native_host.runtime();
+        let runtime = move || self.webrtc_host.runtime();
         let (agent, actor) = if let Some(fixture) = publication.filter(|_| simulcast) {
-            let (agent, actor) =
-                Agent::managed_with_simulcast_fixture(config, fixture, host, runtime)?;
+            let (agent, actor) = Agent::controlled_simulcast(config, fixture, host, runtime)?;
             (agent, tokio::task::spawn_local(actor))
         } else {
-            let (agent, actor) = Agent::managed_with_services(config, host, runtime)?;
+            let (agent, actor) = Agent::controlled(config, host, runtime)?;
             (agent, tokio::task::spawn_local(actor))
         };
-        let events = NativeEventCollector::new(agent.events());
+        let events = WebRtcEventCollector::new(agent.events());
         let video_source = if self.publishes_video {
             Some(create_video_fixture_input(&agent, &source_profile).await?)
         } else {
@@ -832,7 +824,7 @@ impl SimClientBuilder {
             agent: agent.clone(),
             admission: self.admission,
             current_admission: None,
-            statistics: NativeTrafficUpdates::new(agent.statistics()),
+            statistics: WebRtcTrafficUpdates::new(agent.statistics()),
             desired,
             video_capacity: self.video_slots,
             audio_capacity: self.audio_slots,
@@ -915,32 +907,32 @@ impl SimClientBuilder {
 
 pub type DecodedVideoSizes = BTreeMap<(usize, usize), u64>;
 
-/// Actual native frame observations and independent decode/reference facts.
+/// Actual WebRTC frame observations and independent decode/reference facts.
 /// Publisher attribution is recorded only for unambiguous fixture content,
 /// never inferred from a receiver's current catalog mapping.
 #[derive(Default, Debug, Clone)]
 pub struct VideoReceiveLog {
-    pub native_decoded: super::native_video::NativeDecodedVideoLog,
-    pub native_origin: super::native_origin::NativeOriginCorrelation,
-    native_origin_enabled: bool,
-    native_callback_enabled: bool,
-    native_encoded_callback_enabled: bool,
-    native_playback_only: bool,
+    pub webrtc_decoded: super::webrtc_video::WebRtcDecodedVideoLog,
+    pub webrtc_origin: super::webrtc_origin::WebRtcOriginCorrelation,
+    webrtc_origin_enabled: bool,
+    webrtc_callback_enabled: bool,
+    webrtc_encoded_callback_enabled: bool,
+    webrtc_playback_only: bool,
     pub by_publisher: BTreeMap<String, u64>,
     pub decoded_by_publisher: BTreeMap<String, DecodedVideoStream>,
     // Distinct sizes of the finite supplied fixture corpus, not per-frame history.
     pub decoded_sizes_by_publisher: BTreeMap<String, DecodedVideoSizes>,
     /// Successful real decodes keyed by the wire-proven source admission/slot.
     pub decoded_by_incarnation: BTreeMap<String, DecodedVideoStream>,
-    /// Native frames without unambiguous content-origin evidence. They cannot
+    /// WebRTC frames without unambiguous content-origin evidence. They cannot
     /// establish absence of any particular publisher.
     pub unattributed_frames: u64,
     pub frames: u64,
     pub keyframes: u64,
     /// Observed queue drops or DD references missing after a decoded entry
-    /// point. Not an RTP packet-hole verdict: native video exposes none.
+    /// point. Not an RTP packet-hole verdict: WebRTC video exposes none.
     pub non_contiguous: u64,
-    /// Repeated native RTP timestamps within the same receiver/SSRC timeline.
+    /// Repeated WebRTC RTP timestamps within the same receiver/SSRC timeline.
     pub duplicate_ts_frames: u64,
     /// Number of backwards RTP-timestamp jumps seen. Ordinary reordering may
     /// cause one; a broken simulcast switch causes one per botched transition.
@@ -955,7 +947,7 @@ pub struct VideoReceiveLog {
     /// Keyframes rejected before decode because the access unit had no SPS/PPS.
     pub missing_parameter_set_keyframes: u64,
     pub bytes: u64,
-    pub native_queue_drops: u64,
+    pub webrtc_queue_drops: u64,
     /// When the very first frame reached the decoder. Time-to-first-frame is measured from this
     /// against the moment the viewer subscribed, which only the harness knows.
     pub first_frame_at: Option<Instant>,
@@ -972,17 +964,17 @@ pub struct VideoReceiveLog {
     /// zero however badly the stream stalled. A viewer notices the gap, not the total.
     pub longest_frame_gap: Duration,
     last_frame_at: Option<Instant>,
-    pub by_receiver: BTreeMap<NativeVideoStream, NativeVideoTimeline>,
+    pub by_receiver: BTreeMap<WebRtcVideoStream, WebRtcVideoTimeline>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NativeVideoStream {
+pub struct WebRtcVideoStream {
     pub generation: u64,
     pub receiver: u64,
     pub ssrc: Option<u32>,
 }
-impl From<&pulsebeam_agent_native::RemoteFrame> for NativeVideoStream {
-    fn from(frame: &pulsebeam_agent_native::RemoteFrame) -> Self {
+impl From<&webrtc_peer::RemoteFrame> for WebRtcVideoStream {
+    fn from(frame: &webrtc_peer::RemoteFrame) -> Self {
         Self {
             generation: frame.track.generation,
             receiver: frame.track.receiver,
@@ -992,8 +984,8 @@ impl From<&pulsebeam_agent_native::RemoteFrame> for NativeVideoStream {
 }
 
 #[derive(Default, Debug, Clone)]
-pub struct NativeVideoTimeline {
-    pub track: Option<pulsebeam_agent_native::NativeReceiverInfo>,
+pub struct WebRtcVideoTimeline {
+    pub track: Option<webrtc_peer::WebRtcReceiverInfo>,
     pub decoded: DecodedVideoStream,
     pub decoded_by_incarnation: BTreeMap<String, u64>,
     pub dd_frames: u64,
@@ -1141,40 +1133,40 @@ impl AudioStream {
     }
 }
 
-/// Actual native receiver observations, without per-sample publication identity.
-/// Publisher selection and native decode require separate oracles: a catalog
-/// mapping cannot identify the source of each buffered native sample.
+/// Actual WebRTC receiver observations, without per-sample publication identity.
+/// Publisher selection and WebRTC decode require separate oracles: a catalog
+/// mapping cannot identify the source of each buffered WebRTC sample.
 #[derive(Default, Debug, Clone, PartialEq)]
 pub struct AudioReceiveLog {
-    pub native_pcm: super::native_audio::NativePcmLog,
+    pub webrtc_pcm: super::webrtc_audio::WebRtcPcmLog,
     pub encoded_observers: usize,
-    pub by_receiver: BTreeMap<NativeAudioStream, AudioStream>,
-    pub tracks: BTreeMap<NativeAudioStream, pulsebeam_agent_native::NativeReceiverInfo>,
-    /// Native encoded packet observations, fenced by generation/receiver/SSRC.
+    pub by_receiver: BTreeMap<WebRtcAudioStream, AudioStream>,
+    pub tracks: BTreeMap<WebRtcAudioStream, webrtc_peer::WebRtcReceiverInfo>,
+    /// WebRTC encoded packet observations, fenced by generation/receiver/SSRC.
     /// Sequence holes can include padding omitted by the SFU, not missing audio.
-    /// Native PCM and SDK statistics, not this diagnostic, qualify playout.
-    pub by_stream: BTreeMap<NativeAudioStream, AudioStreamContinuity>,
+    /// WebRTC PCM and SDK statistics, not this diagnostic, qualify playout.
+    pub by_stream: BTreeMap<WebRtcAudioStream, AudioStreamContinuity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NativeAudioStream {
+pub struct WebRtcAudioStream {
     pub generation: u64,
     pub receiver: u64,
     pub ssrc: u32,
 }
 
-/// Sequence numbers actually exposed by the native encoded observer.
+/// Sequence numbers actually exposed by the WebRTC encoded observer.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct AudioStreamContinuity {
     pub packets: u64,
-    /// Largest observed forward sequence hole. Not a native packet-loss verdict.
+    /// Largest observed forward sequence hole. Not a WebRTC packet-loss verdict.
     pub max_seq_gap: u64,
     last_seq: Option<u64>,
 }
 
 impl AudioReceiveLog {
     pub fn begin_window(&mut self) {
-        self.native_pcm.begin_window();
+        self.webrtc_pcm.begin_window();
         for stream in self.by_receiver.values_mut() {
             stream.begin_window();
         }
@@ -1182,7 +1174,7 @@ impl AudioReceiveLog {
 
     fn record(
         &mut self,
-        receiver: &NativeAudioStream,
+        receiver: &WebRtcAudioStream,
         ssrc: u32,
         seq: u16,
         bytes: usize,
@@ -1212,7 +1204,7 @@ impl AudioReceiveLog {
 
     fn record_decoded(
         &mut self,
-        receiver: &NativeAudioStream,
+        receiver: &WebRtcAudioStream,
         samples: usize,
         reference: Option<ReferenceError>,
     ) {
@@ -1222,19 +1214,19 @@ impl AudioReceiveLog {
             .record_decoded(samples, Instant::now(), reference);
     }
 
-    fn record_decoder_error(&mut self, receiver: &NativeAudioStream) {
+    fn record_decoder_error(&mut self, receiver: &WebRtcAudioStream) {
         let stream = self.by_receiver.entry(receiver.clone()).or_default();
         stream.decoder_errors = stream.decoder_errors.saturating_add(1);
     }
 
-    fn record_reference_unavailable(&mut self, receiver: &NativeAudioStream) {
+    fn record_reference_unavailable(&mut self, receiver: &WebRtcAudioStream) {
         self.by_receiver
             .entry(receiver.clone())
             .or_default()
             .reference_unavailable += 1;
     }
 
-    fn record_reference_mismatch(&mut self, receiver: &NativeAudioStream) {
+    fn record_reference_mismatch(&mut self, receiver: &WebRtcAudioStream) {
         let stream = self.by_receiver.entry(receiver.clone()).or_default();
         stream.reference_mismatches = stream.reference_mismatches.saturating_add(1);
     }
@@ -1296,11 +1288,11 @@ impl VideoReceiveStats {
 }
 
 impl VideoReceiveLog {
-    fn record_native_decoded(&mut self, frame: &pulsebeam_agent_native::RemoteFrame, at: Instant) {
-        let pulsebeam_agent_native::OutputFrame::I420 { .. } = &frame.frame else {
-            panic!("native decoded video requires actual I420 output");
+    fn record_webrtc_decoded(&mut self, frame: &webrtc_peer::RemoteFrame, at: Instant) {
+        let webrtc_peer::OutputFrame::I420 { .. } = &frame.frame else {
+            panic!("WebRTC decoded video requires actual I420 output");
         };
-        self.native_decoded.observe(frame, at);
+        self.webrtc_decoded.observe(frame, at);
         self.unattributed_frames += 1;
         // Count real decoded output for shared progress/timing reports. There is
         // no encoded keyframe classification or corpus-origin proof on this path.
@@ -1308,20 +1300,16 @@ impl VideoReceiveLog {
         self.frames = self.frames.saturating_add(1);
     }
 
-    pub fn native_decoded_only(&self) -> bool {
-        self.native_playback_only
-            || (self.native_decoded.has_observations() && !self.native_origin_enabled)
+    pub fn webrtc_decoded_only(&self) -> bool {
+        self.webrtc_playback_only
+            || (self.webrtc_decoded.has_observations() && !self.webrtc_origin_enabled)
     }
 
-    fn record_dual_native_decoded(
-        &mut self,
-        frame: &pulsebeam_agent_native::RemoteFrame,
-        now: Instant,
-    ) {
-        let nontrivial = self.native_decoded.observe(frame, now);
-        self.native_origin.decoded(frame, now, nontrivial);
-        if self.native_playback_only {
-            // Shared progress reports count actual native output, not encoded
+    fn record_dual_webrtc_decoded(&mut self, frame: &webrtc_peer::RemoteFrame, now: Instant) {
+        let nontrivial = self.webrtc_decoded.observe(frame, now);
+        self.webrtc_origin.decoded(frame, now, nontrivial);
+        if self.webrtc_playback_only {
+            // Shared progress reports count actual WebRTC output, not encoded
             // identity samples or a now-disabled independent test decoder.
             self.record_arrival(now);
             self.frames = self.frames.saturating_add(1);
@@ -1411,7 +1399,7 @@ impl VideoReceiveLog {
         Ok(decoded)
     }
 
-    pub fn require_native_temporal_indices(
+    pub fn require_webrtc_temporal_indices(
         &self,
         generation: u64,
         min_frames: u64,
@@ -1425,7 +1413,7 @@ impl VideoReceiveLog {
                     && timeline.decoded.frames >= min_frames
                     && timeline.temporal_indices == expected
             }),
-            "generation {generation}: no native receiver has >= {min_frames} DD frames, >= {min_frames} decoded frames and exactly temporal indices {expected:?}; receivers={:?}",
+            "generation {generation}: no WebRTC receiver has >= {min_frames} DD frames, >= {min_frames} decoded frames and exactly temporal indices {expected:?}; receivers={:?}",
             self.by_receiver
         );
         Ok(())
@@ -1433,12 +1421,12 @@ impl VideoReceiveLog {
 
     pub fn require_not_received_from(&self, publisher: &str) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.native_origin_enabled || !self.native_decoded.has_observations(),
-            "{publisher}: bounded positive native-origin receipts cannot prove cumulative native source absence"
+            !self.webrtc_origin_enabled || !self.webrtc_decoded.has_observations(),
+            "{publisher}: bounded positive native-origin receipts cannot prove cumulative WebRTC source absence"
         );
         anyhow::ensure!(
             self.unattributed_frames == 0,
-            "{publisher}: cannot prove source absence with {} unattributed native frames",
+            "{publisher}: cannot prove source absence with {} unattributed WebRTC frames",
             self.unattributed_frames
         );
         let received = self.frames_from(publisher);
@@ -1471,12 +1459,8 @@ impl VideoReceiveLog {
         }
     }
 
-    fn record(
-        &mut self,
-        publisher: Option<&str>,
-        frame: &pulsebeam_agent_native::RemoteFrame,
-    ) -> bool {
-        let pulsebeam_agent_native::OutputFrame::H264 {
+    fn record(&mut self, publisher: Option<&str>, frame: &webrtc_peer::RemoteFrame) -> bool {
+        let webrtc_peer::OutputFrame::H264 {
             timestamp,
             keyframe,
             payload,
@@ -1492,7 +1476,7 @@ impl VideoReceiveLog {
         self.bytes += u64::try_from(payload.len()).unwrap();
         let timeline = self
             .by_receiver
-            .entry(NativeVideoStream::from(frame))
+            .entry(WebRtcVideoStream::from(frame))
             .or_default();
         timeline.track = Some(frame.track.clone());
         const HISTORY: usize = 512;
@@ -1514,7 +1498,7 @@ impl VideoReceiveLog {
                 if backwards < 90_000 {
                     self.ts_regression_count += 1;
                     if self.ts_regression_count <= 8 {
-                        tracing::warn!(track = ?frame.track, ssrc = ?frame.metadata.ssrc, previous, timestamp, backwards, keyframe, metadata = ?frame.metadata, "native encoded observer timestamp regression");
+                        tracing::warn!(track = ?frame.track, ssrc = ?frame.metadata.ssrc, previous, timestamp, backwards, keyframe, metadata = ?frame.metadata, "WebRTC encoded observer timestamp regression");
                     }
                 }
             }
@@ -1536,7 +1520,7 @@ impl VideoReceiveLog {
             missing_dependency = timeline.seen_keyframe
                 && frame.metadata.dependencies.iter().any(|dependency| {
                     // Older-than-window references are unavailable, not
-                    // evidence that a frame was absent from native output.
+                    // evidence that a frame was absent from WebRTC output.
                     id.checked_sub(*dependency)
                         .is_some_and(|age| (1..=512).contains(&age))
                         && !timeline.seen_dependencies.contains(dependency)
@@ -1552,7 +1536,7 @@ impl VideoReceiveLog {
         }
         if missing_dependency {
             self.non_contiguous += 1;
-            tracing::debug!(track = ?frame.track, timestamp, keyframe, metadata = ?frame.metadata, "native encoded observer missing dependency");
+            tracing::debug!(track = ?frame.track, timestamp, keyframe, metadata = ?frame.metadata, "WebRTC encoded observer missing dependency");
         }
         missing_dependency
     }
@@ -1644,7 +1628,7 @@ impl QualityAudioLooper {
     async fn run(
         self,
         input: AudioInput,
-        mut snapshots: tokio::sync::watch::Receiver<pulsebeam_agent_native::agent_core::Snapshot>,
+        mut snapshots: tokio::sync::watch::Receiver<webrtc_peer::agent_core::Snapshot>,
         sender: ProducerInput,
         pressure: Option<tokio::sync::mpsc::Receiver<PressureInput>>,
     ) {
@@ -1683,7 +1667,7 @@ impl QualityAudioLooper {
                     corpus_frame.region,
                     pulsebeam_testdata::QualityAudioRegion::Active
                 );
-            let frame = pulsebeam_agent_native::OpusFrame {
+            let frame = webrtc_peer::OpusFrame {
                 audio_level: Some(if speaking {
                     self.level_dbov.unsigned_abs()
                 } else {
@@ -1711,7 +1695,7 @@ impl QualityAudioLooper {
                 .unwrap_or_else(|error| {
                     let snapshot = snapshots.borrow();
                     panic!(
-                        "native Opus fixture submission: packet={counter} elapsed={:?} generation={:?} connection={:?}: {error:?}",
+                        "WebRTC Opus fixture submission: packet={counter} elapsed={:?} generation={:?} connection={:?}: {error:?}",
                         started_at.elapsed(), snapshot.generation, snapshot.connection,
                     )
                 });
@@ -1785,9 +1769,9 @@ impl QualityAudioLooper {
             let timestamp_us = sender
                 .capture_time_us()
                 .await
-                .expect("native PCM capture clock");
+                .expect("WebRTC PCM capture clock");
             let frame = InputFrame::Pcm {
-                frame: pulsebeam_agent_native::PcmFrame {
+                frame: webrtc_peer::PcmFrame {
                     sample_rate_hz: 48_000,
                     channels: 1,
                     samples,
@@ -1808,7 +1792,7 @@ impl QualityAudioLooper {
                             .into_iter()
                             .try_fold((0, 0), |(accepted, refused), result| match result {
                                 Ok(()) => Ok((accepted + 1, refused)),
-                                Err(pulsebeam_agent_native::Error::Backpressure) => {
+                                Err(webrtc_peer::Error::Backpressure) => {
                                     Ok((accepted, refused + 1))
                                 }
                                 Err(error) => Err(anyhow::Error::from(error)),
@@ -1819,7 +1803,7 @@ impl QualityAudioLooper {
                 sender
                     .submit(frame)
                     .await
-                    .expect("native PCM fixture admission");
+                    .expect("WebRTC PCM fixture admission");
             }
             counter += 1;
         }
@@ -1883,7 +1867,7 @@ fn record_video_frame(
     decoder: &mut H264ReferenceDecoder,
     decoder_ready: &mut bool,
     retained_publisher: &mut Option<String>,
-    frame: pulsebeam_agent_native::RemoteFrame,
+    frame: webrtc_peer::RemoteFrame,
     corrupt_payload: bool,
 ) {
     record_fixture_video_frame(
@@ -1918,7 +1902,7 @@ fn authenticated_fixture_origin(payload: &[u8], publishers: &FixturePublishers) 
 fn authenticated_fixture_event(
     payload: &[u8],
     publishers: &FixturePublishers,
-    native_temporal_index: Option<i32>,
+    webrtc_temporal_index: Option<i32>,
 ) -> anyhow::Result<Option<provenance::AuthenticatedSourceEvent>> {
     let (event, canonical) = provenance::inspect_event(payload)
         .map_err(|()| anyhow::anyhow!("malformed fixture source event"))?;
@@ -1944,17 +1928,17 @@ fn authenticated_fixture_event(
         captured: supplied.captured,
         dimensions: supplied.dimensions,
         pixel_sample: supplied.pixel_sample,
-        native_temporal_index,
+        webrtc_temporal_index,
     }))
 }
 
-fn record_native_fixture_sample(
+fn record_webrtc_fixture_sample(
     log: &Arc<Mutex<VideoReceiveLog>>,
     publishers: &FixturePublishers,
-    frame: &pulsebeam_agent_native::RemoteFrame,
+    frame: &webrtc_peer::RemoteFrame,
 ) {
-    let pulsebeam_agent_native::OutputFrame::H264 { payload, .. } = &frame.frame else {
-        panic!("native source sample requires an encoded access unit");
+    let webrtc_peer::OutputFrame::H264 { payload, .. } = &frame.frame else {
+        panic!("WebRTC source sample requires an encoded access unit");
     };
     let origin = authenticated_fixture_origin(payload, publishers);
     let publisher = origin
@@ -1962,12 +1946,12 @@ fn record_native_fixture_sample(
         .and_then(|origin| publishers.get(origin))
         .map(|source| source.participant_id.as_str());
     let mut observed = log.lock().unwrap();
-    if !observed.native_encoded_callback_enabled {
-        observed.native_origin.encoded(frame, origin.as_deref());
+    if !observed.webrtc_encoded_callback_enabled {
+        observed.webrtc_origin.encoded(frame, origin.as_deref());
     }
     // Retain observed-slot/encoded diagnostics, but neither independently decode
     // nor turn polling loss into an application-generated keyframe request.
-    if !observed.native_encoded_callback_enabled {
+    if !observed.webrtc_encoded_callback_enabled {
         observed.record(publisher, frame);
     }
 }
@@ -1978,10 +1962,10 @@ fn record_fixture_video_frame(
     decoder: &mut H264ReferenceDecoder,
     decoder_ready: &mut bool,
     retained_publisher: &mut Option<String>,
-    frame: pulsebeam_agent_native::RemoteFrame,
+    frame: webrtc_peer::RemoteFrame,
     corrupt_payload: bool,
 ) {
-    let pulsebeam_agent_native::OutputFrame::H264 {
+    let webrtc_peer::OutputFrame::H264 {
         keyframe, payload, ..
     } = &frame.frame
     else {
@@ -2019,12 +2003,12 @@ fn record_fixture_video_frame(
         .or(retained_publisher.as_deref());
     let missing_dependency = {
         let mut observed = log.lock().unwrap();
-        if observed.native_origin_enabled && !observed.native_encoded_callback_enabled {
+        if observed.webrtc_origin_enabled && !observed.webrtc_encoded_callback_enabled {
             observed
-                .native_origin
+                .webrtc_origin
                 .encoded(&frame, marker.filter(|_| authenticated.is_some()));
         }
-        if observed.native_encoded_callback_enabled {
+        if observed.webrtc_encoded_callback_enabled {
             false
         } else {
             observed.record(publisher, &frame)
@@ -2071,7 +2055,7 @@ fn record_fixture_video_frame(
             let identity = reference.map(|(_, source, layer)| (source, layer));
             let timeline = log
                 .by_receiver
-                .entry(NativeVideoStream::from(&frame))
+                .entry(WebRtcVideoStream::from(&frame))
                 .or_default();
             timeline.decoded.record(
                 observation.width,
@@ -2117,7 +2101,7 @@ fn record_fixture_video_frame(
         Err(DecodeError::Decoder(error)) => {
             let mut log = log.lock().unwrap();
             if log.decoder_errors < 8 {
-                tracing::warn!(track = ?frame.track, metadata = ?frame.metadata, is_keyframe, ?error, "independent decoder rejected a native owned frame");
+                tracing::warn!(track = ?frame.track, metadata = ?frame.metadata, is_keyframe, ?error, "independent decoder rejected a WebRTC owned frame");
             }
             log.record_decoder_error(publisher, is_keyframe);
         }
@@ -2227,17 +2211,17 @@ mod tests {
         timestamp: u32,
         keyframe: bool,
         payload: Vec<u8>,
-    ) -> pulsebeam_agent_native::RemoteFrame {
-        pulsebeam_agent_native::RemoteFrame {
-            track: pulsebeam_agent_native::NativeReceiverInfo {
+    ) -> webrtc_peer::RemoteFrame {
+        webrtc_peer::RemoteFrame {
+            track: webrtc_peer::WebRtcReceiverInfo {
                 generation: 1,
                 receiver,
                 publication_id: "unit-native-track".into(),
                 mid: "v0".into(),
                 media_index: 0,
             },
-            metadata: pulsebeam_agent_native::FrameMetadata::default(),
-            frame: pulsebeam_agent_native::OutputFrame::H264 {
+            metadata: webrtc_peer::FrameMetadata::default(),
+            frame: webrtc_peer::OutputFrame::H264 {
                 timestamp,
                 keyframe,
                 payload,
@@ -2246,13 +2230,13 @@ mod tests {
     }
 
     #[test]
-    fn polling_loss_does_not_revoke_independent_native_callback_evidence() {
+    fn polling_loss_does_not_revoke_independent_webrtc_callback_evidence() {
         let start = Instant::now();
         let mut encoded = owned_video(1, 90_000, true, vec![]);
         encoded.metadata.rtp_timestamp = Some(90_000);
         let mut decoded = encoded.clone();
-        decoded.frame = pulsebeam_agent_native::OutputFrame::I420 {
-            frame: pulsebeam_agent_native::I420Frame {
+        decoded.frame = webrtc_peer::OutputFrame::I420 {
+            frame: webrtc_peer::I420Frame {
                 width: 4,
                 height: 4,
                 timestamp_us: 1,
@@ -2261,40 +2245,40 @@ mod tests {
             },
         };
         let log = Arc::new(Mutex::new(VideoReceiveLog {
-            native_callback_enabled: true,
-            native_encoded_callback_enabled: true,
-            native_playback_only: true,
+            webrtc_callback_enabled: true,
+            webrtc_encoded_callback_enabled: true,
+            webrtc_playback_only: true,
             ..VideoReceiveLog::default()
         }));
         {
             let mut observed = log.lock().unwrap();
             observed
-                .native_origin
+                .webrtc_origin
                 .encoded(&encoded, Some("admission/v0"));
             observed
-                .native_origin
+                .webrtc_origin
                 .decoded(&decoded, start + Duration::from_millis(1), true);
         }
         let mut streams = HashMap::new();
-        record_video_drop(&log, &mut streams, 1, "native SDK sink", false);
+        record_video_drop(&log, &mut streams, 1, "WebRTC SDK sink", false);
         assert_eq!(log.lock().unwrap().non_contiguous, 0);
         assert!(
             log.lock()
                 .unwrap()
-                .native_origin
+                .webrtc_origin
                 .require_since("admission/v0", 1, start, 1, (4, 4))
                 .is_ok()
         );
         // Without independent callbacks the same loss MUST revoke polling
-        // evidence. Actual native metadata loss uses this same fail-closed
+        // evidence. Actual WebRTC metadata loss uses this same fail-closed
         // correlation reset even when independent capture is enabled.
-        log.lock().unwrap().native_encoded_callback_enabled = false;
-        record_video_drop(&log, &mut streams, 1, "native SDK sink", false);
+        log.lock().unwrap().webrtc_encoded_callback_enabled = false;
+        record_video_drop(&log, &mut streams, 1, "WebRTC SDK sink", false);
         assert_eq!(log.lock().unwrap().non_contiguous, 1);
         assert!(
             log.lock()
                 .unwrap()
-                .native_origin
+                .webrtc_origin
                 .require_since("admission/v0", 1, start, 1, (4, 4))
                 .is_err()
         );
@@ -2326,7 +2310,7 @@ mod tests {
         assert!(matching_video_inputs(&[0, 0, 0, 1, 0x65, 0xff], &references).is_empty());
 
         // The real observer path must count only unique content, even if the
-        // native track happens to carry the name of a different publisher.
+        // WebRTC track happens to carry the name of a different publisher.
         let references = Arc::new(Mutex::new(references));
         let log = Arc::new(Mutex::new(VideoReceiveLog::default()));
         for (index, publisher) in ["ann", "ben", "cal"].into_iter().enumerate() {
@@ -2444,15 +2428,15 @@ mod tests {
     }
 
     #[test]
-    fn native_playback_progress_counts_actual_native_callbacks() {
+    fn webrtc_playback_progress_counts_actual_webrtc_callbacks() {
         let mut log = VideoReceiveLog {
-            native_playback_only: true,
+            webrtc_playback_only: true,
             ..VideoReceiveLog::default()
         };
         let mut frame = owned_video(1, 90_000, true, vec![]);
         frame.metadata.rtp_timestamp = Some(90_000);
-        frame.frame = pulsebeam_agent_native::OutputFrame::I420 {
-            frame: pulsebeam_agent_native::I420Frame {
+        frame.frame = webrtc_peer::OutputFrame::I420 {
+            frame: webrtc_peer::I420Frame {
                 width: 4,
                 height: 4,
                 timestamp_us: 0,
@@ -2460,7 +2444,7 @@ mod tests {
                 rotation_degrees: 0,
             },
         };
-        log.record_dual_native_decoded(&frame, Instant::now());
+        log.record_dual_webrtc_decoded(&frame, Instant::now());
         assert_eq!(log.frames, 1);
         assert!(log.first_frame_at.is_some());
         assert!(log.decoded_by_publisher.is_empty());
@@ -2500,7 +2484,7 @@ mod tests {
         let mut decoder = H264ReferenceDecoder::new("wire", "fixture");
         let mut ready = false;
         let mut retained = None;
-        // Keep the exact same native receiver and SSRC while changing sources.
+        // Keep the exact same WebRTC receiver and SSRC while changing sources.
         // A familiar marker with unknown bytes, and an unmarked AU after a
         // valid source, must both lose attribution rather than inherit it.
         let unmatched = generic_video_reference(&[Some("f".into())]);
@@ -2513,8 +2497,8 @@ mod tests {
             (Some("unregistered"), &input.frames[0], None),
         ];
         let native_log = Arc::new(Mutex::new(VideoReceiveLog {
-            native_playback_only: true,
-            native_origin_enabled: true,
+            webrtc_playback_only: true,
+            webrtc_origin_enabled: true,
             ..VideoReceiveLog::default()
         }));
         for (index, (publisher, payload, expected)) in cases.into_iter().enumerate() {
@@ -2527,7 +2511,7 @@ mod tests {
                 expected
             );
             let frame = owned_video(1, u32::try_from(index).unwrap() * 90_000, true, payload);
-            record_native_fixture_sample(&native_log, &publishers, &frame);
+            record_webrtc_fixture_sample(&native_log, &publishers, &frame);
             record_fixture_video_frame(
                 &log,
                 FixtureOracle {
@@ -2555,7 +2539,7 @@ mod tests {
             "source sampling does not independently decode"
         );
         assert!(
-            native_log.native_decoded_only(),
+            native_log.webrtc_decoded_only(),
             "encoded quality assertions cannot use source-only samples"
         );
         let log = log.lock().unwrap();
@@ -2738,11 +2722,11 @@ mod tests {
     }
 
     #[test]
-    fn native_decoded_progress_is_reported_without_publisher_or_codec_error_claims() {
+    fn webrtc_decoded_progress_is_reported_without_publisher_or_codec_error_claims() {
         let mut frame = owned_video(1, 1, false, vec![]);
         frame.metadata.rtp_timestamp = Some(1);
-        frame.frame = pulsebeam_agent_native::OutputFrame::I420 {
-            frame: pulsebeam_agent_native::I420Frame {
+        frame.frame = webrtc_peer::OutputFrame::I420 {
+            frame: webrtc_peer::I420Frame {
                 width: 2,
                 height: 2,
                 timestamp_us: 1000,
@@ -2751,17 +2735,17 @@ mod tests {
             },
         };
         let mut log = VideoReceiveLog::default();
-        log.record_native_decoded(&frame, Instant::now());
+        log.record_webrtc_decoded(&frame, Instant::now());
         assert_eq!(log.stats().frames, 1);
         assert!(log.stats().first_frame_at.is_some());
-        assert!(log.native_decoded.has_observations());
+        assert!(log.webrtc_decoded.has_observations());
         assert!(log.by_publisher.is_empty());
         assert!(log.require_not_received_from("foreign").is_err());
         let mut dual = VideoReceiveLog {
-            native_origin_enabled: true,
+            webrtc_origin_enabled: true,
             ..VideoReceiveLog::default()
         };
-        dual.record_dual_native_decoded(&frame, Instant::now());
+        dual.record_dual_webrtc_decoded(&frame, Instant::now());
         assert_eq!(
             dual.stats().frames,
             0,
@@ -2773,12 +2757,12 @@ mod tests {
         );
         assert!(
             dual.require_not_received_from("foreign").is_err(),
-            "positive native receipts are not an absence oracle"
+            "positive WebRTC receipts are not an absence oracle"
         );
     }
 
     #[test]
-    fn native_timestamp_wrap_and_independent_receivers_do_not_regress() {
+    fn webrtc_timestamp_wrap_and_independent_receivers_do_not_regress() {
         let mut log = VideoReceiveLog::default();
         for frame in [
             owned_video(1, u32::MAX - 2, true, vec![]),
@@ -2815,7 +2799,7 @@ mod tests {
     }
 
     #[test]
-    fn source_absence_requires_no_unattributed_native_video() {
+    fn source_absence_requires_no_unattributed_webrtc_video() {
         let mut log = VideoReceiveLog::default();
         assert!(log.require_not_received_from("foreign").is_ok());
         log.record(None, &owned_video(1, 90_000, true, vec![]));
@@ -2825,15 +2809,15 @@ mod tests {
     }
 
     #[test]
-    fn native_dd_reference_gaps_and_metadata_absence_are_distinct() {
+    fn webrtc_dd_reference_gaps_and_metadata_absence_are_distinct() {
         let mut log = VideoReceiveLog::default();
         let mut frame = owned_video(1, 0, true, vec![]);
         frame.metadata.frame_id = Some(10);
         frame.metadata.temporal_index = Some(0);
         frame.metadata.decode_target_indications =
-            vec![pulsebeam_agent_native::DecodeTargetIndication::Required];
+            vec![webrtc_peer::DecodeTargetIndication::Required];
         assert!(!log.record(None, &frame));
-        frame.frame = pulsebeam_agent_native::OutputFrame::H264 {
+        frame.frame = webrtc_peer::OutputFrame::H264 {
             timestamp: 3_000,
             keyframe: false,
             payload: vec![],
@@ -2848,7 +2832,7 @@ mod tests {
         let mut undescribed = owned_video(2, 0, true, vec![]);
         undescribed.metadata.temporal_index = Some(0);
         assert!(!log.record(None, &undescribed));
-        let unknown = &log.by_receiver[&NativeVideoStream::from(&undescribed)];
+        let unknown = &log.by_receiver[&WebRtcVideoStream::from(&undescribed)];
         assert_eq!(unknown.dd_frames, 0);
         assert!(unknown.temporal_indices.is_empty());
         assert_eq!(log.non_contiguous, 1);
@@ -2859,14 +2843,14 @@ mod tests {
     fn temporal_witness_requires_real_dd_decode_indices_and_generation() {
         let mut log = VideoReceiveLog::default();
         let frame = owned_video(1, 0, true, vec![]);
-        let identity = NativeVideoStream::from(&frame);
+        let identity = WebRtcVideoStream::from(&frame);
         let generation = identity.generation;
         let timeline = log.by_receiver.entry(identity.clone()).or_default();
         timeline.dd_frames = 10;
         timeline.decoded.frames = 10;
         timeline.temporal_indices.insert(0);
         assert!(
-            log.require_native_temporal_indices(generation, 10, &[0, 1, 2])
+            log.require_webrtc_temporal_indices(generation, 10, &[0, 1, 2])
                 .is_err()
         );
         log.by_receiver
@@ -2875,60 +2859,59 @@ mod tests {
             .temporal_indices
             .extend([1, 2]);
         assert!(
-            log.require_native_temporal_indices(generation, 10, &[0, 1, 2])
+            log.require_webrtc_temporal_indices(generation, 10, &[0, 1, 2])
                 .is_ok()
         );
         assert!(
-            log.require_native_temporal_indices(generation + 1, 10, &[0, 1, 2])
+            log.require_webrtc_temporal_indices(generation + 1, 10, &[0, 1, 2])
                 .is_err()
         );
         log.by_receiver.get_mut(&identity).unwrap().dd_frames = 0;
         assert!(
-            log.require_native_temporal_indices(generation, 10, &[0, 1, 2])
+            log.require_webrtc_temporal_indices(generation, 10, &[0, 1, 2])
                 .is_err()
         );
         log.by_receiver.get_mut(&identity).unwrap().dd_frames = 10;
         log.by_receiver.get_mut(&identity).unwrap().decoded.frames = 0;
         assert!(
-            log.require_native_temporal_indices(generation, 10, &[0, 1, 2])
+            log.require_webrtc_temporal_indices(generation, 10, &[0, 1, 2])
                 .is_err()
         );
     }
 
     #[test]
-    fn native_traffic_projection_keeps_absent_fields_unavailable() {
-        let report = pulsebeam_agent_native::NativeStatistics {
+    fn webrtc_traffic_projection_keeps_absent_fields_unavailable() {
+        let report = webrtc_peer::WebRtcStatistics {
             generation: 7,
             timestamp_us: 123,
             report_json: br#"[{"type":"transport","bytesSent":0,"bytesReceived":42},
                 {"type":"outbound-rtp","kind":"video","pliCount":3}]"#
                 .to_vec(),
         };
-        let stats = NativeTrafficStatistics::from_report(&report).unwrap();
+        let stats = WebRtcTrafficStatistics::from_report(&report).unwrap();
         assert_eq!((stats.generation, stats.timestamp_us), (7, 123));
         assert_eq!(stats.bytes_sent, Some(0));
         assert_eq!(stats.bytes_received, Some(42));
         assert_eq!(stats.keyframe_requests, Some(3));
-        let empty =
-            NativeTrafficStatistics::from_report(&pulsebeam_agent_native::NativeStatistics {
-                report_json: b"[]".to_vec(),
-                ..report
-            })
-            .unwrap();
+        let empty = WebRtcTrafficStatistics::from_report(&webrtc_peer::WebRtcStatistics {
+            report_json: b"[]".to_vec(),
+            ..report
+        })
+        .unwrap();
         assert_eq!(empty.bytes_sent, None);
         assert_eq!(empty.bytes_received, None);
         assert_eq!(empty.keyframe_requests, None);
     }
 
     #[test]
-    fn native_traffic_updates_preserve_publication_reset_and_freshness() {
-        let report = pulsebeam_agent_native::NativeStatistics {
+    fn webrtc_traffic_updates_preserve_publication_reset_and_freshness() {
+        let report = webrtc_peer::WebRtcStatistics {
             generation: 7,
             timestamp_us: 123,
             report_json: br#"[{"type":"transport","bytesSent":10,"bytesReceived":42}]"#.to_vec(),
         };
         let (sender, receiver) = tokio::sync::watch::channel(Some(report.clone()));
-        let mut updates = NativeTrafficUpdates::new(receiver);
+        let mut updates = WebRtcTrafficUpdates::new(receiver);
         let first = updates.take_changed().unwrap().unwrap().unwrap();
         assert_eq!((first.generation, first.timestamp_us), (7, 123));
         assert!(updates.take_changed().unwrap().is_none());
@@ -2943,7 +2926,7 @@ mod tests {
         sender.send_replace(None);
         assert!(updates.take_changed().unwrap().unwrap().is_none());
         assert!(updates.take_changed().unwrap().is_none());
-        sender.send_replace(Some(pulsebeam_agent_native::NativeStatistics {
+        sender.send_replace(Some(webrtc_peer::WebRtcStatistics {
             generation: 8,
             timestamp_us: 124,
             ..report.clone()
@@ -2954,7 +2937,7 @@ mod tests {
                 .interval_delta(Some(&first), |stats| stats.bytes_received)
                 .is_err()
         );
-        sender.send_replace(Some(pulsebeam_agent_native::NativeStatistics {
+        sender.send_replace(Some(webrtc_peer::WebRtcStatistics {
             report_json: b"malformed".to_vec(),
             ..report
         }));
@@ -2964,9 +2947,9 @@ mod tests {
     }
 
     #[test]
-    fn native_video_witness_needs_old_source_frames_not_transport_padding_or_new_ssrc() {
+    fn webrtc_video_witness_needs_old_source_frames_not_transport_padding_or_new_ssrc() {
         // Statistics projection only, never synthesized as RTC input.
-        let baseline = NativeTrafficStatistics::from_report(&pulsebeam_agent_native::NativeStatistics {
+        let baseline = WebRtcTrafficStatistics::from_report(&webrtc_peer::WebRtcStatistics {
             generation: 7, timestamp_us: 10,
             report_json: br#"[{"type":"media-source","id":"SV1","kind":"video","trackIdentifier":"v0"},
                 {"type":"outbound-rtp","kind":"video","ssrc":10,"mediaSourceId":"SV1","bytesSent":100,"packetsSent":5,"framesSent":1},
@@ -3002,9 +2985,9 @@ mod tests {
     }
 
     #[test]
-    fn initial_native_baseline_uses_only_a_real_in_window_same_generation_counter() {
+    fn initial_webrtc_baseline_uses_only_a_real_in_window_same_generation_counter() {
         let now = Instant::now();
-        let sample = NativeTrafficStatistics {
+        let sample = WebRtcTrafficStatistics {
             generation: 1,
             timestamp_us: 10,
             bytes_sent: Some(100),
@@ -3013,7 +2996,7 @@ mod tests {
             outbound_video: BTreeMap::new(),
             report_json: vec![],
         };
-        let mut baseline = NativeTrafficBaseline::default();
+        let mut baseline = WebRtcTrafficBaseline::default();
         baseline.begin(None, Some(1), now + Duration::from_millis(10));
         baseline.observe(&sample, now);
         assert!(
@@ -3022,14 +3005,14 @@ mod tests {
         );
         let at = now + Duration::from_millis(20);
         baseline.observe(
-            &NativeTrafficStatistics {
+            &WebRtcTrafficStatistics {
                 generation: 2,
                 ..sample.clone()
             },
             at,
         );
         baseline.observe(
-            &NativeTrafficStatistics {
+            &WebRtcTrafficStatistics {
                 bytes_sent: None,
                 ..sample.clone()
             },
@@ -3040,7 +3023,7 @@ mod tests {
             "epoch or missing field cannot become zero"
         );
         baseline.observe(&sample, at);
-        let ending = NativeTrafficStatistics {
+        let ending = WebRtcTrafficStatistics {
             timestamp_us: 20,
             bytes_sent: Some(150),
             ..sample.clone()
@@ -3060,8 +3043,8 @@ mod tests {
     }
 
     #[test]
-    fn native_interval_rejects_missing_stale_reset_and_regressing_samples() {
-        let baseline = NativeTrafficStatistics {
+    fn webrtc_interval_rejects_missing_stale_reset_and_regressing_samples() {
+        let baseline = WebRtcTrafficStatistics {
             generation: 1,
             timestamp_us: 10,
             bytes_sent: Some(100),
@@ -3070,12 +3053,12 @@ mod tests {
             outbound_video: BTreeMap::new(),
             report_json: vec![],
         };
-        let mut current = NativeTrafficStatistics {
+        let mut current = WebRtcTrafficStatistics {
             timestamp_us: 20,
             bytes_received: Some(250),
             ..baseline.clone()
         };
-        let received: fn(&NativeTrafficStatistics) -> Option<u64> = |stats| stats.bytes_received;
+        let received: fn(&WebRtcTrafficStatistics) -> Option<u64> = |stats| stats.bytes_received;
         assert_eq!(current.interval_delta(Some(&baseline), received), Ok(50));
         assert!(current.interval_delta(None, received).is_err());
         current.timestamp_us = 10;
@@ -3201,14 +3184,14 @@ impl OpusReceiver {
         &mut self,
         payload: &[u8],
         log: &Arc<Mutex<AudioReceiveLog>>,
-        publisher: &NativeAudioStream,
+        publisher: &WebRtcAudioStream,
     ) {
         let reference = self.prepared.encoded_frames.get(payload).and_then(|index| {
             self.prepared
                 .corpus
                 .reference_frame(&self.prepared.reference, *index)
         });
-        // Native RTP timestamp origins are not the application's input origin.
+        // WebRTC RTP timestamp origins are not the application's input origin.
         // Match authentic bytes, not a guessed random sender timestamp offset.
         if reference.is_none() {
             log.lock().unwrap().record_reference_unavailable(publisher);
@@ -3238,7 +3221,7 @@ pub struct RequestedVideo {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NativeOutboundVideo {
+pub struct WebRtcOutboundVideo {
     /// Resolved through the report's actual mediaSourceId -> trackIdentifier.
     pub slot: Option<String>,
     pub bytes_sent: Option<u64>,
@@ -3247,19 +3230,19 @@ pub struct NativeOutboundVideo {
 }
 
 /// A real starting sample, never an invented zero. If a window begins before
-/// native statistics exist, retain the first usable report INSIDE that window.
+/// WebRTC statistics exist, retain the first usable report INSIDE that window.
 /// Its shorter measured interval makes the original byte threshold stricter;
 /// neither the window nor its deadline is extended.
 #[derive(Default, Debug)]
-pub struct NativeTrafficBaseline {
-    sample: Option<NativeTrafficStatistics>,
+pub struct WebRtcTrafficBaseline {
+    sample: Option<WebRtcTrafficStatistics>,
     expected_generation: Option<u64>,
     opened_at: Option<Instant>,
 }
-impl NativeTrafficBaseline {
+impl WebRtcTrafficBaseline {
     pub fn begin(
         &mut self,
-        sample: Option<NativeTrafficStatistics>,
+        sample: Option<WebRtcTrafficStatistics>,
         generation: Option<u64>,
         at: Instant,
     ) {
@@ -3269,7 +3252,7 @@ impl NativeTrafficBaseline {
         self.opened_at = Some(at);
     }
 
-    pub fn observe(&mut self, sample: &NativeTrafficStatistics, at: Instant) {
+    pub fn observe(&mut self, sample: &WebRtcTrafficStatistics, at: Instant) {
         if self.sample.is_none()
             && self.opened_at.is_some_and(|opened| at >= opened)
             && self
@@ -3283,25 +3266,25 @@ impl NativeTrafficBaseline {
         }
     }
 
-    pub fn sample(&self) -> Option<&NativeTrafficStatistics> {
+    pub fn sample(&self) -> Option<&WebRtcTrafficStatistics> {
         self.sample.as_ref()
     }
 }
 
-struct NativeTrafficUpdates {
-    reports: tokio::sync::watch::Receiver<Option<pulsebeam_agent_native::NativeStatistics>>,
+struct WebRtcTrafficUpdates {
+    reports: tokio::sync::watch::Receiver<Option<webrtc_peer::WebRtcStatistics>>,
 }
 
-impl NativeTrafficUpdates {
+impl WebRtcTrafficUpdates {
     fn new(
-        mut reports: tokio::sync::watch::Receiver<Option<pulsebeam_agent_native::NativeStatistics>>,
+        mut reports: tokio::sync::watch::Receiver<Option<webrtc_peer::WebRtcStatistics>>,
     ) -> Self {
         reports.mark_changed();
         Self { reports }
     }
 
     // Outer None means no publication; Some(None) is an explicit generation reset.
-    fn take_changed(&mut self) -> anyhow::Result<Option<Option<NativeTrafficStatistics>>> {
+    fn take_changed(&mut self) -> anyhow::Result<Option<Option<WebRtcTrafficStatistics>>> {
         if !self.reports.has_changed()? {
             return Ok(None);
         }
@@ -3309,25 +3292,25 @@ impl NativeTrafficUpdates {
         Ok(Some(
             sample
                 .as_ref()
-                .map(NativeTrafficStatistics::from_report)
+                .map(WebRtcTrafficStatistics::from_report)
                 .transpose()?,
         ))
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct NativeTrafficStatistics {
+pub struct WebRtcTrafficStatistics {
     pub generation: u64,
     pub timestamp_us: i64,
     pub bytes_sent: Option<u64>,
     pub bytes_received: Option<u64>,
     /// Actual outbound-video RTCStats PLI count, not producer feedback polls.
     pub keyframe_requests: Option<u64>,
-    pub outbound_video: BTreeMap<u32, NativeOutboundVideo>,
+    pub outbound_video: BTreeMap<u32, WebRtcOutboundVideo>,
     /// Retain the actual report for failure diagnostics, not reconstructed stats.
     pub report_json: Vec<u8>,
 }
-impl NativeTrafficStatistics {
+impl WebRtcTrafficStatistics {
     pub fn has_video_sender(&self, slot: &str) -> bool {
         self.outbound_video.values().any(|video| {
             video.slot.as_deref() == Some(slot)
@@ -3337,14 +3320,14 @@ impl NativeTrafficStatistics {
         })
     }
 
-    /// Progress on a previously observed native sender, not just padding,
+    /// Progress on a previously observed WebRTC sender, not just padding,
     /// retransmissions, control bytes, or a replacement generation's counters.
     pub fn video_progress_since(&self, baseline: &Self, slot: &str) -> Result<bool, String> {
         if self.generation != baseline.generation {
-            return Err("native video sample crossed generations".into());
+            return Err("WebRTC video sample crossed generations".into());
         }
         if self.timestamp_us <= baseline.timestamp_us {
-            return Err("native video ending report is not fresh".into());
+            return Err("WebRTC video ending report is not fresh".into());
         }
         let mut observed = false;
         let mut progress = false;
@@ -3357,15 +3340,15 @@ impl NativeTrafficStatistics {
             let after = self
                 .outbound_video
                 .get(ssrc)
-                .ok_or("old native video SSRC disappeared")?;
+                .ok_or("old WebRTC video SSRC disappeared")?;
             if after.slot != before.slot {
-                return Err("native video SSRC changed source slot".into());
+                return Err("WebRTC video SSRC changed source slot".into());
             }
             let delta = |after: Option<u64>, before: Option<u64>| {
                 after
-                    .ok_or("native video counter unavailable")?
-                    .checked_sub(before.ok_or("native video baseline counter unavailable")?)
-                    .ok_or("native video counter regressed")
+                    .ok_or("WebRTC video counter unavailable")?
+                    .checked_sub(before.ok_or("WebRTC video baseline counter unavailable")?)
+                    .ok_or("WebRTC video counter regressed")
             };
             let bytes = delta(after.bytes_sent, before.bytes_sent)?;
             let packets = delta(after.packets_sent, before.packets_sent)?;
@@ -3373,7 +3356,7 @@ impl NativeTrafficStatistics {
             progress |= bytes > 0 && packets > 0 && frames > 0;
         }
         if !observed {
-            return Err("native video baseline has no identified source sender".into());
+            return Err("WebRTC video baseline has no identified source sender".into());
         }
         Ok(progress)
     }
@@ -3383,25 +3366,25 @@ impl NativeTrafficStatistics {
         baseline: Option<&Self>,
         field: fn(&Self) -> Option<u64>,
     ) -> Result<u64, String> {
-        let baseline = baseline.ok_or("native interval starting sample unavailable")?;
+        let baseline = baseline.ok_or("WebRTC interval starting sample unavailable")?;
         if baseline.generation != self.generation {
-            return Err("native interval crossed generations".into());
+            return Err("WebRTC interval crossed generations".into());
         }
         if self.timestamp_us <= baseline.timestamp_us {
-            return Err("native interval ending report is not fresh".into());
+            return Err("WebRTC interval ending report is not fresh".into());
         }
-        let start = field(baseline).ok_or("native interval starting field unavailable")?;
-        let end = field(self).ok_or("native interval ending field unavailable")?;
+        let start = field(baseline).ok_or("WebRTC interval starting field unavailable")?;
+        let end = field(self).ok_or("WebRTC interval ending field unavailable")?;
         end.checked_sub(start)
-            .ok_or_else(|| "native cumulative counter regressed".into())
+            .ok_or_else(|| "WebRTC cumulative counter regressed".into())
     }
 
-    fn from_report(report: &pulsebeam_agent_native::NativeStatistics) -> anyhow::Result<Self> {
+    fn from_report(report: &webrtc_peer::WebRtcStatistics) -> anyhow::Result<Self> {
         let json: serde_json::Value = serde_json::from_slice(&report.report_json)?;
         let records: Vec<_> = match &json {
             serde_json::Value::Array(records) => records.iter().collect(),
             serde_json::Value::Object(records) => records.values().collect(),
-            _ => anyhow::bail!("native RTC statistics are not a collection"),
+            _ => anyhow::bail!("WebRTC RTC statistics are not a collection"),
         };
         fn sum<'a>(
             records: impl Iterator<Item = &'a serde_json::Value>,
@@ -3462,7 +3445,7 @@ impl NativeTrafficStatistics {
                         .and_then(|source| source.get("trackIdentifier"))
                         .and_then(|value| value.as_str())
                         .map(str::to_owned);
-                    let sender = NativeOutboundVideo {
+                    let sender = WebRtcOutboundVideo {
                         slot,
                         bytes_sent: record.get("bytesSent").and_then(serde_json::Value::as_u64),
                         packets_sent: record
@@ -3472,7 +3455,7 @@ impl NativeTrafficStatistics {
                     };
                     anyhow::ensure!(
                         video.insert(ssrc, sender).is_none(),
-                        "duplicate native outbound video SSRC"
+                        "duplicate WebRTC outbound video SSRC"
                     );
                 }
                 video
@@ -3484,7 +3467,7 @@ impl NativeTrafficStatistics {
 
 #[derive(Clone, Debug)]
 pub struct OwnedReceiverEvidence {
-    pub track: pulsebeam_agent_native::NativeReceiverInfo,
+    pub track: webrtc_peer::WebRtcReceiverInfo,
     pub publication: CatalogPublication,
 }
 
@@ -3500,8 +3483,8 @@ struct ReceiverObservation {
 impl ReceiverObservation {
     fn new(
         receivers: OwnedReceivers,
-        remote: &pulsebeam_agent_native::RemoteMedia,
-        snapshot: &pulsebeam_agent_native::agent_core::Snapshot,
+        remote: &webrtc_peer::RemoteMedia,
+        snapshot: &webrtc_peer::agent_core::Snapshot,
         kind: MediaKind,
         known_publication: Option<&CatalogPublication>,
     ) -> Self {
@@ -3527,7 +3510,7 @@ impl ReceiverObservation {
         }
     }
 
-    fn track(&self, track: pulsebeam_agent_native::NativeReceiverInfo) {
+    fn track(&self, track: webrtc_peer::WebRtcReceiverInfo) {
         assert_eq!((track.generation, track.receiver), self.key);
         if let Some(publication) = &self.publication {
             self.receivers.lock().unwrap().insert(
@@ -3563,16 +3546,16 @@ impl Drop for ReceiverObservation {
 #[derive(Clone, Debug, Default)]
 pub struct ClientObservation {
     pub admission: Option<pulsebeam_core::identity::ConnectionId>,
-    pub snapshot: pulsebeam_agent_native::agent_core::Snapshot,
+    pub snapshot: webrtc_peer::agent_core::Snapshot,
     pub participants: BTreeSet<String>,
     pub publications: BTreeMap<String, CatalogPublication>,
     pub catalog_complete: bool,
     pub admitted_media: Vec<CatalogPublication>,
     pub owned_receivers: Vec<OwnedReceiverEvidence>,
     pub data_publishers:
-        BTreeMap<TopicPublisher, pulsebeam_agent_native::agent_core::ffi::DataPublicationState>,
+        BTreeMap<TopicPublisher, webrtc_peer::agent_core::ffi::DataPublicationState>,
     pub data_subscribers:
-        BTreeMap<TopicSubscriber, pulsebeam_agent_native::agent_core::ffi::DataSubscriptionState>,
+        BTreeMap<TopicSubscriber, webrtc_peer::agent_core::ffi::DataSubscriptionState>,
     pub data_catalog: BTreeMap<(String, TopicPublisher), String>,
     pub sent_data_units: BTreeMap<TopicPublisher, u64>,
     pub video_operation: u64,
@@ -3601,21 +3584,21 @@ impl ClientObservation {
 }
 
 #[derive(Default)]
-struct NativeEventLog {
+struct WebRtcEventLog {
     topics: Vec<(String, DataEvent)>,
     failure: Option<String>,
     closed: bool,
 }
 
-struct NativeEventCollector {
-    log: Arc<Mutex<NativeEventLog>>,
+struct WebRtcEventCollector {
+    log: Arc<Mutex<WebRtcEventLog>>,
     changed: Arc<tokio::sync::Notify>,
     task: JoinSet<()>,
 }
 
-impl NativeEventCollector {
-    fn new(events: pulsebeam_agent_native::ObservationStream<AgentEvent>) -> Self {
-        let log = Arc::new(Mutex::new(NativeEventLog::default()));
+impl WebRtcEventCollector {
+    fn new(events: webrtc_peer::ObservationStream<AgentEvent>) -> Self {
+        let log = Arc::new(Mutex::new(WebRtcEventLog::default()));
         let changed = Arc::new(tokio::sync::Notify::new());
         let mut task = JoinSet::new();
         let output = log.clone();
@@ -3625,23 +3608,21 @@ impl NativeEventCollector {
                 let update = events.next().await;
                 let mut log = output.lock().unwrap();
                 match update {
-                    pulsebeam_agent_native::StreamUpdate::Value(AgentEvent::Core(
-                        pulsebeam_agent_native::agent_core::Notification::ServerError(message),
+                    webrtc_peer::StreamUpdate::Value(AgentEvent::Core(
+                        webrtc_peer::agent_core::Notification::ServerError(message),
                     )) => {
                         tracing::debug!(target: "pulsebeam_sim_recovery", %message,
-                            "native fixture Core resource error");
+                            "WebRTC fixture Core resource error");
                     }
-                    pulsebeam_agent_native::StreamUpdate::Value(AgentEvent::RuntimeFailed(
-                        message,
-                    )) => {
+                    webrtc_peer::StreamUpdate::Value(AgentEvent::RuntimeFailed(message)) => {
                         log.failure.get_or_insert(message);
                     }
-                    pulsebeam_agent_native::StreamUpdate::Lagged { skipped } => {
+                    webrtc_peer::StreamUpdate::Lagged { skipped } => {
                         log.failure.get_or_insert_with(|| {
-                            format!("native fixture events lagged by {skipped}")
+                            format!("WebRTC fixture events lagged by {skipped}")
                         });
                     }
-                    pulsebeam_agent_native::StreamUpdate::Closed => log.closed = true,
+                    webrtc_peer::StreamUpdate::Closed => log.closed = true,
                     _ => continue,
                 }
                 notify.notify_one();
@@ -3656,10 +3637,10 @@ impl NativeEventCollector {
 
 struct RetainedVideoOwners {
     source: ProducerInput,
-    publication: pulsebeam_agent_native::Publication,
-    pipe: pulsebeam_agent_native::Pipe,
-    publication_updates: pulsebeam_agent_native::PublicationUpdates,
-    pipe_updates: pulsebeam_agent_native::agent_core::observer::PipeUpdates,
+    publication: webrtc_peer::Publication,
+    pipe: webrtc_peer::Pipe,
+    publication_updates: webrtc_peer::PublicationUpdates,
+    pipe_updates: webrtc_peer::agent_core::observer::PipeUpdates,
     publication_revision: u64,
     pipe_revision: u64,
 }
@@ -3668,14 +3649,14 @@ struct VideoInterest {
     participant_id: String,
     publication: CatalogPublication,
     observation: VideoObservation,
-    subscription: pulsebeam_agent_native::Subscription,
+    subscription: webrtc_peer::Subscription,
 }
 
 pub struct ClientContext {
     pub agent: Agent,
     admission: Arc<Mutex<AdmissionRecords>>,
     current_admission: Option<(u64, pulsebeam_core::identity::ConnectionId)>,
-    statistics: NativeTrafficUpdates,
+    statistics: WebRtcTrafficUpdates,
     desired: DesiredState,
     video_capacity: usize,
     audio_capacity: usize,
@@ -3689,7 +3670,7 @@ pub struct ClientContext {
     h264_publishers: Arc<Mutex<FixturePublishers>>,
     corrupt_video_payload: bool,
     keyframe_recovery: Arc<Mutex<KeyframeRecoveryProbe>>,
-    catalog_watch: Option<(String, pulsebeam_agent_native::Watch)>,
+    catalog_watch: Option<(String, webrtc_peer::Watch)>,
     catalog_revision: Option<u64>,
     catalog_complete: bool,
     catalog: BTreeMap<String, (CatalogPublication, String)>,
@@ -3703,22 +3684,18 @@ pub struct ClientContext {
     sent_data_units: BTreeMap<TopicPublisher, u64>,
     pub media_kinds: HashMap<String, (bool, bool)>,
     owned_receivers: OwnedReceivers,
-    snapshots: tokio::sync::watch::Receiver<pulsebeam_agent_native::agent_core::Snapshot>,
-    events: NativeEventCollector,
-    video_publication: Option<pulsebeam_agent_native::Publication>,
-    video_pipe: Option<pulsebeam_agent_native::Pipe>,
+    snapshots: tokio::sync::watch::Receiver<webrtc_peer::agent_core::Snapshot>,
+    events: WebRtcEventCollector,
+    video_publication: Option<webrtc_peer::Publication>,
+    video_pipe: Option<webrtc_peer::Pipe>,
     retained_video_owners: Option<RetainedVideoOwners>,
-    audio_publication: Option<(
-        pulsebeam_agent_native::Publication,
-        pulsebeam_agent_native::Pipe,
-    )>,
+    audio_publication: Option<(webrtc_peer::Publication, webrtc_peer::Pipe)>,
     video_source: Option<ProducerInput>,
     audio_source: Option<ProducerInput>,
     video_source_config: VideoSourceConfig,
-    audio_subscriptions: BTreeMap<TrackSelector, pulsebeam_agent_native::Subscription>,
+    audio_subscriptions: BTreeMap<TrackSelector, webrtc_peer::Subscription>,
     video_subscriptions: BTreeMap<TrackSelector, VideoInterest>,
-    retained_video_subscriptions:
-        Option<BTreeMap<TrackSelector, pulsebeam_agent_native::Subscription>>,
+    retained_video_subscriptions: Option<BTreeMap<TrackSelector, webrtc_peer::Subscription>>,
 }
 
 impl ClientContext {
@@ -3743,7 +3720,7 @@ impl ClientContext {
             .filter(|(generation, _)| {
                 snapshot
                     .generation
-                    .map(pulsebeam_agent_native::agent_core::Generation::get)
+                    .map(webrtc_peer::agent_core::Generation::get)
                     == Some(*generation)
             })
             .map(|(_, connection)| connection);
@@ -3756,7 +3733,7 @@ impl ClientContext {
                     .map(|(publication, _)| publication),
             )
             .filter_map(|publication| {
-                use pulsebeam_agent_native::agent_core::ffi::PublicationAdmissionStatus;
+                use webrtc_peer::agent_core::ffi::PublicationAdmissionStatus;
                 let state = publication.state();
                 if state.closed
                     || state.admission.status != PublicationAdmissionStatus::Admitted
@@ -3810,7 +3787,7 @@ impl ClientContext {
         self.agent.snapshot().participant_id
     }
 
-    pub fn take_statistics(&mut self) -> anyhow::Result<Option<Option<NativeTrafficStatistics>>> {
+    pub fn take_statistics(&mut self) -> anyhow::Result<Option<Option<WebRtcTrafficStatistics>>> {
         self.statistics.take_changed()
     }
 
@@ -3844,7 +3821,7 @@ impl ClientContext {
         let Some(generation) = snapshot
             .generation
             .filter(|_| snapshot.connection == ConnectionState::Connected)
-            .map(pulsebeam_agent_native::agent_core::Generation::get)
+            .map(webrtc_peer::agent_core::Generation::get)
         else {
             self.current_admission = None;
             return Ok(());
@@ -3909,7 +3886,7 @@ impl ClientContext {
     }
 
     fn refresh_catalog(&mut self, room: Option<&str>) -> anyhow::Result<bool> {
-        use pulsebeam_agent_native::agent_core::ffi::{CatalogPublicationKind, WatchStatus};
+        use webrtc_peer::agent_core::ffi::{CatalogPublicationKind, WatchStatus};
 
         let room_changed = self.catalog_watch.as_ref().map(|(room, _)| room.as_str()) != room;
         if room_changed {
@@ -4041,7 +4018,7 @@ impl ClientContext {
             "room move starts with retired outbound owners"
         );
         anyhow::ensure!(
-            pipe_state.status == pulsebeam_agent_native::agent_core::ffi::PipeStatus::Available,
+            pipe_state.status == webrtc_peer::agent_core::ffi::PipeStatus::Available,
             "original pipe is not available"
         );
         self.retained_video_owners = Some(RetainedVideoOwners {
@@ -4057,7 +4034,7 @@ impl ClientContext {
     }
 
     async fn release_retained_video_owners(&mut self) -> anyhow::Result<()> {
-        use pulsebeam_agent_native::agent_core::ffi::PipeStatus;
+        use webrtc_peer::agent_core::ffi::PipeStatus;
         let original = self
             .retained_video_owners
             .take()
@@ -4186,7 +4163,7 @@ impl ClientContext {
 
     async fn sync_video_desired(
         &mut self,
-        snapshot: &pulsebeam_agent_native::agent_core::Snapshot,
+        snapshot: &webrtc_peer::agent_core::Snapshot,
     ) -> anyhow::Result<bool> {
         let mut requests = self.requested_video.clone().unwrap_or_default();
         if self.auto_subscribe {
@@ -4355,7 +4332,7 @@ impl ClientContext {
 
     async fn sync_audio_desired(
         &mut self,
-        snapshot: &pulsebeam_agent_native::agent_core::Snapshot,
+        snapshot: &webrtc_peer::agent_core::Snapshot,
         mut audio: AudioSubscription,
         automatic: bool,
     ) -> anyhow::Result<()> {
@@ -4435,8 +4412,8 @@ impl ClientContext {
         topic: String,
         mode: DataDelivery,
     ) -> anyhow::Result<bool> {
-        use pulsebeam_agent_native::agent_core::ffi::PublicationExecution;
         use std::collections::btree_map::Entry;
+        use webrtc_peer::agent_core::ffi::PublicationExecution;
 
         let registration = TopicPublisher { topic, mode };
         let publication = match self.data_publishers.entry(registration) {
@@ -4525,7 +4502,7 @@ impl ClientContext {
         mode: DataDelivery,
         payload: Vec<u8>,
     ) -> anyhow::Result<bool> {
-        use pulsebeam_agent_native::agent_core::ffi::PublicationExecution;
+        use webrtc_peer::agent_core::ffi::PublicationExecution;
 
         let registration = TopicPublisher {
             topic: topic.to_owned(),
@@ -4542,11 +4519,9 @@ impl ClientContext {
                 *self.sent_data_units.entry(registration).or_default() += 1;
                 Ok(true)
             }
-            Err(pulsebeam_agent_native::Error::Core(
-                pulsebeam_agent_native::agent_core::AgentError::InvalidTopic(
-                    pulsebeam_agent_native::agent_core::TopicError::SendQueueFull(_),
-                ),
-            )) => Ok(false),
+            Err(webrtc_peer::Error::Core(webrtc_peer::agent_core::AgentError::InvalidTopic(
+                webrtc_peer::agent_core::TopicError::SendQueueFull(_),
+            ))) => Ok(false),
             Err(error) => Err(error.into()),
         }
     }
@@ -4555,8 +4530,8 @@ impl ClientContext {
 // Keep application recipes across reconnect, never generation-scoped native
 // sources, clocks or observer leases. Each replacement gets fresh public handles.
 struct ClientMediaPlan {
-    video_receive_mode: pulsebeam_agent_native::ReceiveMode,
-    audio_receive_mode: pulsebeam_agent_native::ReceiveMode,
+    video_receive_mode: webrtc_peer::ReceiveMode,
+    audio_receive_mode: webrtc_peer::ReceiveMode,
     publishes_video: bool,
     opaque_payload: bool,
     video_sources: Vec<(Option<String>, VideoSource)>,
@@ -4579,7 +4554,7 @@ impl Drop for VideoFeed {
 }
 
 async fn run_capture_generation(
-    mut snapshots: tokio::sync::watch::Receiver<pulsebeam_agent_native::agent_core::Snapshot>,
+    mut snapshots: tokio::sync::watch::Receiver<webrtc_peer::agent_core::Snapshot>,
     generation: u64,
     capture: impl std::future::Future<Output = ()>,
 ) {
@@ -4590,7 +4565,7 @@ async fn run_capture_generation(
                 if snapshot.connection != ConnectionState::Connected
                     || snapshot
                         .generation
-                        .map(pulsebeam_agent_native::agent_core::Generation::get)
+                        .map(webrtc_peer::agent_core::Generation::get)
                         != Some(generation)
                 {
                     return;
@@ -4649,7 +4624,7 @@ impl SimClient {
                 snapshot.connection == ConnectionState::Connected,
                 snapshot
                     .generation
-                    .map(pulsebeam_agent_native::agent_core::Generation::get),
+                    .map(webrtc_peer::agent_core::Generation::get),
             )
         };
         if self
@@ -4657,7 +4632,7 @@ impl SimClient {
             .is_some_and(|current| !connected || generation != Some(current))
         {
             // Capture anchors belong to this application admission, not the
-            // producer's future native targets.
+            // producer's future WebRTC targets.
             if let Some(feed) = self.video_feed.take() {
                 feed.stop().await?;
             }
@@ -4678,7 +4653,7 @@ impl SimClient {
             return Ok(());
         }
         let generation = generation
-            .ok_or_else(|| anyhow::anyhow!("connected native graph has no generation"))?;
+            .ok_or_else(|| anyhow::anyhow!("connected WebRTC graph has no generation"))?;
         if self
             .ctx
             .current_admission
@@ -4721,7 +4696,7 @@ impl SimClient {
             ));
         }
         self.attach_video_source().await?;
-        tracing::debug!(target: "pulsebeam_sim_recovery", generation, "application media attached to connected native generation");
+        tracing::debug!(target: "pulsebeam_sim_recovery", generation, "application media attached to connected WebRTC generation");
         self.media_generation = Some(generation);
         Ok(())
     }
@@ -4732,7 +4707,7 @@ impl SimClient {
             .agent
             .snapshot()
             .generation
-            .map(pulsebeam_agent_native::agent_core::Generation::get);
+            .map(webrtc_peer::agent_core::Generation::get);
         if generation != self.media_generation {
             return Ok(None);
         }
@@ -4892,7 +4867,7 @@ impl SimClient {
         anyhow::ensure!(
             matches!(
                 retired.set_limits(Vec::new()).await,
-                Err(pulsebeam_agent_native::Error::Closed)
+                Err(webrtc_peer::Error::Closed)
             ),
             "retired video source still accepts producer configuration"
         );
@@ -4989,15 +4964,15 @@ impl SimClient {
             let task = self.join_set.spawn(async move {
                 let remote = match subscription.observe(mode).await {
                     Ok(remote) => remote,
-                    Err(pulsebeam_agent_native::Error::Closed) => return,
-                    Err(error) => panic!("native audio observation failed: {error}"),
+                    Err(webrtc_peer::Error::Closed) => return,
+                    Err(error) => panic!("WebRTC audio observation failed: {error}"),
                 };
                 if remote.generation() != generation
                     || remote.source_track_id() != Some(source.as_str())
                 {
                     return;
                 }
-                if mode == pulsebeam_agent_native::ReceiveMode::Encoded {
+                if mode == webrtc_peer::ReceiveMode::Encoded {
                     log.lock().unwrap().encoded_observers += 1;
                 }
                 let owned = ReceiverObservation::new(
@@ -5007,52 +4982,48 @@ impl SimClient {
                     MediaKind::Audio,
                     Some(&publication),
                 );
-                let mut decoders = HashMap::<NativeAudioStream, OpusReceiver>::new();
+                let mut decoders = HashMap::<WebRtcAudioStream, OpusReceiver>::new();
                 loop {
                     let frame = match remote.next().await {
-                        pulsebeam_agent_native::MediaStreamUpdate::Frame { frame } => frame,
-                        pulsebeam_agent_native::MediaStreamUpdate::Track { track } => {
+                        webrtc_peer::MediaStreamUpdate::Frame { frame } => frame,
+                        webrtc_peer::MediaStreamUpdate::Track { track } => {
                             owned.track(track);
                             continue;
                         }
-                        pulsebeam_agent_native::MediaStreamUpdate::Closed => break,
-                        other => panic!("native audio observer lost media: {other:?}"),
+                        webrtc_peer::MediaStreamUpdate::Closed => break,
+                        other => panic!("WebRTC audio observer lost media: {other:?}"),
                     };
                     if snapshots
                         .borrow()
                         .generation
-                        .map(pulsebeam_agent_native::agent_core::Generation::get)
+                        .map(webrtc_peer::agent_core::Generation::get)
                         != Some(frame.track.generation)
                     {
                         continue;
                     }
-                    if matches!(
-                        &frame.frame,
-                        pulsebeam_agent_native::OutputFrame::Pcm { .. }
-                    ) {
+                    if matches!(&frame.frame, webrtc_peer::OutputFrame::Pcm { .. }) {
                         assert!(
                             !corrupt,
                             "encoded corruption oracle requires encoded output"
                         );
                         log.lock()
                             .unwrap()
-                            .native_pcm
+                            .webrtc_pcm
                             .observe(&frame, Instant::now());
                         continue;
                     }
                     // Catalog mapping is not the provenance of buffered native
                     // media. Keep actual receiver/SSRC identity in this oracle.
-                    let stream = NativeAudioStream {
+                    let stream = WebRtcAudioStream {
                         generation: frame.track.generation,
                         receiver: frame.track.receiver,
-                        ssrc: frame.metadata.ssrc.expect("native encoded Opus SSRC"),
+                        ssrc: frame.metadata.ssrc.expect("WebRTC encoded Opus SSRC"),
                     };
                     log.lock()
                         .unwrap()
                         .tracks
                         .insert(stream.clone(), frame.track.clone());
-                    let pulsebeam_agent_native::OutputFrame::Opus { mut payload, .. } = frame.frame
-                    else {
+                    let webrtc_peer::OutputFrame::Opus { mut payload, .. } = frame.frame else {
                         panic!("encoded audio observer returned another media kind");
                     };
                     if corrupt {
@@ -5064,7 +5035,7 @@ impl SimClient {
                         frame
                             .metadata
                             .sequence_number
-                            .expect("native encoded Opus sequence"),
+                            .expect("WebRTC encoded Opus sequence"),
                         payload.len(),
                         Instant::now(),
                     );
@@ -5105,7 +5076,7 @@ impl SimClient {
             if let Some(actor) = self.actor.take() {
                 actor.await?;
             }
-            anyhow::bail!("native fixture actor stopped before close");
+            anyhow::bail!("WebRTC fixture actor stopped before close");
         }
         self.ctx.refresh().await?;
         self.rearm_media().await
@@ -5117,7 +5088,7 @@ impl SimClient {
         }
         self.join_set.abort_all();
         // Do not abort the actor alongside application feeds before it can
-        // acknowledge the core's graceful close and retire its native graph.
+        // acknowledge the core's graceful close and retire its WebRTC graph.
         self.ctx.agent.disconnect().await?;
         self.ctx.agent.close().await?;
         if let Some(actor) = self.actor.take() {
@@ -5141,39 +5112,39 @@ impl SimClient {
 
 fn spawn_video_receiver(
     join_set: &mut JoinSet<()>,
-    subscription: pulsebeam_agent_native::Subscription,
+    subscription: webrtc_peer::Subscription,
     ctx: &ClientContext,
     agent: Agent,
-    mode: pulsebeam_agent_native::ReceiveMode,
+    mode: webrtc_peer::ReceiveMode,
     generation: u64,
     known_publication: CatalogPublication,
 ) -> tokio::task::AbortHandle {
     let log = ctx.video_rx.clone();
-    if mode == pulsebeam_agent_native::ReceiveMode::EncodedAndDecoded {
-        log.lock().unwrap().native_origin_enabled = true;
+    if mode == webrtc_peer::ReceiveMode::EncodedAndDecoded {
+        log.lock().unwrap().webrtc_origin_enabled = true;
     }
     let references = ctx.quality_references.clone();
     let publishers = ctx.h264_publishers.clone();
     let corrupt = ctx.corrupt_video_payload;
-    let native_playback_only = log.lock().unwrap().native_playback_only;
+    let webrtc_playback_only = log.lock().unwrap().webrtc_playback_only;
     let recovery_probe = ctx.keyframe_recovery.clone();
     let snapshots = agent.snapshots();
     let receivers = ctx.owned_receivers.clone();
     join_set.spawn(async move {
         let remote = match subscription.observe(mode).await {
             Ok(remote) => remote,
-            Err(pulsebeam_agent_native::Error::Closed) => return,
-            Err(error) => panic!("native video observation failed: {error}"),
+            Err(webrtc_peer::Error::Closed) => return,
+            Err(error) => panic!("WebRTC video observation failed: {error}"),
         };
         if remote.generation() != generation { return; }
         assert!(remote.source_track_id().is_some(), "video observation lacks Core source authority");
         let mut owned = ReceiverObservation::new(receivers.clone(), &remote, &snapshots.borrow(), MediaKind::Video, Some(&known_publication));
         let mut remote = Arc::new(remote);
         let mut one_shot = false;
-        let mut streams = HashMap::<NativeVideoStream, VideoStreamReceiver>::new();
+        let mut streams = HashMap::<WebRtcVideoStream, VideoStreamReceiver>::new();
         type FeedbackRequest<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
         let mut feedback: Option<FeedbackRequest<'_>> = None;
-        let mut feedback_context: Option<(NativeVideoStream, tokio::time::Instant, bool)> = None;
+        let mut feedback_context: Option<(WebRtcVideoStream, tokio::time::Instant, bool)> = None;
         let mut queued_one_shot = None;
         loop {
             // A control-command acknowledgement must not stop collecting a
@@ -5205,20 +5176,20 @@ fn spawn_video_receiver(
                 update = remote.next() => update,
             };
             let frame = match update {
-                pulsebeam_agent_native::MediaStreamUpdate::Frame { frame } => frame,
-                pulsebeam_agent_native::MediaStreamUpdate::Track { track } => {
+                webrtc_peer::MediaStreamUpdate::Frame { frame } => frame,
+                webrtc_peer::MediaStreamUpdate::Track { track } => {
                     owned.track(track);
                     continue;
                 }
-                pulsebeam_agent_native::MediaStreamUpdate::Closed => {
+                webrtc_peer::MediaStreamUpdate::Closed => {
                     owned.clear();
                     feedback = None;
                     feedback_context = None;
                     queued_one_shot = None;
                     let next = match subscription.observe(mode).await {
                         Ok(next) => next,
-                        Err(pulsebeam_agent_native::Error::Closed) => break,
-                        Err(error) => panic!("native video observation failed: {error}"),
+                        Err(webrtc_peer::Error::Closed) => break,
+                        Err(error) => panic!("WebRTC video observation failed: {error}"),
                     };
                     if next.generation() != generation { break; }
                     assert!(next.source_track_id().is_some(), "fresh video observation lacks Core source authority");
@@ -5227,33 +5198,33 @@ fn spawn_video_receiver(
                     streams.clear();
                     continue;
                 },
-                pulsebeam_agent_native::MediaStreamUpdate::NativeDropped { skipped } => {
-                    if mode == pulsebeam_agent_native::ReceiveMode::Decoded
-                        && log.lock().unwrap().native_callback_enabled
+                webrtc_peer::MediaStreamUpdate::WebRtcDropped { skipped } => {
+                    if mode == webrtc_peer::ReceiveMode::Decoded
+                        && log.lock().unwrap().webrtc_callback_enabled
                     {
-                        log.lock().unwrap().native_decoded.polling_dropped(skipped);
+                        log.lock().unwrap().webrtc_decoded.polling_dropped(skipped);
                         continue;
                     }
                     record_video_drop(
                         &log,
                         &mut streams,
                         skipped,
-                        "native SDK sink",
-                        mode != pulsebeam_agent_native::ReceiveMode::EncodedAndDecoded,
+                        "WebRTC SDK sink",
+                        mode != webrtc_peer::ReceiveMode::EncodedAndDecoded,
                     );
                     continue;
                 }
-                pulsebeam_agent_native::MediaStreamUpdate::NativeDecodedDropped { skipped } => {
-                    tracing::warn!(skipped, cause = "native decoded SDK sink", "native video observation loss");
+                webrtc_peer::MediaStreamUpdate::WebRtcDecodedDropped { skipped } => {
+                    tracing::warn!(skipped, cause = "WebRTC decoded SDK sink", "WebRTC video observation loss");
                     let mut observed = log.lock().unwrap();
-                    if observed.native_callback_enabled {
-                        observed.native_decoded.polling_dropped(skipped);
+                    if observed.webrtc_callback_enabled {
+                        observed.webrtc_decoded.polling_dropped(skipped);
                     } else {
-                        observed.native_decoded.dropped(skipped);
+                        observed.webrtc_decoded.dropped(skipped);
                     }
                     continue;
                 }
-                pulsebeam_agent_native::MediaStreamUpdate::Lagged { skipped } => {
+                webrtc_peer::MediaStreamUpdate::Lagged { skipped } => {
                     record_video_drop(
                         &log,
                         &mut streams,
@@ -5267,36 +5238,36 @@ fn spawn_video_receiver(
             if snapshots
                 .borrow()
                 .generation
-                .map(pulsebeam_agent_native::agent_core::Generation::get)
+                .map(webrtc_peer::agent_core::Generation::get)
                 != Some(frame.track.generation)
             {
                 continue;
             }
             if matches!(
                 &frame.frame,
-                pulsebeam_agent_native::OutputFrame::I420 { .. }
+                webrtc_peer::OutputFrame::I420 { .. }
             ) {
                 let mut observed = log.lock().unwrap();
                 // Polling remains available to application consumers, but is
-                // not a second native callback and cannot alter its cadence.
-                if !observed.native_callback_enabled {
-                    if mode == pulsebeam_agent_native::ReceiveMode::EncodedAndDecoded {
-                        observed.record_dual_native_decoded(&frame, Instant::now());
+                // not a second WebRTC callback and cannot alter its cadence.
+                if !observed.webrtc_callback_enabled {
+                    if mode == webrtc_peer::ReceiveMode::EncodedAndDecoded {
+                        observed.record_dual_webrtc_decoded(&frame, Instant::now());
                     } else {
-                        observed.record_native_decoded(&frame, Instant::now());
+                        observed.record_webrtc_decoded(&frame, Instant::now());
                     }
                 }
                 continue;
             }
-            if native_playback_only {
-                record_native_fixture_sample(&log, &publishers.lock().unwrap(), &frame);
+            if webrtc_playback_only {
+                record_webrtc_fixture_sample(&log, &publishers.lock().unwrap(), &frame);
                 continue;
             }
-            let identity = NativeVideoStream::from(&frame);
+            let identity = WebRtcVideoStream::from(&frame);
             let stream = streams
                 .entry(identity.clone())
                 .or_insert_with(|| VideoStreamReceiver {
-                    decoder: H264ReferenceDecoder::new(format!("{identity:?}"), "native video"),
+                    decoder: H264ReferenceDecoder::new(format!("{identity:?}"), "WebRTC video"),
                     decoder_ready: false,
                     retained_publisher: None,
                     last_keyframe_request: None,
@@ -5343,25 +5314,25 @@ fn spawn_video_receiver(
 
 fn record_video_drop(
     log: &Arc<Mutex<VideoReceiveLog>>,
-    streams: &mut HashMap<NativeVideoStream, VideoStreamReceiver>,
+    streams: &mut HashMap<WebRtcVideoStream, VideoStreamReceiver>,
     skipped: u64,
     cause: &str,
-    affects_native_decoded: bool,
+    affects_webrtc_decoded: bool,
 ) {
-    tracing::warn!(skipped, cause, "native video observation loss");
+    tracing::warn!(skipped, cause, "WebRTC video observation loss");
     let mut log = log.lock().unwrap();
-    if !log.native_encoded_callback_enabled {
+    if !log.webrtc_encoded_callback_enabled {
         log.non_contiguous += skipped;
     }
-    log.native_queue_drops += skipped;
-    // Native callback evidence is independent of these best-effort polling
+    log.webrtc_queue_drops += skipped;
+    // WebRTC callback evidence is independent of these best-effort polling
     // queues. Actual pre-observation metadata loss still revokes it through
     // the synchronous encoded observer, not through a replayed queue record.
-    if !log.native_encoded_callback_enabled {
-        log.native_origin.encoded_observation_lost();
+    if !log.webrtc_encoded_callback_enabled {
+        log.webrtc_origin.encoded_observation_lost();
     }
-    if affects_native_decoded && !log.native_callback_enabled {
-        log.native_decoded.dropped(skipped);
+    if affects_webrtc_decoded && !log.webrtc_callback_enabled {
+        log.webrtc_decoded.dropped(skipped);
     }
     for stream in streams.values_mut() {
         stream.decoder_ready = false;
@@ -5385,7 +5356,7 @@ impl VideoStreamReceiver {
 
 fn generic_video_reference(encodings: &[Option<String>]) -> &'static QualityVideoReference {
     // Seven nonempty subsets of the three actual CBR inputs. Share immutable
-    // payloads only; never infer a publisher from a catalog or native receiver.
+    // payloads only; never infer a publisher from a catalog or WebRTC receiver.
     static REFERENCES: [OnceLock<QualityVideoReference>; 7] = [const { OnceLock::new() }; 7];
     let mask = encodings.iter().fold(0usize, |mask, rid| {
         mask | match rid.as_deref() {
@@ -5418,7 +5389,7 @@ fn generic_video_reference(encodings: &[Option<String>]) -> &'static QualityVide
 async fn create_video_fixture_input(
     agent: &Agent,
     profile: &VideoSourceConfig,
-) -> Result<ProducerInput, pulsebeam_agent_native::Error> {
+) -> Result<ProducerInput, webrtc_peer::Error> {
     if profile.encodings.len() > 1 {
         agent.create_simulcast_fixture_input().await
     } else {
@@ -5562,7 +5533,7 @@ impl BootstrapHold {
 }
 
 // A successful response can belong to an abandoned candidate. Associate the
-// supplied offer with the active native SDK report, never response arrival order.
+// supplied offer with the active WebRTC SDK report, never response arrival order.
 // This is a qualified pinned-libwebrtc fixture adapter, not a portable statistics
 // schema. Missing/ambiguous ICE identity fails instead of guessing an admission.
 #[derive(Default)]
@@ -5586,7 +5557,7 @@ impl PassiveTcpRoute {
         let body: serde_json::Value = serde_json::from_slice(body)?;
         let answer = body["answer"]
             .as_str()
-            .context("missing native SDP answer")?;
+            .context("missing WebRTC SDP answer")?;
         let mut fragments = answer
             .lines()
             .filter_map(|line| line.trim().strip_prefix("a=ice-ufrag:"));
@@ -5671,7 +5642,7 @@ impl AdmissionRecords {
             .collect::<BTreeSet<_>>();
         anyhow::ensure!(
             !fragments.is_empty() && fragments.len() <= 32,
-            "native offer has missing or oversized ICE identity set"
+            "WebRTC offer has missing or oversized ICE identity set"
         );
         let additional = fragments
             .iter()
@@ -5708,7 +5679,7 @@ impl AdmissionRecords {
         let entries = match &report {
             serde_json::Value::Array(entries) => entries.iter().collect::<Vec<_>>(),
             serde_json::Value::Object(entries) => entries.values().collect(),
-            _ => anyhow::bail!("native SDK transport report has no records"),
+            _ => anyhow::bail!("WebRTC SDK transport report has no records"),
         };
         let fragments = entries
             .iter()
@@ -5718,17 +5689,17 @@ impl AdmissionRecords {
             .collect::<BTreeSet<_>>();
         anyhow::ensure!(
             !fragments.is_empty(),
-            "native SDK report has no active ICE identity"
+            "WebRTC SDK report has no active ICE identity"
         );
         let mut admissions = BTreeSet::new();
         for fragment in fragments {
             admissions.insert(*self.by_offer.get(fragment).ok_or_else(|| {
-                anyhow::anyhow!("active native ICE identity has no supplied HTTP admission")
+                anyhow::anyhow!("active WebRTC ICE identity has no supplied HTTP admission")
             })?);
         }
         anyhow::ensure!(
             admissions.len() == 1,
-            "native SDK report has ambiguous active admission"
+            "WebRTC SDK report has ambiguous active admission"
         );
         let connection = *admissions.first().expect("one active admission");
         if let Some(proof) = &self.passive_tcp {
@@ -5816,11 +5787,11 @@ impl AsyncHttpClient for AdmissionClient {
                 self.bootstrap_hold.wait().await?;
                 self.admission.lock().unwrap().create_requests += 1;
                 let body: serde_json::Value =
-                    serde_json::from_slice(request.body()).expect("native HTTP request is JSON");
+                    serde_json::from_slice(request.body()).expect("WebRTC HTTP request is JSON");
                 Some(
                     body["offer"]
                         .as_str()
-                        .expect("native HTTP request supplies SDP offer")
+                        .expect("WebRTC HTTP request supplies SDP offer")
                         .to_owned(),
                 )
             } else {
@@ -5845,10 +5816,10 @@ impl AsyncHttpClient for AdmissionClient {
                     .record(
                         offer
                             .as_deref()
-                            .expect("native admission follows supplied offer"),
+                            .expect("WebRTC admission follows supplied offer"),
                         connection,
                     )
-                    .expect("record native HTTP admission input identity");
+                    .expect("record WebRTC HTTP admission input identity");
                 if let Some(proof) = &mut admission.passive_tcp {
                     proof.record_answer(response.body(), connection)?;
                 }

@@ -1,6 +1,6 @@
 use super::{Error, ResourceControl};
-use crate::{DataDelivery, LiteResource, agent::LiteTarget};
-use pulsebeam_proto::{native_lite::Direction, state::LiteRtpInstance};
+use crate::{DataDelivery, NativeResource, agent::NativeTarget};
+use pulsebeam_proto::{native::Direction, state::NativeRtpInstance};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
@@ -11,7 +11,7 @@ use std::{
 pub struct Preparation {
     generation: u64,
     resource: u64,
-    target: LiteResource,
+    target: NativeResource,
     direction: Direction,
     profile_id: u32,
     receive_mode: Option<DataDelivery>,
@@ -26,7 +26,7 @@ impl Preparation {
         self.resource
     }
 
-    pub fn target(&self) -> &LiteResource {
+    pub fn target(&self) -> &NativeResource {
         &self.target
     }
 
@@ -47,7 +47,7 @@ impl Preparation {
 pub enum BindingChange {
     Prepare(Preparation),
     /// Local refusal. No carrier work is needed and an existing exact leg is unchanged.
-    Unsupported(LiteResource),
+    Unsupported(NativeResource),
     /// Fence the exact local instance, including pending preparation, before
     /// offering further control payloads. The edge cutoff result is separate.
     Retire {
@@ -58,7 +58,7 @@ pub enum BindingChange {
 
 #[derive(Debug)]
 pub(super) struct Managed {
-    target: LiteTarget,
+    target: NativeTarget,
     dirty: bool,
     fenced: bool,
     fence_pending: bool,
@@ -71,7 +71,7 @@ impl Managed {
             return false;
         }
         match &self.target.resource {
-            LiteResource::DataSubscription(selector) => {
+            NativeResource::DataSubscription(selector) => {
                 binding.track.as_ref().is_some_and(|track| {
                     validation::matches_source_address(track, &selector.address(TrackKind::Data))
                 })
@@ -93,7 +93,7 @@ impl ResourceControl {
         &self,
         generation: u64,
         id: u64,
-    ) -> Option<(&LiteResource, crate::TrackOwner)> {
+    ) -> Option<(&NativeResource, crate::TrackOwner)> {
         self.budget_for(generation)?;
         let resource = self.resources.get(&id).filter(|item| !item.retiring)?;
         let target = &resource.managed.as_ref()?.target;
@@ -107,8 +107,8 @@ impl ResourceControl {
     pub(crate) fn reconcile_targets(
         &mut self,
         generation: u64,
-        targets: Vec<LiteTarget>,
-        unsupported: BTreeMap<LiteResource, super::TrackIntent>,
+        targets: Vec<NativeTarget>,
+        unsupported: BTreeMap<NativeResource, super::TrackIntent>,
         now: Duration,
     ) -> Result<Vec<BindingChange>, Error> {
         self.budget_for(generation).ok_or(Error::Generation)?;
@@ -233,7 +233,7 @@ impl ResourceControl {
     pub fn binding_prepared(
         &mut self,
         preparation: &Preparation,
-        instance: LiteRtpInstance,
+        instance: NativeRtpInstance,
         now: Duration,
     ) -> Result<(), Error> {
         self.budget_for(preparation.generation)

@@ -2,19 +2,21 @@ use alloc::{string::String, vec::Vec};
 
 use super::{ErrorInfo, MediaKind};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Enum))]
 pub enum VideoCodec {
     #[default]
     H264,
     Av1,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct VideoPublishOptions {
-    #[uniffi(default = true)]
+    #[cfg_attr(feature = "bindings", uniffi(default = true))]
     pub enabled: bool,
     /// Omission requires H264. The codec cannot change for this publication.
-    #[uniffi(default = None)]
+    #[cfg_attr(feature = "bindings", uniffi(default = None))]
     pub codec: Option<VideoCodec>,
 }
 
@@ -27,21 +29,24 @@ impl Default for VideoPublishOptions {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Enum))]
 pub enum PublicationAdmissionStatus {
     Pending,
     Admitted,
     Rejected,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Enum))]
 pub enum PublicationDemand {
     Unknown,
     Idle,
     Active,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Enum))]
 pub enum PublicationExecution {
     Unavailable,
     Disabled,
@@ -49,7 +54,8 @@ pub enum PublicationExecution {
     Failed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct PublicationConfigurationSnapshot {
     pub desired_revision: u64,
     pub evaluated_revision: u64,
@@ -60,14 +66,16 @@ pub struct PublicationConfigurationSnapshot {
     pub error: Option<ErrorInfo>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct MediaFormatParameter {
     pub name: String,
     pub value: String,
 }
 
 /// The admitted media format, independent of transport-local PT, RTX and SSRC.
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct EffectiveMediaFormat {
     pub mime_type: String,
     pub clock_rate: u32,
@@ -99,7 +107,8 @@ impl EffectiveMediaFormat {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct PublicationAdmission {
     pub status: PublicationAdmissionStatus,
     pub connection_generation: Option<u64>,
@@ -112,7 +121,8 @@ pub struct PublicationAdmission {
     pub demand: PublicationDemand,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "bindings", derive(uniffi::Record))]
 pub struct PublicationState {
     pub observation_revision: u64,
     pub kind: MediaKind,

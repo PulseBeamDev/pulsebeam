@@ -5,18 +5,15 @@ load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 
 package(default_visibility = ["//visibility:public"])
 
-AGENT_MANIFEST = "//agents/pulsebeam-agent-native:package.json"
 MANIFESTS = [
     "//agents/pulsebeam-agent-web:package.json",
     "//agents/react:package.json",
     "//server/typescript:package.json",
-    AGENT_MANIFEST,
 ]
 ARCHIVES = [
     "//agents/pulsebeam-agent-web:package.pack",
     "//agents/react:package.pack",
     "//server/typescript:package.pack",
-    "//agents/pulsebeam-agent-native:node_package.pack",
 ]
 MANIFEST_ARGS = [arg for manifest in MANIFESTS for arg in ["--manifest", "$(rootpath %s)" % manifest]]
 ARCHIVE_ARGS = [arg for archive in ARCHIVES for arg in ["--archive", "$(rootpath %s)" % archive]]
@@ -60,7 +57,7 @@ py_binary(
         ],
         deps = [":release_lib"],
     )
-    for key, manifest, archive in zip(["web", "react", "server", "agent"], MANIFESTS, ARCHIVES)
+    for key, manifest, archive in zip(["web", "react", "server"], MANIFESTS, ARCHIVES)
 ]
 
 py_binary(
@@ -79,14 +76,6 @@ py_binary(
     deps = [":release_lib"],
 )
 
-py_binary(
-    name = "publish_staged_agent",
-    main_module = RELEASE_MODULE,
-    data = [AGENT_MANIFEST, ":npm"],
-    args = ["--manifest", "$(rootpath %s)" % AGENT_MANIFEST, "--npm", "$(rootpath :npm)", "--publish"],
-    deps = [":release_lib"],
-)
-
 CLI_BINARY = "//crates/pulsebeam-cli:pulsebeam-cli"
 
 py_binary(
@@ -98,13 +87,12 @@ py_binary(
 
 run_binary(
     name = "cli_local",
-    srcs = [CLI_BINARY, CLI_MANIFEST, "//crates/pulsebeam-cli:README.md", "//crates/pulsebeam-cli:LICENSE", "//crates/pulsebeam-libwebrtc-sys:webrtc_notices"],
+    srcs = [CLI_BINARY, CLI_MANIFEST, "//crates/pulsebeam-cli:README.md", "//crates/pulsebeam-cli:LICENSE"],
     args = [
         "--manifest", "$(location %s)" % CLI_MANIFEST,
         "--binary", "$(location %s)" % CLI_BINARY,
         "--readme", "$(location //crates/pulsebeam-cli:README.md)",
         "--license", "$(location //crates/pulsebeam-cli:LICENSE)",
-        "--webrtc-notices", "$(location //crates/pulsebeam-libwebrtc-sys:webrtc_notices)",
         "--out", "$(RULEDIR)/cli-artifacts",
         "--triple", TRIPLE,
     ],
@@ -140,19 +128,12 @@ js_test(
 )
 
 py_test(
-    name = "agent_synthetic",
-    srcs = ["agent_synthetic_test.py"],
-    main = "agent_synthetic_test.py",
-    deps = [":release_lib"],
-)
-
-py_test(
     name = "contract",
     srcs = ["release_test.py"],
     main = "release_test.py",
-    data = MANIFESTS + ARCHIVES + [":npm", ":login", ":publish_web", ":publish_react", ":publish_server", ":publish_agent"],
+    data = MANIFESTS + ARCHIVES + [":npm", ":login", ":publish_web", ":publish_react", ":publish_server"],
     args = MANIFEST_ARGS + ARCHIVE_ARGS + ["--npm", "$(rootpath :npm)", "--login", "$(rootpath :login)"] + [
-        arg for key in ["web", "react", "server", "agent"] for arg in ["--publisher", "$(rootpath :publish_%s)" % key]
+        arg for key in ["web", "react", "server"] for arg in ["--publisher", "$(rootpath :publish_%s)" % key]
     ],
     deps = [":release_lib"],
 )

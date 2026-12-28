@@ -18,12 +18,11 @@ def _native_build_impl(ctx):
     arm64 = ctx.target_platform_has_constraint(ctx.attr._aarch64[platform_common.ConstraintValueInfo])
     if not ((linux or mac) and (x64 or arm64)):
         fail("WebRTC supports Linux and macOS x86_64/ARM64 source builds")
-    flavor = ctx.attr._flavor[BuildSettingInfo].value
     asan = ctx.attr._asan[BuildSettingInfo].value
     executor = ctx.attr._executor[BuildSettingInfo].value
-    if not (linux and x64) and (flavor != "core" or asan or executor != "local" or ctx.file.capture):
+    if not (linux and x64) and (asan or executor != "local" or ctx.file.capture):
         fail("Desktop media, ASan, fixture capture, and Siso REAPI still require Linux x86_64")
-    identity = flavor + ("-asan" if asan else "")
+    identity = "interop" + ("-asan" if asan else "")
     capture = ctx.file.capture
     prefix = ctx.label.name + "/" + identity + "/"
     args = ctx.actions.args()
@@ -35,7 +34,6 @@ def _native_build_impl(ctx):
     args.add("--owned-cargo-manifest", ctx.file._owned_cargo_manifest)
     args.add("--overlay", ctx.file._overlay.dirname)
     args.add("--host-bin", ctx.file._python.dirname)
-    args.add("--flavor", flavor)
     args.add("--executor", executor)
     if executor != "local":
         args.add("--reapi", ctx.attr._reapi[BuildSettingInfo].value)
@@ -100,7 +98,6 @@ native_build = rule(
         "adapters": attr.label_list(allow_files = True),
         "capture": attr.label(allow_single_file = [".cc"]),
         "_capture_gn": attr.label(default = ":gn/capture/BUILD.gn", allow_single_file = True),
-        "_flavor": attr.label(default = ":flavor"),
         "_asan": attr.label(default = ":asan"),
         "_executor": attr.label(default = ":executor"),
         "_reapi": attr.label(default = ":reapi"),

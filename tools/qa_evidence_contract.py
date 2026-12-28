@@ -175,7 +175,7 @@ class EvidenceContract(EvidenceFixture):
         with patch("sys.argv", args), patch("qa_evidence.check", return_value=expected) as ci_check, \
                 redirect_stdout(StringIO()):
             self.assertEqual(main(), 0)
-        ci_check.assert_called_once_with(self.bep, CANDIDATE, INVOCATION, self.root)
+        ci_check.assert_called_once_with(self.bep, CANDIDATE, INVOCATION, self.root, suite="//:test")
         self.assertEqual(json.loads(output.read_text()), expected)
 
     def test_wrong_candidate_and_configuration(self):
@@ -307,7 +307,7 @@ class EvidenceContract(EvidenceFixture):
         runner.parent.mkdir()
         runner.write_text("candidate runner")
         label = SIM_PACKAGE + "mixed_topics"
-        case = simulation_case("tests::lite::topics::mixed_topic_lifetimes")
+        case = simulation_case("tests::native::topics::mixed_topic_lifetimes")
         manifest = simulation_manifest(runner, [case])
 
         def read(value):
@@ -438,7 +438,7 @@ class RegionalEvidenceContract(EvidenceFixture):
         pattern = self.find("pattern")
         labels = pattern["expanded"]["testSuiteExpansions"][0]["testLabels"]
         topics = SIM_PACKAGE + "regional_latest"
-        self.manifests[topics]["cases"][0]["case"] = "tests::lite::topics::mixed_topic_lifetimes"
+        self.manifests[topics]["cases"][0]["case"] = "tests::native::topics::mixed_topic_lifetimes"
         self.manifests[topics]["selection"]["filter"] = self.manifests[topics]["cases"][0]["case"]
         self.save_manifest(topics)
         self.reject("expected regional case .*fabric_wan_diamond_converges")

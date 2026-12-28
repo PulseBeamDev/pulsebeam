@@ -5,12 +5,12 @@ use std::{net::Ipv4Addr, num::NonZeroU16};
 use super::{Client, JoinCheck, client};
 use anyhow::{Result, ensure};
 use pulsebeam_agent_core::{
-    AgentCommand, AgentConfig, DesiredState, LiteResource, OpaquePublication, OpaqueSubscription,
+    AgentCommand, AgentConfig, DesiredState, NativeResource, OpaquePublication, OpaqueSubscription,
     TrackSelector,
 };
-use pulsebeam_agent_lite::{
+use pulsebeam_agent_native::{
     bindings::{ABS_CAPTURE_TIME_URI, Bindings, Feedback, RtpExtension, RtpPayload},
-    native_lite::{OpaqueClock, OpaqueRequirements},
+    native::{OpaqueClock, OpaqueRequirements},
     pump::Event,
     udp,
 };
@@ -55,8 +55,8 @@ impl AdmissionClock {
 
 #[derive(Debug)]
 pub struct Exchange {
-    source: LiteResource,
-    sink: LiteResource,
+    source: NativeResource,
+    sink: NativeResource,
     pending: bool,
     first_refresh: Option<Instant>,
     last_wait: Option<BindingWait>,
@@ -97,8 +97,8 @@ impl Exchange {
             decode_target: None,
         });
         Self {
-            source: LiteResource::DataPublication(label),
-            sink: LiteResource::DataSubscription(source),
+            source: NativeResource::DataPublication(label),
+            sink: NativeResource::DataSubscription(source),
             pending: false,
             first_refresh: None,
             last_wait: None,
@@ -179,7 +179,7 @@ impl Exchange {
                 self.pending = false;
                 self.sent = self.sent.saturating_add(1);
             }
-            Err(err) if err.reason == pulsebeam_agent_lite::bindings::WriteError::WouldBlock => {}
+            Err(err) if err.reason == pulsebeam_agent_native::bindings::WriteError::WouldBlock => {}
             Err(err) => return Err(err.reason.into()),
         }
         Ok(())
@@ -193,7 +193,7 @@ pub async fn exchange(
     peer: &str,
 ) -> Result<()> {
     let http = client(certificate)?;
-    let mut lite = Client::join(
+    let mut native = Client::join(
         &http,
         config,
         room,
@@ -207,12 +207,12 @@ pub async fn exchange(
         ..Default::default()
     };
     let mut opaque = Exchange::install(&mut desired, room, peer);
-    lite.command(AgentCommand::replace_desired(desired))?;
-    lite.lifecycle(&http, JoinCheck::Ordinary, false).await?;
+    native.command(AgentCommand::replace_desired(desired))?;
+    native.lifecycle(&http, JoinCheck::Ordinary, false).await?;
     loop {
         let now = Instant::now();
-        opaque.submit(lite.bindings_mut()?, now.into())?;
-        let turn = lite.turn(now, |bindings, at, event, update| {
+        opaque.submit(native.bindings_mut()?, now.into())?;
+        let turn = native.turn(now, |bindings, at, event, update| {
             if let Err(error) = opaque
                 .observe(bindings, &event)
                 .and_then(|_| opaque.submit(bindings, at))
@@ -223,14 +223,15 @@ pub async fn exchange(
         })?;
         match turn {
             udp::Turn::Observed(update) => {
-                lite.observe(update?)?;
-                lite.lifecycle(&http, JoinCheck::Ordinary, false).await?;
+                native.observe(update?)?;
+                native.lifecycle(&http, JoinCheck::Ordinary, false).await?;
             }
-            udp::Turn::Closed(reason) => anyhow::bail!("Lite RTC closed: {reason:?}"),
+            udp::Turn::Closed(reason) => anyhow::bail!("Native RTC closed: {reason:?}"),
+            udp::Turn::Blocked => native.carrier(native.active()?)?.socket.writable().await?,
             udp::Turn::Yield => pulsebeam_runtime::task::yield_now().await,
             udp::Turn::Idle(_) if opaque.complete() => break,
             udp::Turn::Idle(deadline) => {
-                let socket = &lite.carrier(lite.active()?)?.socket;
+                let socket = &native.carrier(native.active()?)?.socket;
                 if let Some(at) = deadline {
                     pulsebeam_runtime::select! {
                         result=socket.readable()=>result?,
@@ -242,5 +243,5 @@ pub async fn exchange(
             }
         }
     }
-    lite.leave(&http).await
+    native.leave(&http).await
 }

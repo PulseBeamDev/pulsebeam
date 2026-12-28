@@ -38,8 +38,9 @@ rust_library(
     proc_macro_deps = all_crate_deps(proc_macro = True),
 )
 
-rust_test(
-    name = "unit_tests",
+[rust_test(
+    name = name,
+    crate_features = ["interop"] if interop else [],
     crate_name = "pulsebeam_rtc",
     crate_root = "src/lib.rs",
     srcs = RTC_SRCS + ["qa/send_handoff.rs"],
@@ -50,10 +51,9 @@ rust_test(
     args = ["--test-threads=1"],
     lint_config = ":lints",
     aliases = TEST_ALIASES,
-    deps = depset(all_crate_deps(normal = True, normal_dev = True)).to_list() + CORE_DEPS + ["//crates/pulsebeam-transport:test_utils", "//crates/pulsebeam-rtc/simulation:pulsebeam-rtc-simulation"],
+    deps = depset(all_crate_deps(normal = True, normal_dev = True)).to_list() + CORE_DEPS + ["//crates/pulsebeam-transport:test_utils"] + (["//crates/pulsebeam-rtc/simulation:pulsebeam-rtc-simulation"] if interop else []),
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
-    
-)
+) for name, interop in [("unit_tests", False), ("controlled_tests", True)]]
 
 REPAIR_PROOF_OWNERS = [
     ":unit_tests",
@@ -175,13 +175,16 @@ test_suite(
     ],
 )
 
-CHECK_TARGETS = [":pulsebeam-rtc", ":unit_tests", ":scaling", ":negotiation_offer_boundary"] + INTEGRATION_TARGETS
-rustfmt_test(name = "format", targets = CHECK_TARGETS + [
+ORDINARY = [":pulsebeam-rtc", ":unit_tests", ":negotiation_offer_boundary"]
+rustfmt_test(name = "format", targets = ORDINARY)
+rust_clippy_test(name = "clippy", targets = ORDINARY)
+CHECK_TARGETS = [":controlled_tests", ":scaling"] + INTEGRATION_TARGETS
+rustfmt_test(name = "interop_format", targets = CHECK_TARGETS + [
     "//crates/pulsebeam-rtc/simulation:pulsebeam-rtc-simulation",
     "//crates/pulsebeam-rtc/simulation:interop",
     "//crates/pulsebeam-rtc/simulation:scream_differential",
 ])
-rust_clippy_test(name = "clippy", targets = CHECK_TARGETS + [":benchmark"])
+rust_clippy_test(name = "interop_clippy", targets = CHECK_TARGETS + [":benchmark"])
 
 rust_test_suite(
     name = "integration_tests",

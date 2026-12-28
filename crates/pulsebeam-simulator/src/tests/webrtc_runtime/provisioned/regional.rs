@@ -1,0 +1,1443 @@
+use std::{
+    cell::{Cell, RefCell},
+    num::NonZeroUsize,
+    rc::Rc,
+};
+
+use pulsebeam::cluster::fabric::provision::Operator;
+use pulsebeam_link::{PeerControl, StreamControl};
+use pulsebeam_runtime::sync::mpsc;
+use webrtc_peer::observations::{DataPublication, DataSubscription, Watch};
+
+use super::*;
+
+mod authorization;
+mod fanout;
+mod playout;
+mod recovery;
+mod replay;
+mod scale;
+
+pub(super) use recovery::Enrollment;
+
+pub(in crate::tests::webrtc_runtime) struct ControlBridge {
+    ports: [mpsc::Sender<PeerControl>; 2],
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ControlBridge {
+    pub(super) fn pair() -> (Self, [mpsc::Receiver<PeerControl>; 2]) {
+        let [(a, left), (b, right)] = std::array::from_fn(|_| mpsc::channel(1));
+        (
+            Self {
+                ports: [a, b],
+                task: None,
+            },
+            [left, right],
+        )
+    }
+
+    pub(in crate::tests::webrtc_runtime) fn connect(&mut self) {
+        let [left, right] = self.ports.each_ref().map(|port| {
+            let (peer, stream) =
+                StreamControl::new_authenticated(NonZeroUsize::new(64 * 1024).unwrap());
+            assert!(port.try_send(peer).is_ok());
+            stream
+        });
+        self.task = Some(tokio::task::spawn_local(bridge(left, right)));
+    }
+
+    pub(in crate::tests::webrtc_runtime) async fn disconnect(&mut self) {
+        let task = self.task.take().unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+}
+
+async fn bridge(mut left: StreamControl, mut right: StreamControl) {
+    let (from_left, to_left) = left.directions();
+    let (from_right, to_right) = right.directions();
+    tokio::select! {
+        () = async { while let Some((bytes, _)) = from_left.recv().await {
+            if to_right.send(bytes).await.is_err() { break; }
+        } } => {},
+        () = async { while let Some((bytes, _)) = from_right.recv().await {
+            if to_left.send(bytes).await.is_err() { break; }
+        } } => {},
+    }
+}
+
+const EDGES: [(usize, usize); 5] = [(0, 2), (0, 3), (0, 1), (1, 2), (1, 3)];
+const ROOM: &str = "regional-weighted";
+
+#[test]
+fn regional_weighted_routes_aggregate_child_demand() -> anyhow::Result<()> {
+    let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
+    crate::sim_rand::set_thread_rng(seed);
+    fastrand::seed(seed);
+    let subnet = reserve_subnet();
+    let ips = [1, 2, 3, 4].map(|host| subnet_ip(subnet, host));
+    let client = subnet_ip(subnet, 5);
+    let mut sim = crate::tests::common::network(seed, Duration::from_secs(65))
+        .hosts(ips.into_iter().chain([client]))?;
+    // Compare one and two shaped hops with the same background delay.
+    // Both last miles must preserve order. With jitter on B, its SCTP
+    // FORWARD-TSN can overtake the held Latest payload after release.
+    let baseline = Duration::from_millis(10);
+    for (from, to) in [(client, ips[0]), (ips[2], client), (ips[3], client)]
+        .into_iter()
+        .chain(EDGES.map(|(from, to)| (ips[from], ips[to])))
+    {
+        sim.latency(from, to, baseline..=baseline)?;
+    }
+    let root = crate::tests::webrtc_runtime::cluster_dir()?;
+    let (control, inspect) = pulsebeam_runtime::sync::oneshot::channel();
+    let members = super::fabric::install_members(
+        &mut sim,
+        root.path(),
+        ips,
+        &EDGES,
+        seed,
+        ROOM,
+        super::fabric::Edges {
+            control: Some((0, control)),
+            receipt_pairs: vec![(0, 3), (0, 2)],
+            ..Default::default()
+        },
+    )?;
+    sim.start(client, async move {
+        let issuer = inspect.await.context("issuer control")?;
+        let relay = members.transit.into_iter().next().context("relay")?.await?;
+        prove_weighted(
+            client,
+            ips,
+            issuer.fabric().context("issuer operator")?,
+            &relay,
+        )
+        .await
+        .map_err(|error| format!("{error:#}").into())
+    })?;
+    run_sim_or_timeout(&mut sim, Duration::from_secs(15))
+        .map_err(|error| anyhow::anyhow!("regional weighted routes: {error:#}"))
+}
+
+const REGION_EDGES: [(usize, usize); 2] = [(0, 1), (0, 2)];
+
+fn install_region(
+    sim: &mut pulsebeam_sim_net::Driver,
+    root: &std::path::Path,
+    ips: [IpAddr; 3],
+    seed: u64,
+    foreign_registry: Option<pulsebeam_core::auth::KeyRegistry>,
+) -> anyhow::Result<()> {
+    super::fabric::install_members(
+        sim,
+        root,
+        ips,
+        &REGION_EDGES,
+        seed,
+        ROOM,
+        super::fabric::Edges {
+            receipt_pairs: vec![(0, 2), (0, 1)],
+            foreign_registry: foreign_registry.map(|registry| (2, registry)),
+            ..Default::default()
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn regional_wan_does_not_route_foreign_project_demand_for_the_same_names() -> anyhow::Result<()> {
+    use pulsebeam_core::{
+        auth::{DEVELOPMENT_API_KEY_ID, DEVELOPMENT_API_PUBLIC_KEY, KeyRegistry, KeyRegistryEntry},
+        identity::ProjectId,
+    };
+
+    let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
+    crate::sim_rand::set_thread_rng(seed);
+    fastrand::seed(seed);
+    let subnet = reserve_subnet();
+    let ips = [1, 2, 3].map(|host| subnet_ip(subnet, host));
+    let client = subnet_ip(subnet, 4);
+    let root = crate::tests::webrtc_runtime::cluster_dir()?;
+    let mut sim = crate::tests::common::network(seed, Duration::from_secs(20))
+        .hosts(ips.into_iter().chain([client]))?;
+    let project = ProjectId::from_bytes([0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 55]);
+    let dev_key = pulsebeam_server::insecure_dev_api_key()?;
+    let (_, secret) = dev_key.rsplit_once('.').context("development key format")?;
+    let foreign_key = format!("{project}.{}.{secret}", *DEVELOPMENT_API_KEY_ID);
+    let registry = KeyRegistry::new(
+        project,
+        vec![KeyRegistryEntry {
+            key_id: *DEVELOPMENT_API_KEY_ID,
+            public_key: *DEVELOPMENT_API_PUBLIC_KEY,
+        }],
+    )?;
+    install_region(&mut sim, root.path(), ips, seed, Some(registry))?;
+    sim.start(client, async move {
+        let observe = async {
+            let (publisher, _) = regional_agent(client, ips[0], "alice", &["join", "publish"])?;
+            let source = publish_feed(&publisher).await?;
+            let (foreign, foreign_runtime) = regional_agent_with_key(
+                client,
+                ips[2],
+                "viewer",
+                &["discover", "subscribe"],
+                &foreign_key,
+            )?;
+            let foreign_feed = subscribe_feed(&foreign)?;
+            foreign_runtime.connect().await?;
+            let neighbor =
+                tokio::time::timeout(Duration::from_secs(5), wait_connected(&foreign, None))
+                    .await
+                    .context("foreign viewer did not connect")??;
+            let (local, local_runtime) =
+                regional_agent(client, ips[1], "viewer", &["discover", "subscribe"])?;
+            let local_feed = subscribe_feed(&local)?;
+            let local_watch = local.room(ROOM.into())?.watch(None)?;
+            local_runtime.connect().await?;
+            let initial = wait_connected(&local, None).await?;
+            let original_id = warm(&source, &local_feed, b"same-project-wan").await?;
+            let (_, local_id) = catalog_feed(&local_watch, 0, |id| id.is_some()).await?;
+            anyhow::ensure!(local_id.as_deref() == Some(original_id.as_str()));
+            let foreign_watch = foreign.room(ROOM.into())?.watch(None)?;
+            let (foreign_empty, foreign_id) = catalog_feed(&foreign_watch, 0, |_| true).await?;
+            anyhow::ensure!(
+                foreign_id.is_none(),
+                "foreign watch exposed local publication"
+            );
+            anyhow::ensure!(
+                foreign_feed.state().source_track_id.is_none(),
+                "foreign demand bound the other project's publication"
+            );
+            let counts = || {
+                [ips[1], ips[2]].map(|viewer| pulsebeam::sim_metrics::wan_live_data(ips[0], viewer))
+            };
+            anyhow::ensure!(
+                counts()[1].0 == 0,
+                "foreign demand created a WAN data branch"
+            );
+
+            let (foreign_publisher, _) = regional_agent_with_key(
+                client,
+                ips[2],
+                "alice",
+                &["join", "publish"],
+                &foreign_key,
+            )?;
+            let before = local_watch.state().observation_revision;
+            local_runtime.reconnect().await?;
+            let (reopened, (foreign_source, foreign_id)) = tokio::try_join!(
+                async {
+                    wait_connected(&local, initial.generation).await?;
+                    let (revision, id) =
+                        catalog_feed(&local_watch, before, |id| id.is_some()).await?;
+                    anyhow::ensure!(
+                        id.as_deref() == Some(original_id.as_str()),
+                        "reconnected watch did not recover its scoped publication"
+                    );
+                    anyhow::Ok(revision)
+                },
+                async {
+                    let foreign_source = publish_feed(&foreign_publisher).await?;
+                    let delivered =
+                        warm(&foreign_source, &foreign_feed, b"foreign-project-local").await?;
+                    let (_, id) =
+                        catalog_feed(&foreign_watch, foreign_empty, |id| id.is_some()).await?;
+                    anyhow::ensure!(
+                        id.as_deref() == Some(delivered.as_str()) && delivered != original_id,
+                        "foreign watch did not discover its own disjoint publication"
+                    );
+                    anyhow::Ok((foreign_source, delivered))
+                },
+            )?;
+            let recovered = warm(&source, &local_feed, b"reconnected-same-project").await?;
+            anyhow::ensure!(recovered == original_id);
+            probe(
+                &source,
+                &[&local_feed],
+                b"after-foreign-publish",
+                counts,
+                [1, 0],
+            )
+            .await?;
+
+            source.close().await?;
+            let (withdrawn, _) = catalog_feed(&local_watch, reopened, |id| id.is_none()).await?;
+            let replacement = publish_feed(&publisher).await?;
+            let fresh = warm(&replacement, &local_feed, b"after-reconnect").await?;
+            let (_, id) = catalog_feed(&local_watch, withdrawn, |id| id.is_some()).await?;
+            anyhow::ensure!(
+                id.as_deref() == Some(fresh.as_str())
+                    && fresh != original_id
+                    && fresh != foreign_id,
+                "reconnected watch did not discover the fresh, scoped publication"
+            );
+            let neighbor_id =
+                warm(&foreign_source, &foreign_feed, b"neighbor-after-reconnect").await?;
+            let (_, id) = catalog_feed(&foreign_watch, foreign_empty, |id| id.is_some()).await?;
+            anyhow::ensure!(
+                neighbor_id == foreign_id && id.as_deref() == Some(foreign_id.as_str())
+            );
+            anyhow::ensure!(foreign.snapshot()?.generation == neighbor.generation);
+            println!("[simulation-premise] regional-path cross-tenant-reconnect");
+            Ok(())
+        };
+        observe.await.map_err(Into::into)
+    })?;
+    run_sim_or_timeout(&mut sim, Duration::from_secs(10))
+        .map_err(|error| anyhow::anyhow!("regional project isolation: {error:#}"))
+}
+
+async fn catalog_feed(
+    watch: &Watch,
+    after: u64,
+    ready: impl Fn(Option<&str>) -> bool,
+) -> anyhow::Result<(u64, Option<String>)> {
+    let updates = watch.updates()?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(state) = updates.next().await? {
+            anyhow::ensure!(
+                !state.status.is_terminal(),
+                "regional watch failed: {:?}",
+                state.error
+            );
+            if state.status != core_ffi::WatchStatus::Live || state.observation_revision <= after {
+                continue;
+            }
+            let page = state.page.context("live catalog had no page")?;
+            anyhow::ensure!(state.room == ROOM && !page.has_more());
+            let mut publication = None;
+            for participant in page.participants() {
+                anyhow::ensure!(participant.id == "alice", "unexpected catalog participant");
+                for track in participant.publications {
+                    anyhow::ensure!(
+                        publication.is_none() && track.track_id == "feed" && !track.id.is_empty(),
+                        "unexpected catalog publication: {track:?}"
+                    );
+                    publication = Some(track.id);
+                }
+            }
+            if ready(publication.as_deref()) {
+                return Ok((state.observation_revision, publication));
+            }
+        }
+        anyhow::bail!("regional watch closed")
+    })
+    .await
+    .with_context(|| format!("regional watch did not reach the expected live cut after {after}"))?
+}
+
+#[test]
+fn regional_h264_protected_inactive_path_churn_preserves_the_selected_supply() -> anyhow::Result<()>
+{
+    prove_h264_protection(ProtectionCase::StandbyLoss)
+}
+
+#[test]
+fn regional_h264_protected_playback_recovers_after_abrupt_primary_loss() -> anyhow::Result<()> {
+    prove_h264_protection(ProtectionCase::Playout(playout::Case::PrimaryLoss))
+}
+
+#[test]
+fn regional_h264_protected_playback_recovers_after_planned_primary_drain() -> anyhow::Result<()> {
+    prove_h264_protection(ProtectionCase::Playout(playout::Case::PlannedDrain))
+}
+
+#[test]
+fn regional_h264_protected_oracle_rejects_a_late_base_picture() -> anyhow::Result<()> {
+    prove_h264_protection(ProtectionCase::Playout(playout::Case::LatePicture))
+}
+
+#[test]
+fn regional_h264_protected_repair_stays_on_the_selected_hop() -> anyhow::Result<()> {
+    prove_h264_protection(ProtectionCase::HopRepair)
+}
+
+#[test]
+fn regional_h264_protected_pair_reports_isolation_and_recovers_degraded() -> anyhow::Result<()> {
+    prove_h264_protection(ProtectionCase::TotalIsolation)
+}
+
+#[test]
+fn regional_h264_protected_refuses_a_constrained_backup_before_startup() -> anyhow::Result<()> {
+    prove_h264_protection(ProtectionCase::InsufficientCapacity)
+}
+
+#[test]
+fn regional_h264_protected_late_viewer_decodes_without_periodic_idr() -> anyhow::Result<()> {
+    prove_h264_protection(ProtectionCase::LateViewer)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ProtectionCase {
+    AuthorizationCutoff,
+    LateViewer,
+    StandbyLoss,
+    Playout(playout::Case),
+    HopRepair,
+    TotalIsolation,
+    InsufficientCapacity,
+}
+
+fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
+    use crate::tests::{
+        native_media::dd_video::{Graph, Replay, TRACK, connect_dd_publisher, replay},
+        webrtc_state::spatial_vp9::{expect_height, open_logical_h264},
+    };
+    use pulsebeam_agent_core::media::units::Codec;
+    let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
+    crate::sim_rand::set_thread_rng(seed);
+    fastrand::seed(seed);
+    let subnet = reserve_subnet();
+    let ips = [1, 2, 3, 4].map(|host| subnet_ip(subnet, host));
+    let client = subnet_ip(subnet, 5);
+    let latency = Duration::from_millis(5);
+    let control_ip =
+        matches!(scenario, ProtectionCase::AuthorizationCutoff).then(|| subnet_ip(subnet, 6));
+    let mut sim = pulsebeam_sim_net::Config {
+        seed,
+        stop: Duration::from_secs(24),
+        latency: latency..=latency,
+        ..Default::default()
+    }
+    .hosts(ips.into_iter().chain([client]).chain(control_ip))?;
+    let root = crate::tests::webrtc_runtime::cluster_dir()?;
+
+    const LINKS: [(usize, usize); 4] = [(0, 1), (0, 2), (1, 3), (2, 3)];
+    if matches!(scenario, ProtectionCase::InsufficientCapacity) {
+        let dirs: [_; 4] = std::array::from_fn(|i| root.path().join(i.to_string()));
+        let [(config, _), ..] = pulsebeam::cluster::fabric::session::fixture::simulated_region(
+            dirs.each_ref().map(std::path::PathBuf::as_path),
+            ips,
+            &LINKS,
+        )?;
+        let mut roster = config.roster;
+        roster.clone().validate()?;
+        let required = roster.links[3].session_bps.get();
+        roster.links[3].ends[0].qualified_bps = NonZeroU64::new(required - 1).unwrap();
+        let failure = roster
+            .validate()
+            .err()
+            .context("unqualified backup admitted")?;
+        anyhow::ensure!(
+            failure.to_string().contains("oversubscribed Fabric egress"),
+            "{failure:#}"
+        );
+        return Ok(());
+    }
+    let (control, inspect) = pulsebeam_runtime::sync::oneshot::channel();
+    let members = super::fabric::install_members(
+        &mut sim,
+        root.path(),
+        ips,
+        &LINKS,
+        seed,
+        "stage",
+        super::fabric::Edges {
+            control: Some((3, control)),
+            ..Default::default()
+        },
+    )?;
+    let key = pulsebeam_server::insecure_dev_api_key()?;
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        + 60;
+    let token = move |subject, allow: &[&str]| {
+        pulsebeam_server::sign_participant_token(
+            &key,
+            &serde_json::from_value(json!([{"rooms":["stage"],"allow":allow}]))?,
+            subject,
+            expires,
+        )
+    };
+    let publisher_name = "video-publisher";
+    let publish = token(publisher_name, &["join", "publish"])?;
+    let control_viewer = control_ip.map(|ip| {
+        authorization::ControlViewer::install(&mut sim, ip, ips[3], publisher_name, TRACK)
+    });
+    sim.start(client, async move {
+        let inspect = inspect.await?;
+        let edge=inspect.fabric().context("H264 viewer Fabric operator")?;
+        let mut transit=members.transit.into_iter();
+        let primary=transit.next().context("primary relay")?.await?;
+        let arms=playout::Arms::observe([ips[1],ips[2]],ips[3]);
+        let (mut publisher, source) = connect_dd_publisher(
+            (ips[0], 7070).into(),
+            client,
+            (ips[0], 3478).into(),
+            &publish.token,
+            Codec::H264,
+        )
+        .await?;
+        let id = source.id.as_str();
+        let source_log = RefCell::new(playout::SourcePictures::default());
+        let mut record = |picture| source_log.borrow_mut().record(picture);
+        let mode = match scenario {
+            ProtectionCase::Playout(_) => Replay::ObserveH264(&mut record),
+            ProtectionCase::LateViewer => Replay::OnRefresh(Graph::H264Temporal),
+            _ => Replay::OnDemand(Graph::H264Temporal),
+        };
+        let send = replay(&mut publisher, &source, mode);
+        let observe = async {
+            anyhow::ensure!(arms.counts()==[0,0]);
+            if let Some(control_viewer)=control_viewer {
+                return authorization::prove_cutoff(client,[ips[1],ips[3]],publisher_name,TRACK,id,control_viewer,&arms).await;
+            }
+            if let ProtectionCase::Playout(case) = scenario {
+                let viewer = token("video-viewer", &["join", "subscribe"])?;
+                return playout::prove(
+                    case,
+                    &source_log,
+                    playout::Route {primary:&primary, edge:ips[3], operator:edge,arms:&arms},
+                    playout::Viewer {
+                        client,
+                        token: viewer.token,
+                        publisher: publisher_name,
+                        track: TRACK,
+                        publication: id,
+                    },
+                )
+                .await;
+            }
+            let (mut viewer, sink) = open_logical_h264(
+                (ips[3], 7070).into(),
+                WebRtcHost::bind(client)?,
+                "video-viewer",
+                publisher_name,
+                TRACK,
+                id,
+            )
+            .await?;
+            expect_height(viewer.playback(sink), "H264 primary", 720, Duration::from_secs(4), true).await?;
+            if matches!(scenario, ProtectionCase::LateViewer) {
+                let refreshes = || pulsebeam::sim_metrics::routing_counter("fabric_publisher_h264_refresh");
+                let before = refreshes();
+                let (late, late_sink) = open_logical_h264(
+                    (ips[3], 7070).into(),
+                    WebRtcHost::bind(client)?,
+                    "late-video-viewer",
+                    publisher_name,
+                    TRACK,
+                    id,
+                )
+                .await?;
+                expect_height(late.playback(late_sink), "feedback-only H264 late viewer", 720, Duration::from_secs(4), true).await?;
+                anyhow::ensure!(refreshes() > before, "late viewer did not refresh the remote publisher");
+                return Ok(());
+            }
+            use pulsebeam_runtime::time::{Instant,sleep,timeout};
+            arms.require_primary()?;
+            let frame = || timeout(Duration::from_millis(350), async {
+                loop {
+                    if let Some(frame) = viewer.playback(sink).try_next_frame() {
+                        return frame;
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+            });
+            match scenario {
+                ProtectionCase::AuthorizationCutoff
+                | ProtectionCase::LateViewer
+                | ProtectionCase::Playout(_) => unreachable!("handled before warming the pair"),
+                ProtectionCase::InsufficientCapacity => unreachable!("rejected before startup"),
+                ProtectionCase::HopRepair => {
+                    use pulsebeam::sim_metrics::wan_repair;
+                    wan_repair::arm_h264(((ips[1],7445).into(),(ips[3],7445).into()));
+                    authorization::wait_repair().await?;
+                    arms.require_primary()?;
+                }
+                ProtectionCase::TotalIsolation => {
+                    let fresh_picture = async |previous: u32| {
+                        timeout(Duration::from_secs(4), async {
+                            loop {
+                                if let Ok(picture) = frame().await {
+                                    let delta = picture.rtp_timestamp.wrapping_sub(previous);
+                                    if picture.height == 720 && delta > 0 && delta < (1 << 31) {
+                                        return picture.rtp_timestamp;
+                                    }
+                                }
+                            }
+                        }).await.context("no newer 720p decode after restoring the WAN path")
+                    };
+                    let before = frame().await.context("no picture before losing both WAN arms")?;
+                    let inactive=edge.disable(4,3).await?;
+                    let active=edge.disable(4,2).await?;
+                    sleep(Duration::from_millis(400)).await;
+                    while viewer.playback(sink).try_next_frame().is_some() {}
+                    sleep(Duration::from_millis(400)).await;
+                    anyhow::ensure!(viewer.playback(sink).try_next_frame().is_none(),"viewer decoded during total WAN isolation");
+                    edge.restore(active,1232,1232).await?;
+                    let degraded=fresh_picture(before.rtp_timestamp).await?;
+                    anyhow::ensure!(!edge.status(4,3).await?.connected);
+                    edge.restore(inactive,1232,1232).await?;
+                    fresh_picture(degraded).await?;
+                    arms.require_primary()?;
+                }
+                ProtectionCase::StandbyLoss => {
+                    while viewer.playback(sink).try_next_frame().is_some() {}
+                    let mut previous = frame().await.context("no H264 picture before churn")?.rtp_timestamp;
+                    for _ in 0..3 {
+                        let transition = async {
+                            let ticket=edge.disable(4,3).await?;
+                            anyhow::ensure!(!edge.status(4,3).await?.connected);
+                            sleep(Duration::from_millis(350)).await;
+                            edge.restore(ticket,1232,1232).await?;
+                            timeout(Duration::from_secs(4),async {
+                                while !edge.status(4,3).await?.connected {
+                                    sleep(Duration::from_millis(25)).await;
+                                }
+                                anyhow::Ok(())
+                            }).await.context("backup session did not return")??;
+                            arms.require_primary()
+                        };
+                        let playback = async {
+                            loop {
+                                let picture = frame().await.context("H264 decode deadline during standby churn")?;
+                                let delta = picture.rtp_timestamp.wrapping_sub(previous);
+                                anyhow::ensure!(picture.height == 720 && matches!(delta, 3000 | 6000 | 9000 | 12000),
+                                    "H264 playback missed or rewound a base interval during churn: delta={delta}");
+                                previous = picture.rtp_timestamp;
+                            }
+                        };
+                        pulsebeam_runtime::select! { result = transition => result, result = playback => result }?;
+                    }
+                }
+            }
+            while viewer.playback(sink).try_next_frame().is_some() {}
+            expect_height(
+                viewer.playback(sink),
+                "H264 playback after the protection scenario",
+                720,
+                Duration::from_secs(3),
+                true,
+            )
+            .await?;
+            if matches!(scenario, ProtectionCase::TotalIsolation) {
+                println!("[simulation-premise] regional-path both-arms-lost-stable-repair");
+            }
+            if matches!(scenario, ProtectionCase::StandbyLoss) {
+                arms.require_primary()?;
+                let traffic=||arms.counts();
+                timeout(Duration::from_secs(2), viewer.remove_owned(1, 3))
+                    .await.context("subscriber withdrawal was not confirmed")??;
+                timeout(Duration::from_secs(4), async {
+                    let mut counters = traffic();
+                    let mut quiet_since = Instant::now();
+                    while quiet_since.elapsed() < Duration::from_millis(500) {
+                        sleep(Duration::from_millis(25)).await;
+                        let current = traffic();
+                        if current != counters {
+                            quiet_since = Instant::now();
+                            counters = current;
+                        }
+                    }
+                }).await.context("WAN traffic did not quiesce after subscriber withdrawal")?;
+            }
+            Ok(())
+        };
+        pulsebeam_runtime::select! { result = observe => result, result = send => result }
+            .map_err(|error|format!("{error:#}").into())
+    })?;
+    run_sim_or_timeout(&mut sim, Duration::from_secs(20))
+        .map_err(|error| anyhow::anyhow!("regional H264 protection ({scenario:?}): {error:#}"))
+}
+
+const SIBLING_EDGES: [(usize, usize); 9] = [
+    (0, 1),
+    (1, 2),
+    (2, 3),
+    (2, 4),
+    (3, 5),
+    (4, 5),
+    (5, 6),
+    (5, 7),
+    (7, 6),
+];
+
+#[test]
+fn sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source()
+-> anyhow::Result<()> {
+    let seed = crate::seed::selected(NATIVE_RUNTIME_SEED);
+    crate::sim_rand::set_thread_rng(seed);
+    fastrand::seed(seed);
+    let subnet = reserve_subnet();
+    let ips = [1, 2, 3, 4, 5, 6, 7, 8].map(|host| subnet_ip(subnet, host));
+    let client = subnet_ip(subnet, 9);
+    let mut sim = crate::tests::common::network(seed, Duration::from_secs(48))
+        .hosts(ips.into_iter().chain([client]))?;
+    let root = crate::tests::webrtc_runtime::cluster_dir()?;
+    let (control, inspect) = pulsebeam_runtime::sync::oneshot::channel();
+    let members = super::fabric::install_members(
+        &mut sim,
+        root.path(),
+        ips,
+        &SIBLING_EDGES,
+        seed,
+        ROOM,
+        super::fabric::Edges {
+            control: Some((5, control)),
+            receipt_pairs: vec![(0, 5), (0, 6)],
+            // Budget two primary/RTX pairs across four successive trees.
+            reporting: Some((
+                NonZeroUsize::new(16).unwrap(),
+                std::num::NonZeroU32::new(80).unwrap(),
+            )),
+            regions: [1, 2, 2, 2, 3, 3, 3, 3, 3]
+                .map(|area| NonZeroU64::new(area).unwrap())
+                .into(),
+            ..Default::default()
+        },
+    )?;
+    sim.start(client, async move {
+        let control = inspect.await.context("regional control")?;
+        let operators = futures::future::try_join_all(members.transit).await?;
+        prove_siblings(
+            client,
+            ips,
+            control.fabric().context("viewer operator")?,
+            &operators,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:#}").into())
+    })?;
+    run_sim_or_timeout(&mut sim, Duration::from_secs(15))
+        .map_err(|error| anyhow::anyhow!("sibling media: {error:#}"))
+}
+
+async fn prove_siblings(
+    client: IpAddr,
+    ips: [IpAddr; 8],
+    viewer_operator: &pulsebeam::cluster::fabric::provision::Operator,
+    controls: &[pulsebeam::cluster::fabric::provision::Operator],
+) -> anyhow::Result<()> {
+    let (publisher, _) = regional_agent(client, ips[0], "alice", &["join", "publish"])?;
+    let source = publish_feed(&publisher).await?;
+    let publisher_generation = publisher
+        .snapshot()?
+        .generation
+        .context("live sibling publisher")?;
+    let world = fanout::World::new(&source, &ips, SIBLING_EDGES);
+    world.probe("no-demand", &[], [0; 9]).await?;
+
+    let (viewer_a, runtime_a) =
+        regional_agent(client, ips[5], "viewer-a", &["discover", "subscribe"])?;
+    let (viewer_b, runtime_b) = regional_agent(client, ips[6], "viewer-b", &["subscribe"])?;
+    let a = subscribe_feed(&viewer_a)?;
+    let b = subscribe_feed(&viewer_b)?;
+    let watch = viewer_a.room(ROOM.into())?.watch(None)?;
+    let empty = viewer_a
+        .room(ROOM.into())?
+        .video(Some(pulsebeam_agent_core::TrackFilter {
+            participant_id: Some("alice".into()),
+            track_id: Some("no-camera".into()),
+        }))
+        .subscribe()?;
+    anyhow::ensure!(empty.state().status == pulsebeam_agent_core::CollectionStatus::Waiting);
+    let empty_updates = empty.updates()?;
+    runtime_a.connect().await?;
+    runtime_b.connect().await?;
+    let (_, publication) = catalog_feed(&watch, 0, |id| id.is_some()).await?;
+    let publication = publication.context("sibling source absent from catalog")?;
+    watch.close().await;
+    let receiver_a = fanout::Receiver::new("viewer-a", &a, &publication);
+    let receiver_b = fanout::Receiver::new("viewer-b", &b, &publication);
+    let both = [(&receiver_a, true), (&receiver_b, true)];
+    let receivers = [&receiver_a, &receiver_b];
+    world.warm("siblings-ready", &receivers).await?;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(state) = empty_updates.next().await? {
+            anyhow::ensure!(state.tracks.is_empty() && state.error.is_none());
+            if state.status == pulsebeam_agent_core::CollectionStatus::Live {
+                return anyhow::Ok(());
+            }
+        }
+        anyhow::bail!("empty collection closed before regional confirmation")
+    })
+    .await
+    .context("confirm authorized empty regional scope")??;
+    empty_updates.close();
+    empty.close();
+
+    let pattern = |border, viewer_hops: [usize; 3]| {
+        let mut sends = [
+            1,
+            1,
+            0,
+            0,
+            0,
+            0,
+            viewer_hops[0],
+            viewer_hops[1],
+            viewer_hops[2],
+        ];
+        sends[border] = 1;
+        sends[border + 2] = 1;
+        sends
+    };
+    let direct = [1, 0, 0];
+    let relayed = [0, 1, 1];
+    // Equal link weights permit either complete route, not a mix of the two.
+    let shared = world.capture("shared-upstream", &both).await?;
+    let primary = if world
+        .require("shared-upstream", &shared, pattern(2, direct))
+        .is_ok()
+    {
+        2
+    } else {
+        world.require(
+            "shared-upstream on either equal-cost route",
+            &shared,
+            pattern(3, direct),
+        )?;
+        3
+    };
+    viewer_operator.costs(6, &[(7, 30)]).await?;
+    let primary = tokio::time::timeout(Duration::from_secs(5), async {
+        for attempt in 0.. {
+            let phase = format!("sibling-cost-flip-{attempt}");
+            let observation = world
+                .capture_during_handoff(&phase, &receiver_a, &receiver_b)
+                .await?;
+            if observation.arrival(1).is_ok()
+                && let Some(active) = [primary, 5 - primary].into_iter().find(|&border| {
+                    world
+                        .require(&phase, &observation, pattern(border, relayed))
+                        .is_ok()
+                })
+            {
+                return anyhow::Ok(active);
+            }
+        }
+        unreachable!()
+    })
+    .await
+    .context("sibling cost flip never moved the established viewer to the cheaper route")??;
+    let generations = (
+        viewer_a
+            .snapshot()?
+            .generation
+            .context("live sibling viewer A")?,
+        viewer_b
+            .snapshot()?
+            .generation
+            .context("live sibling viewer B")?,
+    );
+    // Distinct publication IDs can break an equal-cost gateway tie differently.
+    // Make the observed DATA route strictly cheaper before adding video.
+    controls[1]
+        .costs(3, &[(if primary == 2 { 5 } else { 4 }, 30)])
+        .await?;
+    let (local_viewer, local_runtime) =
+        regional_agent(client, ips[0], "local-video-viewer", &["subscribe"])?;
+    local_runtime.connect().await?;
+    prove_video_recovery(&publisher, &local_viewer, &viewer_a, ips, controls, primary).await?;
+    world.warm("failover-ready", &receivers).await?;
+    let alternate = 5 - primary;
+    world
+        .probe("alternate-gateway", &both, pattern(alternate, relayed))
+        .await?;
+
+    b.close().await?;
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    let remaining = [(&receiver_a, true)];
+    world
+        .probe(
+            "withdraw-while-gateway-down",
+            &remaining,
+            pattern(alternate, [0; 3]),
+        )
+        .await?;
+
+    // Reopen both of the failed gateway's adjacencies, then make it the
+    // only viable gateway. Either initial choice must support this round trip.
+    sibling_gateway(controls, primary, true).await?;
+    sibling_gateway(controls, alternate, false).await?;
+    world.warm("rejoin-ready", &[&receiver_a]).await?;
+    world
+        .probe("rejoined-gateway", &remaining, pattern(primary, [0; 3]))
+        .await?;
+    anyhow::ensure!(
+        viewer_a.snapshot()?.generation == Some(generations.0)
+            && viewer_b.snapshot()?.generation == Some(generations.1)
+            && publisher.snapshot()?.generation == Some(publisher_generation)
+    );
+
+    a.close().await?;
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    world.probe("all-withdrawn", &[], [0; 9]).await?;
+    println!("[simulation-premise] regional-path cost-flip-gateway-loss-withdraw");
+    Ok(())
+}
+
+async fn sibling_gateway(
+    controls: &[pulsebeam::cluster::fabric::provision::Operator],
+    border: usize,
+    restore: bool,
+) -> anyhow::Result<()> {
+    // Physical gateways 3 and 4 have distinct router IDs on each side.
+    let (parent, child) = match border {
+        2 => (4, 10),
+        3 => (5, 11),
+        _ => anyhow::bail!("not a sibling gateway"),
+    };
+    for (operator, local, remote) in [(&controls[1], 3, parent), (&controls[border], child, 6)] {
+        if restore {
+            let ticket = operator
+                .status(local, remote)
+                .await?
+                .withdrawal
+                .context("inactive gateway")?;
+            operator.restore(ticket, 1232, 1232).await?;
+        } else {
+            operator.disable(local, remote).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn prove_video_recovery(
+    publisher: &Agent,
+    local_viewer: &Agent,
+    viewer: &Agent,
+    ips: [IpAddr; 8],
+    controls: &[pulsebeam::cluster::fabric::provision::Operator],
+    cut: usize,
+) -> anyhow::Result<()> {
+    use pulsebeam_testdata::QualityVideoSource::{One, Zero};
+
+    let publication = publisher.video("camera".into())?.publish(None)?;
+    let input = publisher.create_video_input(Default::default()).await?;
+    let _pipe = input.pipe_to(&publication)?;
+    let subscribe = |viewer: &Agent| -> anyhow::Result<_> {
+        Ok(viewer
+            .room(ROOM.into())?
+            .participant("alice".into())?
+            .video("camera".into())?
+            .subscribe(None)?)
+    };
+    let local = subscribe(local_viewer)?;
+    let generation = viewer
+        .snapshot()?
+        .generation
+        .context("viewer generation")?
+        .get();
+    let pictures = [StandbyPicture::new(Zero)?, StandbyPicture::new(One)?];
+    let selected = Cell::new(0);
+    let pump = async {
+        loop {
+            input
+                .submit(pictures[selected.get()].input(input.capture_time_us().await?))
+                .await?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let scenario = async {
+        tokio::time::timeout(Duration::from_secs(5), publication.ready())
+            .await
+            .context("install sibling video sender")??;
+        wait_mixed_video_installed(&local)
+            .await
+            .context("install local camera demand")?;
+        let local_generation = local_viewer
+            .snapshot()?
+            .generation
+            .context("local video viewer generation")?
+            .get();
+        let local_frames = local.frames()?;
+        decode_standby_picture(|| local_frames.next(), local_generation, &pictures, 0)
+            .await
+            .context("establish live publisher video before remote demand")?;
+        let routes = Rc::new(Cell::new([0u32; 2]));
+        let seen = Rc::clone(&routes);
+        let _capture =
+            pulsebeam_runtime::net::shaper::observe_directed_udp(move |from, to, bytes| {
+                if to.ip() == ips[5]
+                    && bytes.get(1).is_some_and(|pt| matches!(pt & 127, 97 | 102))
+                    && let Some(branch) = [ips[3], ips[4]].iter().position(|&ip| ip == from.ip())
+                {
+                    let mut counts = seen.get();
+                    counts[branch] += 1;
+                    seen.set(counts);
+                }
+            });
+        let collection = viewer
+            .room(ROOM.into())?
+            .video(Some(pulsebeam_agent_core::TrackFilter {
+                participant_id: Some("alice".into()),
+                track_id: Some("camera".into()),
+            }))
+            .subscribe()?;
+        let updates = collection.updates()?;
+        let source = publication
+            .state()
+            .admission
+            .publication_id
+            .context("camera publication ID")?;
+        let next_camera = async || {
+            while let Some(state) = updates.next().await? {
+                anyhow::ensure!(state.error.is_none() && state.tracks.len() <= 1);
+                if let Some(camera) = state.tracks.into_iter().next() {
+                    anyhow::ensure!(camera.publication_id == source);
+                    return Ok(camera.track.frames()?);
+                }
+            }
+            anyhow::bail!("collection closed before camera admission")
+        };
+        let frames = tokio::time::timeout(Duration::from_secs(5), next_camera())
+            .await
+            .context("install remote sibling camera collection")??;
+        let before = decode_standby_picture(|| frames.next(), generation, &pictures, 0)
+            .await
+            .context("decode before border failover")?;
+        let before_cut = routes.take();
+        anyhow::ensure!(
+            before_cut[cut - 2] > 0 && before_cut[3 - cut] == 0,
+            "video used the wrong gateway before cut: {before_cut:?}"
+        );
+        sibling_gateway(controls, cut, false).await?;
+        routes.take();
+        // Only post-fault submissions contain this picture; buffered pre-fault output cannot pass.
+        selected.set(1);
+        decode_standby_picture(|| local_frames.next(), local_generation, &pictures, 1)
+            .await
+            .context("unaffected local viewer did not decode post-cut content")?;
+        let mut rebound: Option<Arc<webrtc_peer::observations::VideoFrames>> = None;
+        let after = decode_picture_within(
+            async || {
+                if let Some(reader) = &rebound {
+                    return reader.next().await;
+                }
+                if let Some(picture) = frames.next().await? {
+                    return Ok(Some(picture));
+                }
+                // A retired reader cannot reacquire on its old admission.
+                let reader = next_camera().await.map_err(|error| {
+                    webrtc_peer::observations::WebRtcError::Operation {
+                        info: pulsebeam_agent_core::ffi::ErrorInfo::new(
+                            pulsebeam_agent_core::ffi::ErrorCode::Internal,
+                            &format!("collection readmission: {error:#}"),
+                        ),
+                    }
+                })?;
+                rebound.insert(reader).next().await
+            },
+            generation,
+            &pictures,
+            1,
+            Duration::from_secs(8),
+        )
+        .await
+        .context("decode fresh video on the surviving border")?;
+        let after_cut = routes.get();
+        anyhow::ensure!(
+            after_cut[3 - cut] > 0 && after_cut[cut - 2] == 0,
+            "video used the wrong gateway after cut: {after_cut:?}"
+        );
+        if rebound.is_none() {
+            anyhow::ensure!(before == after, "active frame stream changed receivers");
+        }
+        let state = collection.state();
+        anyhow::ensure!(state.tracks.len() == 1 && state.tracks[0].publication_id == source);
+        collection.close();
+        let active = rebound.as_ref().unwrap_or(&frames);
+        anyhow::ensure!(
+            tokio::time::timeout(Duration::from_secs(1), active.next())
+                .await??
+                .is_none()
+        );
+        updates.close();
+        anyhow::Ok(())
+    };
+    tokio::select! { result = pump => result, result = scenario => result }
+}
+
+fn regional_agent(
+    client: IpAddr,
+    server: IpAddr,
+    subject: &str,
+    allow: &[&str],
+) -> anyhow::Result<(Arc<Agent>, RuntimeAgent)> {
+    regional_agent_with_key(
+        client,
+        server,
+        subject,
+        allow,
+        &pulsebeam_server::insecure_dev_api_key()?,
+    )
+}
+
+fn regional_agent_with_key(
+    client: IpAddr,
+    server: IpAddr,
+    subject: &str,
+    allow: &[&str],
+    key: &str,
+) -> anyhow::Result<(Arc<Agent>, RuntimeAgent)> {
+    regional_agent_in(client, server, subject, allow, key, ROOM)
+}
+
+fn regional_agent_in(
+    client: IpAddr,
+    server: IpAddr,
+    subject: &str,
+    allow: &[&str],
+    key: &str,
+    room: &str,
+) -> anyhow::Result<(Arc<Agent>, RuntimeAgent)> {
+    let token = regional_token(subject, allow, key, room, Duration::from_secs(60))?;
+    start_regional_agent(client, server, token, allow.contains(&"publish"))
+}
+
+fn regional_token(
+    subject: &str,
+    allow: &[&str],
+    key: &str,
+    room: &str,
+    lifetime: Duration,
+) -> anyhow::Result<String> {
+    let wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    Ok(pulsebeam_server::sign_participant_token(
+        key,
+        &serde_json::from_value(json!([{ "rooms": [room], "allow": allow }]))?,
+        subject,
+        wall + lifetime.as_secs(),
+    )?
+    .token)
+}
+
+fn start_regional_agent(
+    client: IpAddr,
+    server: IpAddr,
+    token: String,
+    publishes_h264: bool,
+) -> anyhow::Result<(Arc<Agent>, RuntimeAgent)> {
+    start_regional_agent_with_config(
+        WebRtcHost::bind(client)?,
+        server,
+        token,
+        create_http_client(),
+        |config| {
+            if publishes_h264 {
+                config.media.video_input = VideoInput::EncodedH264;
+            }
+        },
+    )
+}
+
+fn start_regional_agent_with_config(
+    host: WebRtcHost,
+    server: IpAddr,
+    token: String,
+    http: Box<dyn AsyncHttpClient>,
+    configure: impl FnOnce(&mut Config),
+) -> anyhow::Result<(Arc<Agent>, RuntimeAgent)> {
+    let mut config = Config::new(pulsebeam_agent_core::AgentConfig {
+        endpoint: format!("http://{server}:7070"),
+        token,
+        retry: Default::default(),
+        log_level: Default::default(),
+    });
+    configure(&mut config);
+    let (runtime, actor) =
+        RuntimeAgent::controlled(config, Host::new(http), move || host.runtime())?;
+    tokio::task::spawn_local(actor);
+    Ok((Agent::from_runtime(runtime.clone()), runtime))
+}
+
+async fn publish_feed(publisher: &Agent) -> anyhow::Result<Arc<DataPublication>> {
+    publish_feed_in(publisher, ROOM).await
+}
+
+async fn publish_feed_in(publisher: &Agent, room: &str) -> anyhow::Result<Arc<DataPublication>> {
+    let source = publisher
+        .data("feed".into())?
+        .publish(Some(core_ffi::DataPublishOptions {
+            delivery: Some(core_ffi::DataDelivery::Latest),
+        }))?;
+    publisher.join(room.into())?;
+    wait_connected(publisher, None).await?;
+    let updates = source.updates()?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(state) = updates.next().await? {
+            if state.execution == core_ffi::PublicationExecution::Installed {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("publisher closed")
+    })
+    .await
+    .context("publisher never installed")??;
+    Ok(source)
+}
+
+fn subscribe_feed(viewer: &Agent) -> anyhow::Result<Arc<DataSubscription>> {
+    subscribe_feed_in(viewer, ROOM)
+}
+
+fn subscribe_feed_in(viewer: &Agent, room: &str) -> anyhow::Result<Arc<DataSubscription>> {
+    Ok(viewer
+        .room(room.into())?
+        .participant("alice".into())?
+        .data("feed".into())?
+        .subscribe()?)
+}
+
+async fn prove_weighted(
+    client: IpAddr,
+    ips: [IpAddr; 4],
+    issuer: &pulsebeam::cluster::fabric::provision::Operator,
+    relay_operator: &pulsebeam::cluster::fabric::provision::Operator,
+) -> anyhow::Result<()> {
+    let agent_for =
+        |index: usize, subject, allow| regional_agent(client, ips[index], subject, allow);
+    let (publisher, _) = agent_for(0, "alice", &["join", "publish"][..])?;
+    let source = publish_feed(&publisher).await?;
+    let publisher_generation = publisher.snapshot()?.generation.context("live publisher")?;
+    let world = fanout::World::new(&source, &ips, EDGES);
+    world.probe("metadata-only", &[], [0; 5]).await?;
+
+    let hop_delay = Duration::from_millis(35);
+    let _delay = world.delay([0, 2, 3], hop_delay);
+    let (a, a_runtime) = agent_for(2, "viewer-a", &["discover", "subscribe"])?;
+    let feed_a = subscribe_feed(&a)?;
+    let watch = a.room(ROOM.into())?.watch(None)?;
+    a_runtime.connect().await?;
+    let (_, publication) = catalog_feed(&watch, 0, |id| id.is_some()).await?;
+    let publication = publication.context("weighted source absent from catalog")?;
+    watch.close().await;
+    let receiver_a = fanout::Receiver::new("viewer-a", &feed_a, &publication);
+    world.warm("direct-ready", &[&receiver_a]).await?;
+    let direct_route = [1, 0, 0, 0, 0];
+    let direct = world
+        .probe("direct", &[(&receiver_a, true)], direct_route)
+        .await?;
+    world.calibrate(&direct, direct_route, 1)?;
+
+    issuer.costs(1, &[(3, 3), (4, 3)]).await?;
+    // A changed tree can temporarily have no eligible supply. The receiver
+    // must not admit a duplicate while the old Demand drains.
+    world
+        .changing_supply(&receiver_a, direct_route, [0, 0, 1, 1, 0])
+        .await?;
+    world.warm("relay-ready", &[&receiver_a]).await?;
+    let relay = world
+        .probe("relay-a", &[(&receiver_a, true)], [0, 0, 1, 1, 0])
+        .await?;
+    let (direct_copies, direct_bytes) = direct.traffic();
+    anyhow::ensure!(relay.traffic() == (2 * direct_copies, 2 * direct_bytes));
+    let (direct_span, direct_arrival) = direct.timing()?;
+    let (relay_span, relay_arrival) = relay.timing()?;
+    anyhow::ensure!(
+        direct_span == Duration::ZERO
+            && relay_span >= hop_delay
+            && relay_arrival >= direct_arrival + hop_delay / 2,
+        "weighted timing with {hop_delay:?} per hop: direct span/arrival={direct_span:?}/{direct_arrival:?}, relay={relay_span:?}/{relay_arrival:?}"
+    );
+    eprintln!(
+        "weighted direct: {direct_copies} copies, {direct_bytes} UDP bytes, arrival {direct_arrival:?}; relay: {:?} copies/bytes, arrival {relay_arrival:?}, hop span {relay_span:?}",
+        relay.traffic()
+    );
+
+    let (b, b_runtime) = agent_for(3, "viewer-b", &["subscribe"])?;
+    let feed_b = subscribe_feed(&b)?;
+    b_runtime.connect().await?;
+    let receiver_b = fanout::Receiver::new("viewer-b", &feed_b, &publication);
+    world
+        .warm("second-ready", &[&receiver_a, &receiver_b])
+        .await?;
+    let both = [(&receiver_a, true), (&receiver_b, true)];
+    world.probe("both", &both, [0, 0, 1, 1, 1]).await?;
+
+    // Stall just viewer B's last mile. Both WAN branches must still carry
+    // exactly one copy, and viewer A must receive before B's link is released.
+    pulsebeam_sim_net::set_pair(ips[3], client, pulsebeam_sim_net::Path::Held)?;
+    let (impaired, released_at) = tokio::join!(
+        world.probe("viewer-b-held", &both, [0, 0, 1, 1, 1]),
+        async {
+            tokio::time::sleep(Duration::from_millis(140)).await;
+            pulsebeam_sim_net::set_pair(ips[3], client, pulsebeam_sim_net::Path::Open)?;
+            Ok::<_, std::io::Error>(tokio::time::Instant::now())
+        },
+    );
+    let released_at = released_at?;
+    let impaired = impaired?;
+    anyhow::ensure!(
+        impaired.arrival(0)? < released_at && impaired.arrival(1)? >= released_at,
+        "last-mile hold did not isolate viewer B"
+    );
+
+    feed_a.close().await?;
+    let b_only = [(&receiver_b, true)];
+    let relay_b = [0, 0, 1, 0, 1];
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    world.probe("relay-b", &b_only, relay_b).await?;
+
+    // An idle publication must retain its live Demand.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    world.warm("refresh-ready", &[&receiver_b]).await?;
+    world.probe("refreshed", &b_only, relay_b).await?;
+
+    let viewer_generation = b.snapshot()?.generation.context("live viewer B")?;
+    use pulsebeam_runtime::net::shaper;
+    shaper::set_directed_link(
+        (ips[0], 7445).into(),
+        (ips[1], 7445).into(),
+        shaper::DirectedLink {
+            capacity: shaper::Capacity::Fixed(100_000_000),
+            max_backlog: Duration::from_millis(200),
+            delay: Duration::ZERO,
+            loss: shaper::Loss::Independent(1.0),
+            reorder: shaper::Reorder::NONE,
+        },
+    );
+    let drops =
+        || shaper::directed_stats((ips[0], 7445).into(), (ips[1], 7445).into()).dropped_loss;
+    let before = drops();
+    world
+        .probe("blackholed", &[(&receiver_b, false)], [0; 5])
+        .await?;
+    anyhow::ensure!(drops() > before, "the UDP failure did not drop the probe");
+    for sequence in 0u8..70 {
+        source.send(vec![sequence]).await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        anyhow::ensure!(
+            issuer.status(1, 2).await?.connected && relay_operator.status(2, 1).await?.connected,
+            "lost control while blackholing UDP"
+        );
+    }
+    let status = issuer.status(1, 2).await?;
+    anyhow::ensure!(
+        status.connected && relay_operator.status(2, 1).await?.connected,
+        "control failed during UDP loss: {status:?}"
+    );
+    shaper::remove_directed_link((ips[0], 7445).into(), (ips[1], 7445).into());
+    anyhow::ensure!(
+        status.needs_requalification,
+        "UDP blackout failed to stop egress: {status:?}"
+    );
+    let ticket = issuer.disable(1, 2).await?;
+    issuer.restore(ticket, 1232, 1232).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    world.warm("path-restored", &[&receiver_b]).await?;
+    world.probe("after-blackhole", &b_only, relay_b).await?;
+    println!("[simulation-premise] regional-path media-blackhole-control-progress");
+    anyhow::ensure!(b.snapshot()?.generation == Some(viewer_generation));
+
+    anyhow::ensure!(pulsebeam::sim_metrics::publisher_requested(&publication));
+    let direct_ticket = issuer.disable(1, 4).await?;
+    let relay_ticket = relay_operator.disable(2, 4).await?;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    world
+        .probe("control-disconnected", &[(&receiver_b, false)], [0; 5])
+        .await?;
+    anyhow::ensure!(!pulsebeam::sim_metrics::publisher_requested(&publication));
+    relay_operator.restore(relay_ticket, 1232, 1232).await?;
+    issuer.restore(direct_ticket, 1232, 1232).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    world.warm("control-reconnected", &[&receiver_b]).await?;
+    world.probe("control-restored", &b_only, relay_b).await?;
+    println!("[simulation-premise] regional-path control-withdrawal-demand-drain");
+    anyhow::ensure!(
+        b.snapshot()?.generation == Some(viewer_generation)
+            && publisher.snapshot()?.generation == Some(publisher_generation)
+    );
+
+    feed_b.close().await?;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    world.probe("retired", &[], [0; 5]).await?;
+    Ok(())
+}
+
+async fn expect(feed: &DataSubscription, payload: &[u8]) -> anyhow::Result<String> {
+    use pulsebeam_agent_core::DataEvent;
+    while let Some(event) = feed.next().await? {
+        if let DataEvent::Message {
+            participant_id,
+            publication_id,
+            data,
+            ..
+        } = event
+            && data == payload
+        {
+            anyhow::ensure!(participant_id == "alice");
+            return Ok(publication_id);
+        }
+    }
+    anyhow::bail!("regional subscription closed")
+}
+
+async fn warm(
+    source: &DataPublication,
+    feed: &DataSubscription,
+    payload: &[u8],
+) -> anyhow::Result<String> {
+    let publication = tokio::time::timeout(Duration::from_secs(9), async {
+        let mut ticks = tokio::time::interval(Duration::from_millis(75));
+        let delivered = expect(feed, payload);
+        tokio::pin!(delivered);
+        loop {
+            tokio::select! {
+                result = &mut delivered => return result,
+                _ = ticks.tick() => { source.send(payload.to_vec()).await?; }
+            }
+        }
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "regional branch did not become ready for {}: {:?}",
+            String::from_utf8_lossy(payload),
+            feed.state()
+        )
+    })??;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    Ok(publication)
+}
+
+async fn probe<const N: usize>(
+    source: &DataPublication,
+    feeds: &[&DataSubscription],
+    payload: &[u8],
+    counters: impl Fn() -> [(u64, u64, u32); N],
+    expected: [u64; N],
+) -> anyhow::Result<()> {
+    let before = counters();
+    source.send(payload.to_vec()).await?;
+    for feed in feeds {
+        tokio::time::timeout(Duration::from_secs(2), expect(feed, payload))
+            .await
+            .with_context(|| {
+                format!(
+                    "regional probe {} was not delivered; handoffs before={before:?} after={:?}; subscription={:?}",
+                    String::from_utf8_lossy(payload), counters(), feed.state()
+                )
+            })??;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let after = counters();
+    let actual = std::array::from_fn(|i| after[i].0 - before[i].0);
+    anyhow::ensure!(
+        actual == expected,
+        "WAN handoffs for {}: expected {expected:?}, got {actual:?}",
+        String::from_utf8_lossy(payload)
+    );
+    let mut traversed =
+        after
+            .into_iter()
+            .zip(expected)
+            .filter_map(|((_, position, timestamp), count)| {
+                (count != 0).then_some((position, timestamp))
+            });
+    if let Some(first) = traversed.next() {
+        anyhow::ensure!(
+            traversed.all(|unit| unit == first),
+            "relay must preserve position and timestamp"
+        );
+    }
+    Ok(())
+}

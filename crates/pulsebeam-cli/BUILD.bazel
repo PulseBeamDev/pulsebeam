@@ -1,8 +1,6 @@
 load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
-load("@rules_python//python:defs.bzl", "py_binary")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_clippy_test", "rust_test", "rustfmt_test")
-load("@native_agent_pypi//:requirements.bzl", "requirement")
 
 package(default_visibility = ["//visibility:public"])
 filegroup(name = "workflow_inputs", srcs = glob(["*.md", "docs/**/*.md", "scripts/*.sh"], allow_empty = True))
@@ -20,9 +18,7 @@ rust_binary(
     lint_config = ":lints",
     aliases = aliases(),
     deps = all_crate_deps(normal = True) + [
-        "//agents/pulsebeam-agent-native",
         "//crates/pulsebeam-core",
-        "//crates/pulsebeam-testdata",
         "//server/rust:pulsebeam-server",
     ],
     proc_macro_deps = all_crate_deps(proc_macro = True),
@@ -30,53 +26,27 @@ rust_binary(
 
 rust_test(name = "unit_tests", crate = ":pulsebeam-cli", lint_config = ":lints")
 
-py_binary(
-    name = "native_foreign_smoke",
-    testonly = True,
-    srcs = ["tests/native_foreign_smoke.py"],
-    main = "tests/native_foreign_smoke.py",
-    deps = [requirement("installer")],
+rustfmt_test(name = "format", targets = [":pulsebeam-cli"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-cli", ":unit_tests"])
+
+rust_test(
+    name = "loopback_webrtc",
+    crate_root = "tests/loopback_webrtc.rs",
+    srcs = ["tests/loopback_webrtc.rs", "//agents/pulsebeam-agent-web:destination_test_support"],
+    data = ["//agents/pulsebeam-agent-web:test_utc_policy"],
+    env = {"PULSEBEAM_TEST_UTC_POLICY": "$(rootpath //agents/pulsebeam-agent-web:test_utc_policy)"},
+    edition = crate_edition(),
+    lint_config = ":lints",
+    deps = [
+        "//crates/pulsebeam-rtc/simulation:webrtc_peer",
+        "//crates/pulsebeam:native_fixture",
+        "//crates/pulsebeam:pulsebeam",
+        "//crates/pulsebeam-core:pulsebeam-core",
+        "//crates/pulsebeam-runtime:pulsebeam-runtime",
+        "//server/rust:pulsebeam-server",
+        "@crates//:anyhow", "@crates//:reqwest", "@crates//:serde_json",
+        "@crates//:tokio", "@crates//:tracing-subscriber",
+    ],
+    size = "medium",
+    tags = ["manual", "cpu:2"],
 )
-
-[
-    rust_test(
-        name = name,
-        crate_root = "tests/production_native.rs",
-        srcs = ["tests/production_native.rs", "//agents/pulsebeam-agent-web:destination_test_support"],
-        data = data + ["//agents/pulsebeam-agent-web:test_utc_policy"],
-        env = dict(env, PULSEBEAM_TEST_UTC_POLICY = "$(rootpath //agents/pulsebeam-agent-web:test_utc_policy)"),
-        edition = crate_edition(),
-        lint_config = ":lints",
-        aliases = aliases(normal = True, normal_dev = True),
-        deps = all_crate_deps(normal = True, normal_dev = True) + [
-            "//agents/pulsebeam-agent-native",
-            "//crates/pulsebeam:lite_fixture",
-            "//crates/pulsebeam:pulsebeam",
-            "//crates/pulsebeam-core:pulsebeam-core",
-            "//crates/pulsebeam-runtime:pulsebeam-runtime",
-            "//server/rust:pulsebeam-server",
-        ],
-        proc_macro_deps = all_crate_deps(proc_macro = True),
-        size = "medium",
-        tags = ["cpu:2"],
-    )
-    for name, data, env in [
-        ("production_native", [], {}),
-        ("installed_foreign", [
-            ":native_foreign_smoke",
-            "//agents/pulsebeam-agent-native:installed_node_witness",
-            "//agents/pulsebeam-agent-native:node_package.pack",
-            "//agents/pulsebeam-agent-native:python_wheel",
-            "//release/npm:npm",
-        ], {
-            "PULSEBEAM_FOREIGN_SMOKE": "$(rootpath :native_foreign_smoke)",
-            "PULSEBEAM_NATIVE_WHEEL": "$(rootpath //agents/pulsebeam-agent-native:python_wheel)",
-            "PULSEBEAM_NODE_WITNESS": "$(rootpath //agents/pulsebeam-agent-native:installed_node_witness)",
-            "PULSEBEAM_NODE_PACKAGE": "$(rootpath //agents/pulsebeam-agent-native:node_package.pack)",
-            "PULSEBEAM_NPM": "$(rootpath //release/npm:npm)",
-        }),
-    ]
-]
-
-rustfmt_test(name = "format", targets = [":pulsebeam-cli", ":production_native"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-cli", ":unit_tests", ":production_native", ":installed_foreign"])

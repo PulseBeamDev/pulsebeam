@@ -16,7 +16,7 @@ pub use pulsebeam_webrtc_sys::{
 use pulsebeam_webrtc_sys::{ControlledWorld, OutboundPacket};
 mod h264_fixture;
 pub use h264_fixture::{
-    NativeH264AccessUnit, NativeH264FixtureEncoding, StockPicture, stock_av1_keyframe,
+    StockPicture, WebRtcH264AccessUnit, WebRtcH264FixtureEncoding, stock_av1_keyframe,
     stock_h264_fixture, stock_h264_fixture_for_encoding, stock_h264_solid_fixture, stock_periodic,
     stock_splice,
 };

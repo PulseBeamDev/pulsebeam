@@ -1736,7 +1736,7 @@ impl RtcConnection {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "interop"))]
     pub(crate) fn test_pacing_profile(&self) -> (u64, u64) {
         self.egress.test_pacing_profile()
     }
@@ -2019,7 +2019,7 @@ impl Drop for EntropyConsumer {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "interop"))]
 #[path = "connection_feedback_trace.rs"]
 mod feedback_trace;
 
@@ -2030,11 +2030,14 @@ mod send_handoff;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "interop")]
     use crate::test_support::{
         NetworkPolicy, PeerFixture, assert_native_rtp_pacing, rtp_write, sample,
     };
+    #[cfg(feature = "interop")]
     use std::time::Duration;
 
+    #[cfg(feature = "interop")]
     #[test]
     fn native_answer_fid_startup_and_repair_fit_and_are_fenced_on_path_change() {
         let mut fixture = PeerFixture::connected_video_with_rfc8888();
@@ -2298,6 +2301,7 @@ mod tests {
         assert!(fresh.ext_vals.mid.is_none() && fresh.wire_bytes <= 1_216);
     }
 
+    #[cfg(feature = "interop")]
     #[test]
     fn scoped_batch_tail_refusal_preserves_the_incumbent() {
         let mut fixture = PeerFixture::connected_with_media_limit(150);
@@ -2384,6 +2388,7 @@ mod tests {
         assert_eq!(fixture.connection.stats().senders[0].transmitted_packets, 3);
     }
 
+    #[cfg(feature = "interop")]
     #[test]
     fn answer_fid_primary_does_not_expand_stock_source_datagrams() {
         const CAP: usize = 1_216;
@@ -2590,6 +2595,7 @@ mod tests {
         assert_eq!(connection.stats().connection.queued_media_bytes, 0);
     }
 
+    #[cfg(feature = "interop")]
     #[test]
     fn aggregate_demand_obtains_native_rtx_feedback_without_primary_media() {
         let mut fixture = PeerFixture::connected_video().without_egress_observation();
@@ -2730,6 +2736,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "interop")]
     #[test]
     fn production_no_rtx_feedback_outage_path_replacement_and_pause_recover() {
         let mut fixture = PeerFixture::connected().without_egress_observation();
@@ -2858,6 +2865,7 @@ mod tests {
         );
         assert_native_rtp_pacing(fixture.emitted_rtp(), fixture.pacing_trace());
     }
+    #[cfg(feature = "interop")]
     #[test]
     #[should_panic(expected = "native RTP pacing budget")]
     fn pacing_oracle_rejects_unpaced_primary_bytes() {
@@ -2868,6 +2876,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "interop")]
     #[test]
     #[should_panic(expected = "native RTP pacing budget")]
     fn pacing_oracle_rejects_unpaced_padding_bytes() {
@@ -2878,6 +2887,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "interop")]
     #[test]
     #[should_panic(expected = "native RTP pacing budget")]
     fn pacing_oracle_rejects_future_same_time_rate_credit() {
@@ -2888,6 +2898,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "interop")]
     #[test]
     #[should_panic(expected = "native RTP pacing budget")]
     fn pacing_oracle_rate_changes_do_not_clear_debt() {
@@ -2898,6 +2909,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "interop")]
     #[test]
     fn pacing_oracle_fresh_path_resets_only_its_own_byte_debt() {
         let now = Instant::now();
@@ -2907,6 +2919,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "interop")]
     #[test]
     #[should_panic(expected = "native RTP pacing budget")]
     fn pacing_oracle_idle_time_cannot_bank_unbounded_service() {
@@ -2917,6 +2930,7 @@ mod tests {
             &[(now, 0, 80_000, 0)],
         );
     }
+    #[cfg(feature = "interop")]
     #[test]
     fn native_authenticated_feedback_survives_primary_wrap_and_inbound_retirement() {
         let mut fixture = PeerFixture::connected().without_egress_observation();
@@ -2992,6 +3006,7 @@ mod tests {
         assert_eq!(fixture.connection.ingress.test_runtime_bytes(), 0);
     }
 
+    #[cfg(feature = "interop")]
     #[test]
     fn production_two_megabit_capacity_and_native_window() {
         let mut fixture = PeerFixture::connected().without_egress_observation();
@@ -3120,6 +3135,7 @@ mod tests {
         // pacer imposed the old 10 ms excess-sojourn bound, not SCReAM itself.
     }
 
+    #[cfg(feature = "interop")]
     #[test]
     fn feedback_driven_alr_tracks_sparse_media_after_saturated_service() {
         let mut fixture = PeerFixture::connected();
@@ -3261,6 +3277,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "interop")]
     #[test]
     fn poll_observes_committed_flight_before_batched_ack_retirement() {
         for kind in [
@@ -3271,6 +3288,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "interop")]
     fn batched_feedback_retires_committed_flight(kind: PacketFeedbackKind) {
         use crate::rtcp::{
             ArrivalOffset, FeedbackBatch, FeedbackReport, Rfc8888Report, Rfc8888Status, TwccStatus,
@@ -3365,7 +3383,8 @@ mod tests {
                             report_timestamp: u32::from(feedback_count),
                         },
                     },
-                });
+                })
+                .expect("controlled feedback fits the queue");
         }
         let mut immediate_yields = 0_usize;
         for _ in 0..32 {

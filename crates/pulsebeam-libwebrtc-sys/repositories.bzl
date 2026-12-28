@@ -1,7 +1,6 @@
 """Pinned WebRTC acquisition. GN generation and compilation are build actions."""
 
 load("//tools:os.bzl", "locked_nix_package")
-load(":runtime_deps.bzl", "DESKTOP_RUNTIME_SHA256")
 
 _WEBRTC = "ca288e6bd2dd482c375720735a4b79c0baa8a840"
 _DEPOT_TOOLS = "ec77017fb3e090ff02bffb9c6980ebcdd3006ddc"
@@ -11,24 +10,6 @@ def _run(ctx, args, cwd = "", env = {}):
     result = ctx.execute(args, working_directory = cwd, environment = env, timeout = 3600, quiet = False)
     if result.return_code:
         fail("WebRTC acquisition failed: %s\n%s\n%s" % (args, result.stdout[-4000:], result.stderr[-4000:]))
-
-def _desktop_runtime(ctx):
-    urls = {}
-    for url in ctx.read("checkout/src/build/linux/sysroot_scripts/generated_package_lists/bullseye.amd64").splitlines():
-        package = url.split("/")[-1].split("_")[0]
-        if package in DESKTOP_RUNTIME_SHA256:
-            if package in urls:
-                fail("Duplicate desktop runtime package in pinned sysroot: " + package)
-            urls[package] = url
-    for package, sha256 in DESKTOP_RUNTIME_SHA256.items():
-        if package not in urls:
-            fail("Desktop runtime package missing from pinned sysroot: " + package)
-        directory = "runtime_debs/" + package
-        ctx.download_and_extract(url = urls[package], sha256 = sha256, output = directory, type = "deb")
-        payloads = [path for path in ctx.path(directory).readdir() if path.basename.startswith("data.tar.")]
-        if len(payloads) != 1:
-            fail("Expected one Debian runtime payload for " + package)
-        ctx.extract(payloads[0], output = "desktop_runtime")
 
 def _upstream_impl(ctx):
     linux = ctx.os.name == "linux"
@@ -134,57 +115,6 @@ filegroup(name = "clang_tools", srcs = glob(["checkout/src/third_party/llvm-buil
     if mac:
         # Xcode is an explicit runner input, not part of the cached source tree.
         return ctx.repo_metadata(reproducible = False)
-    if arm64:
-        return ctx.repo_metadata(reproducible = True)
-    desktop = [
-        "usr/lib/x86_64-linux-gnu/lib" + soname for soname in [
-            "X11.so.6", "gio-2.0.so.0", "glib-2.0.so.0", "gobject-2.0.so.0",
-            "Xcomposite.so.1", "Xdamage.so.1", "Xext.so.6", "Xfixes.so.3",
-            "Xrandr.so.2", "Xrender.so.1", "Xtst.so.6", "gbm.so.1", "drm.so.2",
-            "xcb.so.1", "gmodule-2.0.so.0", "mount.so.1", "ffi.so.7", "Xi.so.6",
-            "wayland-server.so.0", "Xau.so.6", "Xdmcp.so.6", "blkid.so.1",
-            "pcre2-8.so.0", "bsd.so.0", "md.so.0",
-        ]
-    ] + ["lib/x86_64-linux-gnu/lib" + soname for soname in ["z.so.1", "selinux.so.1", "pcre.so.3", "expat.so.1"]]
-    # Chromium removes executable sections from its sysroot DSOs. Restore matching
-    # runtime packages separately, leaving GN's compile sysroot unchanged.
-    _desktop_runtime(ctx)
-    # Rust derives RPATHs from the interface artifact: keep both aliases adjacent.
-    _run(ctx, [python, "-c", "import os, sys; from pathlib import Path; Path('desktop_link').mkdir(); [os.symlink('../' + sys.argv[1] + '/' + lib, 'desktop_link/' + name) for lib in sys.argv[2:] for name in (Path(lib).name, Path(lib).name.split('.so')[0] + '.so')]", "desktop_runtime"] + desktop)
-    build = ctx.read("BUILD.bazel")
-    imports = []
-    for i, library in enumerate(desktop):
-        name = "desktop_" + str(i)
-        runtime = "desktop_link/" + library.split("/")[-1]
-        interface = runtime.split(".so")[0] + ".so"
-        imports.append(":" + name)
-        # Defer Rust linkage to the final arguments, after the scoped closure flags.
-        build += '\ncc_import(name = "%s", interface_library = "%s", shared_library = "%s", alwayslink = True)\n' % (name, interface, runtime)
-    # ELF RUNPATH is not transitive: retain the declared closure as direct dependencies.
-    link_files = ["desktop_runtime/" + library for library in desktop]
-    linkopts = ["-Wl,--push-state,--no-as-needed"] + ["$(location %s)" % library for library in link_files] + ["-Wl,--pop-state"]
-    ctx.file("desktop_runtime.bzl", '''load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
-
-def _desktop_runtime_files_impl(ctx):
-    # cc_import exposes CcInfo only. Rust tests need its actual solib artifacts
-    # in default runfiles, at the paths already embedded in their RUNPATH.
-    files = depset([
-        library.dynamic_library
-        for dep in ctx.attr.deps
-        for linker_input in dep[CcInfo].linking_context.linker_inputs.to_list()
-        for library in linker_input.libraries
-        if library.dynamic_library
-    ])
-    return [DefaultInfo(files = files, runfiles = ctx.runfiles(transitive_files = files))]
-
-desktop_runtime_files = rule(
-    implementation = _desktop_runtime_files_impl,
-    attrs = {"deps": attr.label_list(providers = [CcInfo])},
-)
-''')
-    build += '\ndesktop_runtime_files(name = "desktop_runtime_files", deps = %s)\n' % repr(imports)
-    build += '\ncc_library(name = "desktop", deps = %s, data = [":desktop_runtime_files"], additional_linker_inputs = %s, linkopts = %s)\n' % (repr(imports), repr(link_files), repr(linkopts))
-    ctx.file("BUILD.bazel", 'load("@rules_cc//cc:defs.bzl", "cc_import", "cc_library")\nload(":desktop_runtime.bzl", "desktop_runtime_files")\n' + build)
     return ctx.repo_metadata(reproducible = True)
 
 _upstream = repository_rule(

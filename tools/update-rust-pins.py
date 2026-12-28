@@ -172,8 +172,8 @@ def main():
     wasm_pin = tomllib.loads((web / "ubrn.wasm.toml").read_text())["dependencies"]["wasm-bindgen"]
     ubrn = tomllib.loads((root / "tools/generators.toml").read_text())["ubrn"]
     workspace = tomllib.loads((root / "Cargo.toml").read_text())
-    native = tomllib.loads((root / "agents/pulsebeam-agent-native/Cargo.toml").read_text())
-    uniffi = native["dependencies"]["uniffi"]["version"]
+    core = tomllib.loads((root / "agents/pulsebeam-agent-core/Cargo.toml").read_text())
+    uniffi = core["dependencies"]["uniffi"]["version"]
     members = workspace["workspace"]["members"]
     web_config = (web / "ubrn.config.yaml").read_text()
     runtime = re.search(r"^\s+runtimeVersion:\s*(\S+)\s*$", web_config, re.MULTILINE)

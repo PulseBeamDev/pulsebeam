@@ -220,7 +220,7 @@ impl Agent {
             });
         }
         let generation = active.generation;
-        let lite = matches!(active, Session::Lite(_));
+        let native = matches!(active, Session::Native(_));
         let scope: &mut SessionScope = active;
         let Some(pending) = scope.pending_renewal.as_mut() else {
             return;
@@ -247,8 +247,8 @@ impl Agent {
         let first = pending.attempts == 0;
         pending.attempts = pending.attempts.saturating_add(1);
         if first {
-            if lite {
-                self.lite_authorization(generation, None);
+            if native {
+                self.native_authorization(generation, None);
             } else if let Some(web) = active.webrtc_mut() {
                 web.state.pause_web_session();
             }
@@ -269,11 +269,11 @@ impl Agent {
             return;
         };
         if !pending.uncertain
-            && let Some(Session::Lite(lite)) = self.active.as_ref()
+            && let Some(Session::Native(native)) = self.active.as_ref()
         {
-            self.lite_authorization(
-                lite.scope.generation,
-                NonZeroU64::new(lite.scope.authorization_revision),
+            self.native_authorization(
+                native.scope.generation,
+                NonZeroU64::new(native.scope.authorization_revision),
             );
         }
         if let Some(web) = self.active.as_mut().and_then(Session::webrtc_mut) {
@@ -320,7 +320,7 @@ impl Agent {
             return false;
         };
         let wrong_location = !response.direct(&active.resource_uri);
-        let lite = matches!(active, Session::Lite(_));
+        let native = matches!(active, Session::Native(_));
         let observed = active.authorization_revision;
         let disclosure = if !wrong_location {
             parse_catalog_disclosure(response, &active.participant_id)
@@ -344,7 +344,7 @@ impl Agent {
         {
             pending.accepted = true;
             pending.catalog_disclosure = disclosure;
-            if lite {
+            if native {
                 active.authorization_revision = pending.expected_revision;
             }
             if let Some(web) = active.webrtc_mut() {
@@ -383,7 +383,7 @@ impl Agent {
                         pending.uncertain = false;
                         pending.attempts = 0;
                     }
-                    pending.uncertain |= lite;
+                    pending.uncertain |= native;
                 }
             } else {
                 pending.uncertain = true;
@@ -478,10 +478,10 @@ impl Agent {
                 webrtc.state.accept_subscription_grant(revision);
                 let exact = webrtc.authorization_revision == renewal.expected_revision;
                 self.disclose_web_catalog(renewal.catalog_disclosure.filter(|_| exact));
-            } else if let Session::Lite(lite) = active {
-                lite.catalog_disclosure = renewal.catalog_disclosure;
-                let generation = lite.scope.generation;
-                self.lite_authorization(generation, NonZeroU64::new(renewal.expected_revision));
+            } else if let Session::Native(native) = active {
+                native.catalog_disclosure = renewal.catalog_disclosure;
+                let generation = native.scope.generation;
+                self.native_authorization(generation, NonZeroU64::new(renewal.expected_revision));
             }
             self.bump_snapshot();
             self.notifications.push_back(Notification::SnapshotChanged);

@@ -5,7 +5,7 @@
 
 use super::common::{
     Capacity, LinkProfile, LinkReport, LocalNodeSim, Participant, Playback, PlaybackExpectation,
-    Property, Reorder, Room, Step, VideoQuality, media::native_temporal_fixture,
+    Property, Reorder, Room, Step, VideoQuality, media::webrtc_temporal_fixture,
 };
 use std::time::Duration;
 
@@ -25,13 +25,13 @@ fn qos_seeds() -> Vec<u64> {
 
 /// Priority decides between 15 fps minimums whose submitted inputs cannot both fit.
 #[test]
-fn competing_native_temporal_minimums_follow_priority() {
+fn competing_webrtc_temporal_minimums_follow_priority() {
     use super::common::harness::VideoSubscription;
 
     // One T0/T1 source fits (about 502 kbps on the wire), but two do not
     // (about 772 kbps of coded slices alone).
     const ONE_MINIMUM_BPS: u64 = 650_000;
-    let full = native_temporal_fixture(&["f"]);
+    let full = webrtc_temporal_fixture(&["f"]);
     for seed in qos_seeds() {
         LocalNodeSim::new()
             .with_rng_seed(seed)
@@ -39,10 +39,10 @@ fn competing_native_temporal_minimums_follow_priority() {
             .with_room(
                 Room::new("room1")
                     .with_participant(Participant::publisher("camera", &["f"])
-                        .with_native_video_fixture(full.clone()))
+                        .with_webrtc_video_fixture(full.clone()))
                     .with_participant(Participant::publisher("protected", &["f"])
-                        .with_native_video_fixture(full.clone()))
-                    .with_participant(Participant::manual_subscriber("viewer", 2).with_native_playback()),
+                        .with_webrtc_video_fixture(full.clone()))
+                    .with_participant(Participant::manual_subscriber("viewer", 2).with_webrtc_playback()),
             )
             .run(vec![
                 Step::WaitForPublication {
@@ -82,7 +82,7 @@ fn competing_native_temporal_minimums_follow_priority() {
                     capacity_bps: ONE_MINIMUM_BPS, max_backlog: Duration::from_millis(500),
                 },
                 // Allow one second for the 500ms queue and source/decoder phase edges.
-                Step::CheckNativeSourceProgress {
+                Step::CheckWebRtcSourceProgress {
                     description: "The higher-priority protected minimum wins in actual source-correlated native 720p/15fps pictures",
                     participant: "viewer", publisher: "camera", min_frames: 15 * 59,
                     min_resolution: (1280, 720),
@@ -303,7 +303,7 @@ fn priority_swap_reaches_every_requested_top_layer_on_fast_link_test() {
             Room::new("room1")
                 .with_participant(Participant::screensharer("screen"))
                 .with_participant(Participant::publisher("camera", &["f"]))
-                .with_participant(Participant::manual_subscriber("viewer", 2).with_encoded_and_native_decoded_video()),
+                .with_participant(Participant::manual_subscriber("viewer", 2).with_encoded_and_webrtc_decoded_video()),
         )
         .run(vec![
             Step::Run {
@@ -331,16 +331,16 @@ fn priority_swap_reaches_every_requested_top_layer_on_fast_link_test() {
                 description: "Allow BWE to satisfy the new allocation",
                 duration: Duration::from_secs(20),
             },
-            Step::CheckNativeVideoDecodedFromInterval {
+            Step::CheckWebRtcVideoDecodedFromInterval {
                 description: "Camera finishes on its full-height video",
                 participant: "viewer",
                 publisher: "camera",
                 min_frames: 1,
                 min_resolution: (1, 720),
             },
-            // Native removes a lone RID. Prove recent full-size pixels, not
+            // WebRTC removes a lone RID. Prove recent full-size pixels, not
             // a simulcast quality label that this unlayered source cannot emit.
-            Step::CheckNativeVideoDecodedFromInterval {
+            Step::CheckWebRtcVideoDecodedFromInterval {
                 description: "Screen share renders full-size native frames: actual admission-correlated native I420",
                 participant: "viewer", publisher: "screen", min_frames: 1, min_resolution: (1280, 720),
             },
@@ -356,7 +356,7 @@ fn screenshare_recovers_after_competing_camera_pause_test() {
             Room::new("room1")
                 .with_participant(Participant::screensharer("screen"))
                 .with_participant(Participant::publisher("camera", &["q"]))
-                .with_participant(Participant::manual_subscriber("viewer", 2).with_encoded_and_native_decoded_video()),
+                .with_participant(Participant::manual_subscriber("viewer", 2).with_encoded_and_webrtc_decoded_video()),
         )
         .run(vec![
             Step::Run {
@@ -394,7 +394,7 @@ fn screenshare_recovers_after_competing_camera_pause_test() {
                 description: "post-recovery state",
                 participant: "viewer",
             },
-            Step::CheckNativeVideoDecodedFromInterval {
+            Step::CheckWebRtcVideoDecodedFromInterval {
                 description: "viewer decodes fresh camera source output in this phase",
                 participant: "viewer",
                 publisher: "camera",
@@ -408,7 +408,7 @@ fn screenshare_recovers_after_competing_camera_pause_test() {
             },
             // The user-visible consequence of the above, kept because it is what a viewer
             // actually experiences.
-            Step::CheckNativeVideoDecodedFromInterval {
+            Step::CheckWebRtcVideoDecodedFromInterval {
                 description: "Screen share renders full-size frames after recovery: actual admission-correlated native I420",
                 participant: "viewer", publisher: "screen", min_frames: 1, min_resolution: (1280, 720),
             },
@@ -570,27 +570,27 @@ fn screenshare_and_camera_over_cellular_test() {
     conference_plan(LinkProfile::cellular(), 300);
 }
 
-fn native_conference(link: LinkProfile) -> LocalNodeSim {
+fn webrtc_conference(link: LinkProfile) -> LocalNodeSim {
     LocalNodeSim::new()
         .with_link(link)
-        .with_room(native_conference_room(None, None))
+        .with_room(webrtc_conference_room(None, None))
 }
 
-fn native_conference_room(
+fn webrtc_conference_room(
     picture: Option<std::sync::Arc<super::common::media::SolidVideoInput>>,
-    camera_fixture: Option<std::sync::Arc<super::common::media::NativeVideoFixture>>,
+    camera_fixture: Option<std::sync::Arc<super::common::media::WebRtcVideoFixture>>,
 ) -> Room {
     let mut screen = Participant::screensharer("screen")
         .and_subscribes()
-        .with_native_playback();
+        .with_webrtc_playback();
     if let Some(picture) = picture {
         screen = screen.with_solid_video(picture);
     }
     let mut camera = Participant::publisher("camera", &["f"])
         .and_subscribes()
-        .with_native_playback();
+        .with_webrtc_playback();
     if let Some(fixture) = camera_fixture {
-        camera = camera.with_native_video_fixture(fixture);
+        camera = camera.with_webrtc_video_fixture(fixture);
     }
     Room::new("room1")
         .with_participant(screen)
@@ -598,10 +598,10 @@ fn native_conference_room(
 }
 
 #[test]
-fn clean_native_source_windows_bound_motion_and_updates_test() {
+fn clean_webrtc_source_windows_bound_motion_and_updates_test() {
     use super::common::harness::VideoSubscription;
-    use super::common::native_origin::SourceService::{CameraMotion, SparseUpdates};
-    let camera_fixture = native_temporal_fixture(&["f"]);
+    use super::common::webrtc_origin::SourceService::{CameraMotion, SparseUpdates};
+    let camera_fixture = webrtc_temporal_fixture(&["f"]);
     let full_temporal_index = camera_fixture.temporal_layers() - 1;
     let mut plan = vec![Step::WaitForPublication {
         description: "Establish the existing conference sources on clean fiber",
@@ -741,19 +741,19 @@ fn clean_native_source_windows_bound_motion_and_updates_test() {
     LocalNodeSim::new()
         .with_link(LinkProfile::fiber())
         .with_room(
-            native_conference_room(Some(Default::default()), Some(camera_fixture))
+            webrtc_conference_room(Some(Default::default()), Some(camera_fixture))
                 .with_participant(
-                    Participant::manual_subscriber("replacement", 1).with_native_playback(),
+                    Participant::manual_subscriber("replacement", 1).with_webrtc_playback(),
                 ),
         )
         .run(plan);
 }
 
-/// Native playback is the user contract, not encoded polling retention or
+/// WebRTC playback is the user contract, not encoded polling retention or
 /// byte volume. Camera cadence and sparse desktop updates have distinct bounds.
 fn conference_plan(link: LinkProfile, camera_min_frames: u64) {
-    native_conference(link).run(vec![
-            Step::BeginNativePlayback {
+    webrtc_conference(link).run(vec![
+            Step::BeginWebRtcPlayback {
                 description: "Measure desktop updates across the call, including quiet periods",
                 participant: "camera",
                 after_pause: false,
@@ -777,7 +777,7 @@ fn conference_plan(link: LinkProfile, camera_min_frames: u64) {
                 description: "Warmup: let BWE settle on both connections",
                 duration: Duration::from_secs(20),
             },
-            Step::BeginNativePlayback {
+            Step::BeginWebRtcPlayback {
                 description: "Measure continuous camera playback throughout the soak",
                 participant: "screen",
                 after_pause: false,
@@ -786,7 +786,7 @@ fn conference_plan(link: LinkProfile, camera_min_frames: u64) {
                 description: "Soak across captured static and active screen periods",
                 duration: Duration::from_secs(48),
             },
-            Step::CheckNativePlayback {
+            Step::CheckWebRtcPlayback {
                 description: "Camera remains fresh, changing and continuous at full size",
                 participant: "screen",
                 publisher: "camera",
@@ -797,7 +797,7 @@ fn conference_plan(link: LinkProfile, camera_min_frames: u64) {
                 },
                 fresh_receiver: false,
             },
-            Step::CheckNativePlayback {
+            Step::CheckWebRtcPlayback {
                 description: "The actual desktop produces full-size updates, including after quiet periods",
                 participant: "camera",
                 publisher: "screen",
@@ -822,7 +822,7 @@ fn screen_source_decodes_across_static_and_active_periods_test() {
                 .with_participant(Participant::publisher("camera", &["f"]))
                 .with_participant(
                     Participant::manual_subscriber("viewer", 2)
-                        .with_encoded_and_native_decoded_video(),
+                        .with_encoded_and_webrtc_decoded_video(),
                 ),
         )
         .run(vec![
@@ -840,7 +840,7 @@ fn screen_source_decodes_across_static_and_active_periods_test() {
                 description: "Warmup while the screen share is still active",
                 duration: Duration::from_secs(15),
             },
-            Step::BeginNativePlayback {
+            Step::BeginWebRtcPlayback {
                 description: "Start the first captured screen observation window",
                 participant: "viewer",
                 after_pause: false,
@@ -856,7 +856,7 @@ fn screen_source_decodes_across_static_and_active_periods_test() {
                 min_frames: 2,
                 min_resolution: (1, 720),
             },
-            Step::CheckNativePlayback {
+            Step::CheckWebRtcPlayback {
                 description: "The first window has fresh, changing, source-authenticated screen pixels",
                 participant: "viewer",
                 publisher: "presenter",
@@ -867,7 +867,7 @@ fn screen_source_decodes_across_static_and_active_periods_test() {
                 },
                 fresh_receiver: false,
             },
-            Step::BeginNativePlayback {
+            Step::BeginWebRtcPlayback {
                 description: "Retire the first window's progress before observing later screen updates",
                 participant: "viewer",
                 after_pause: false,
@@ -883,7 +883,7 @@ fn screen_source_decodes_across_static_and_active_periods_test() {
                 min_frames: 2,
                 min_resolution: (1, 720),
             },
-            Step::CheckNativePlayback {
+            Step::CheckWebRtcPlayback {
                 description: "Later screen pixels remain fresh, changing and source-authenticated",
                 participant: "viewer",
                 publisher: "presenter",
@@ -1150,7 +1150,7 @@ fn requested_streams_recover_when_downstream_capacity_returns_test() {
             Room::new("room1")
                 .with_participant(Participant::screensharer("screen"))
                 .with_participant(Participant::publisher("camera", &["f"]))
-                .with_participant(Participant::manual_subscriber("viewer", 2).with_native_playback()),
+                .with_participant(Participant::manual_subscriber("viewer", 2).with_webrtc_playback()),
         )
         .run(vec![
             Step::WaitForPublication {
@@ -1172,21 +1172,21 @@ fn requested_streams_recover_when_downstream_capacity_returns_test() {
                 participant: "viewer",
                 bits_per_sec: 5_000_000,
             },
-            Step::WaitForNativeVideo {
-                description: "Native camera playback resumes after capacity returns",
+            Step::WaitForWebRtcVideo {
+                description: "WebRTC camera playback resumes after capacity returns",
                 participant: "viewer",
                 publisher: "camera",
                 min_resolution: (1280, 720),
                 timeout: Duration::from_secs(60),
             },
-            Step::WaitForNativeVideo {
-                description: "Native screen playback also resumes",
+            Step::WaitForWebRtcVideo {
+                description: "WebRTC screen playback also resumes",
                 participant: "viewer",
                 publisher: "screen",
                 min_resolution: (1280, 720),
                 timeout: Duration::from_secs(60),
             },
-            Step::BeginNativePlayback {
+            Step::BeginWebRtcPlayback {
                 description: "Track camera playback after both sources recover",
                 participant: "viewer",
                 after_pause: false,
@@ -1195,7 +1195,7 @@ fn requested_streams_recover_when_downstream_capacity_returns_test() {
                 description: "Measure sustained delivery after both sources recover",
                 duration: Duration::from_secs(5),
             },
-            Step::CheckNativePlayback {
+            Step::CheckWebRtcPlayback {
                 description: "The camera keeps playing fresh full-size frames after recovery",
                 participant: "viewer",
                 publisher: "camera",
@@ -1206,7 +1206,7 @@ fn requested_streams_recover_when_downstream_capacity_returns_test() {
                 },
                 fresh_receiver: false,
             },
-            Step::CheckNativeSourceProgress {
+            Step::CheckWebRtcSourceProgress {
                 description: "The screenshare also delivers fresh native frames in the same interval",
                 participant: "viewer",
                 publisher: "screen",
@@ -1318,8 +1318,8 @@ fn steady_subscription_keeps_requested_source_decodable_test() {
 /// Once a gradual decline settles, playback must continue without a standing queue.
 #[test]
 fn estimate_follows_a_sliding_link_without_riding_the_queue_test() {
-    use super::native_state::spatial_vp9::{CapacityTracking, Check};
-    super::lite_media::run_spatial_vp9_downlink(60, |receiver_ip| Check::CapacityTracking {
+    use super::webrtc_state::spatial_vp9::{CapacityTracking, Check};
+    super::native_media::run_spatial_vp9_downlink(60, |receiver_ip| Check::CapacityTracking {
         receiver_ip,
         profile: CapacityTracking::Ramp,
     });
@@ -1328,8 +1328,8 @@ fn estimate_follows_a_sliding_link_without_riding_the_queue_test() {
 /// Measure congestion loss across three full capacity oscillations with burst loss.
 #[test]
 fn estimate_survives_an_oscillating_lossy_link_test() {
-    use super::native_state::spatial_vp9::{CapacityTracking, Check};
-    super::lite_media::run_spatial_vp9_downlink(60, |receiver_ip| Check::CapacityTracking {
+    use super::webrtc_state::spatial_vp9::{CapacityTracking, Check};
+    super::native_media::run_spatial_vp9_downlink(60, |receiver_ip| Check::CapacityTracking {
         receiver_ip,
         profile: CapacityTracking::Oscillation,
     });
@@ -1592,7 +1592,7 @@ fn deterministic_probe_plan(seed: u64) -> LinkReport {
                 .with_participant(Participant::publisher("camera", &["h"]))
                 .with_participant(
                     Participant::manual_subscriber("viewer", 1)
-                        .with_encoded_and_native_decoded_video(),
+                        .with_encoded_and_webrtc_decoded_video(),
                 ),
         )
         .run_collecting(vec![
@@ -1645,7 +1645,7 @@ fn equal_priority_subscriptions_share_a_scarce_link_test() {
                 .with_participant(Participant::publisher("cal", &["q"]))
                 .with_participant(
                     Participant::manual_subscriber("viewer", 3)
-                        .with_encoded_and_native_decoded_video(),
+                        .with_encoded_and_webrtc_decoded_video(),
                 ),
         )
         .run(vec![
@@ -1693,21 +1693,21 @@ fn equal_priority_subscriptions_share_a_scarce_link_test() {
                 publisher: "cal",
                 min_frames: 60,
             },
-            Step::CheckNativeSourceProgress {
+            Step::CheckWebRtcSourceProgress {
                 description: "The first peer's contention service reaches genuine native pixels",
                 participant: "viewer",
                 publisher: "ann",
                 min_frames: 60,
                 min_resolution: (320, 180),
             },
-            Step::CheckNativeSourceProgress {
+            Step::CheckWebRtcSourceProgress {
                 description: "The second peer's contention service reaches genuine native pixels",
                 participant: "viewer",
                 publisher: "ben",
                 min_frames: 60,
                 min_resolution: (320, 180),
             },
-            Step::CheckNativeSourceProgress {
+            Step::CheckWebRtcSourceProgress {
                 description: "The last peer's contention service reaches genuine native pixels",
                 participant: "viewer",
                 publisher: "cal",
@@ -1721,16 +1721,16 @@ fn equal_priority_subscriptions_share_a_scarce_link_test() {
 #[test]
 fn a_busy_room_starves_nobody_test() {
     const TILES: [&str; 5] = ["ben", "cal", "dee", "eve", "fay"];
-    let small = native_temporal_fixture(&["q"]);
+    let small = webrtc_temporal_fixture(&["q"]);
     let mut room = Room::new("room1")
         .with_participant(
             Participant::publisher("ann", &["h"])
-                .with_native_video_fixture(native_temporal_fixture(&["h"])),
+                .with_webrtc_video_fixture(webrtc_temporal_fixture(&["h"])),
         )
-        .with_participant(Participant::manual_subscriber("viewer", 6).with_native_playback());
+        .with_participant(Participant::manual_subscriber("viewer", 6).with_webrtc_playback());
     for name in TILES {
         room = room.with_participant(
-            Participant::publisher(name, &["q"]).with_native_video_fixture(small.clone()),
+            Participant::publisher(name, &["q"]).with_webrtc_video_fixture(small.clone()),
         );
     }
 
@@ -1763,7 +1763,7 @@ fn a_busy_room_starves_nobody_test() {
             description: "Measure sustained concurrent gallery service",
             duration: Duration::from_secs(20),
         },
-        Step::CheckNativeSourceProgress {
+        Step::CheckWebRtcSourceProgress {
             description: "The speaker continues delivering fresh native pictures",
             participant: "viewer",
             publisher: "ann",
@@ -1772,7 +1772,7 @@ fn a_busy_room_starves_nobody_test() {
         },
     ];
     for publisher in TILES {
-        steps.push(Step::CheckNativeSourceProgress {
+        steps.push(Step::CheckWebRtcSourceProgress {
             description: "Every protected tile independently makes fresh native progress",
             participant: "viewer",
             publisher,

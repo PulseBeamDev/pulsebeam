@@ -1,19 +1,19 @@
-//! Source-bound audio subscriptions and native media output.
+//! Source-bound audio subscriptions and WebRTC media output.
 //!
 //! Libwebrtc owns encoding, transport, receive buffering, decoding and playout. These plans
 //! observe its actual outputs. Public assignments identify selection separately from output,
 //! never reconstructed publication identity for buffered PCM.
 
 use super::common::{LocalNodeSim, Participant, Room, Step};
-use pulsebeam_agent_native::agent_core::DataDelivery;
 use pulsebeam_testdata::QUALITY_AUDIO_FRAME_SAMPLES;
 use std::time::Duration;
+use webrtc_peer::agent_core::DataDelivery;
 
 /// Audio published by a participant reaches the people in the room.
 ///
-/// A decoded listener proves actual native PCM encoding and playout; an explicit encoded
+/// A decoded listener proves actual WebRTC PCM encoding and playout; an explicit encoded
 /// listener separately observes receiver identity and
-/// payloads. Sequence holes may include native padding the SFU does not forward, not missing audio.
+/// payloads. Sequence holes may include WebRTC padding the SFU does not forward, not missing audio.
 #[test]
 fn audio_reaches_the_room_test() {
     LocalNodeSim::new()
@@ -35,17 +35,17 @@ fn audio_reaches_the_room_test() {
                 expected: &["speaker"],
             },
             Step::CheckEncodedAudio {
-                description: "Actual native encoded Opus independently decodes at the receiver",
+                description: "Actual WebRTC encoded Opus independently decodes at the receiver",
                 participant: "packet-listener",
                 corrupt: false,
             },
             Step::CheckAudioSourceStreams {
-                description: "The named speaker has one actual native receiver and SSRC stream",
+                description: "The named speaker has one actual WebRTC receiver and SSRC stream",
                 participant: "packet-listener",
                 expected_sources: &["speaker"],
             },
-            Step::CheckNativeAudioDecoded {
-                description: "Actual native PCM cadence and SDK decode progress across the measured scenario",
+            Step::CheckWebRtcAudioDecoded {
+                description: "Actual WebRTC PCM cadence and SDK decode progress across the measured scenario",
                 participant: "listener",
                 min_samples: 4_800,
                 min_receivers: 1,
@@ -63,17 +63,17 @@ fn each_listener_must_count_only_decoded_opus_as_heard_test() {
                 .with_participant(
                     Participant::data_participant("speaker")
                         .speaking_at(-30)
-                        .with_native_pcm_audio(),
+                        .with_webrtc_pcm_audio(),
                 )
                 .with_participant(
                     Participant::subscriber("listener-a")
                         .hearing(1)
-                        .with_native_decoded_audio(),
+                        .with_webrtc_decoded_audio(),
                 )
                 .with_participant(
                     Participant::subscriber("listener-b")
                         .hearing(1)
-                        .with_native_decoded_audio(),
+                        .with_webrtc_decoded_audio(),
                 ),
         )
         .run(vec![
@@ -91,15 +91,15 @@ fn each_listener_must_count_only_decoded_opus_as_heard_test() {
                 participant: "listener-b",
                 expected: &["speaker"],
             },
-            Step::CheckNativeAudioDecoded {
-                description: "Listener A has native nontrivial PCM and NetEq decode progress",
+            Step::CheckWebRtcAudioDecoded {
+                description: "Listener A has WebRTC nontrivial PCM and NetEq decode progress",
                 participant: "listener-a",
                 min_samples: 4_800,
                 min_receivers: 1,
                 max_silence: None,
             },
-            Step::CheckNativeAudioDecoded {
-                description: "Listener B independently has native PCM and NetEq progress",
+            Step::CheckWebRtcAudioDecoded {
+                description: "Listener B independently has WebRTC PCM and NetEq progress",
                 participant: "listener-b",
                 min_samples: 4_800,
                 min_receivers: 1,
@@ -145,7 +145,7 @@ fn encoded_opus_corruption_fails_independent_decoder_test() {
 }
 
 #[test]
-fn native_pcm_recovers_after_encoder_dtx_test() {
+fn webrtc_pcm_recovers_after_encoder_dtx_test() {
     LocalNodeSim::new()
         .with_room(
             Room::new("decoded-audio-dtx")
@@ -154,13 +154,13 @@ fn native_pcm_recovers_after_encoder_dtx_test() {
                 .with_participant(
                     Participant::data_participant("quiet-speaker")
                         .speaking_at(-127)
-                        .with_native_pcm_audio(),
+                        .with_webrtc_pcm_audio(),
                 )
                 .with_participant(Participant::subscriber("quiet-listener").hearing(1)),
         )
         .run(vec![
             Step::Run {
-                description: "Decode native PCM before the encoder DTX interval",
+                description: "Decode WebRTC PCM before the encoder DTX interval",
                 duration: Duration::from_secs(2),
             },
             Step::SetAudioIntent {
@@ -176,7 +176,7 @@ fn native_pcm_recovers_after_encoder_dtx_test() {
                 auto: false,
             },
             Step::Run {
-                description: "Cross native encoder DTX and recover active PCM",
+                description: "Cross WebRTC encoder DTX and recover active PCM",
                 duration: Duration::from_secs(4),
             },
             Step::CheckAudioCatalogFrom {
@@ -184,15 +184,15 @@ fn native_pcm_recovers_after_encoder_dtx_test() {
                 participant: "listener",
                 expected: &["speaker"],
             },
-            Step::CheckNativeAudioDecoded {
-                description: "Actual native PCM and SDK decode progress, without per-block source attribution",
+            Step::CheckWebRtcAudioDecoded {
+                description: "Actual WebRTC PCM and SDK decode progress, without per-block source attribution",
                 participant: "listener",
                 min_samples: 4_800,
                 min_receivers: 1,
                 max_silence: None,
             },
-            Step::WaitForNativeAudioRecovery {
-                description: "Native PCM recovers after the second DTX region and meets the retained sample bound",
+            Step::WaitForWebRtcAudioRecovery {
+                description: "WebRTC PCM recovers after the second DTX region and meets the retained sample bound",
                 participant: "listener",
                 min_samples: (QUALITY_AUDIO_FRAME_SAMPLES * 150) as u64,
                 timeout: Duration::from_secs(2),
@@ -202,7 +202,7 @@ fn native_pcm_recovers_after_encoder_dtx_test() {
                 participant: "quiet-listener",
                 expected: &["quiet-speaker"],
             },
-            Step::CheckNativeAudioQuiet {
+            Step::CheckWebRtcAudioQuiet {
                 description: "Quiet media is fresh decoded PCM, not an empty collector or concealment-only playout",
                 participant: "quiet-listener",
                 min_blocks: 30,
@@ -233,8 +233,8 @@ fn audio_does_not_loop_back_to_speaker_test() {
                 participant: "listener",
                 expected: &["speaker"],
             },
-            Step::CheckNativeAudioDecoded {
-                description: "Actual native PCM and SDK decode progress, without per-block source attribution",
+            Step::CheckWebRtcAudioDecoded {
+                description: "Actual WebRTC PCM and SDK decode progress, without per-block source attribution",
                 participant: "listener",
                 min_samples: 4_800,
                 min_receivers: 1,
@@ -245,8 +245,8 @@ fn audio_does_not_loop_back_to_speaker_test() {
                 participant: "speaker",
                 expected: &[],
             },
-            Step::CheckNativeAudioSilent {
-                description: "No native ingress or nontrivial PCM for an excluded listener",
+            Step::CheckWebRtcAudioSilent {
+                description: "No WebRTC ingress or nontrivial PCM for an excluded listener",
                 participant: "speaker",
             },
         ]);
@@ -255,7 +255,7 @@ fn audio_does_not_loop_back_to_speaker_test() {
 /// Automatic discovery includes quiet named sources rather than ranking them by loudness.
 ///
 /// Four sources require four independent receivers. Public assignments include the quiet source;
-/// the three louder sources must still produce actual nontrivial native PCM and decode progress.
+/// the three louder sources must still produce actual nontrivial WebRTC PCM and decode progress.
 #[test]
 fn automatic_audio_keeps_quiet_named_sources_test() {
     LocalNodeSim::new()
@@ -277,8 +277,8 @@ fn automatic_audio_keeps_quiet_named_sources_test() {
                 participant: "listener",
                 expected: &["loud", "louder", "loudest", "faint"],
             },
-            Step::CheckNativeAudioDecoded {
-                description: "Actual native PCM and SDK decode progress, without per-block source attribution",
+            Step::CheckWebRtcAudioDecoded {
+                description: "Actual WebRTC PCM and SDK decode progress, without per-block source attribution",
                 participant: "listener",
                 min_samples: 4_800,
                 min_receivers: 3,
@@ -310,8 +310,8 @@ fn the_listener_is_told_who_it_is_hearing_test() {
                 participant: "listener",
                 expected: &["loud", "quiet"],
             },
-            Step::CheckNativeAudioDecoded {
-                description: "Actual native PCM and SDK decode progress, without per-block source attribution",
+            Step::CheckWebRtcAudioDecoded {
+                description: "Actual WebRTC PCM and SDK decode progress, without per-block source attribution",
                 participant: "listener",
                 min_samples: 4_800,
                 min_receivers: 2,
@@ -320,12 +320,12 @@ fn the_listener_is_told_who_it_is_hearing_test() {
         ]);
 }
 
-/// Taking turns does not pool or retarget the sources' native receivers.
+/// Taking turns does not pool or retarget the sources' WebRTC receivers.
 ///
 /// The same four sources keep separate actual receivers and SSRC streams throughout the original
-/// speech schedule. Native PCM and independent Opus decoding separately qualify media health.
+/// speech schedule. WebRTC PCM and independent Opus decoding separately qualify media health.
 #[test]
-fn taking_turns_keeps_native_audio_receivers_source_bound_test() {
+fn taking_turns_keeps_webrtc_audio_receivers_source_bound_test() {
     LocalNodeSim::new()
         .with_room(
             Room::new("room1")
@@ -351,7 +351,7 @@ fn taking_turns_keeps_native_audio_receivers_source_bound_test() {
         )
         .run(vec![
             Step::Run {
-                description: "Four named sources take turns on their own native receivers",
+                description: "Four named sources take turns on their own WebRTC receivers",
                 duration: Duration::from_secs(20),
             },
             Step::CheckAudioSourceStreams {
@@ -359,15 +359,15 @@ fn taking_turns_keeps_native_audio_receivers_source_bound_test() {
                 participant: "packet-listener",
                 expected_sources: &["alice", "bob", "carol", "dave"],
             },
-            Step::CheckNativeAudioDecoded {
-                description: "All four independent native receivers produce nontrivial PCM and decode progress",
+            Step::CheckWebRtcAudioDecoded {
+                description: "All four independent WebRTC receivers produce nontrivial PCM and decode progress",
                 participant: "listener",
                 min_samples: 4_800,
                 min_receivers: 4,
                 max_silence: None,
             },
-            Step::CheckNativeAudioDecoded {
-                description: "Actual native PCM cadence and SDK decode progress across the measured scenario",
+            Step::CheckWebRtcAudioDecoded {
+                description: "Actual WebRTC PCM cadence and SDK decode progress across the measured scenario",
                 participant: "listener",
                 min_samples: 4_800,
                 min_receivers: 3,
@@ -425,8 +425,8 @@ fn a_pinned_speaker_is_heard_over_louder_ones_test() {
                 participant: "listener",
                 speaker: "quiet_pinned",
             },
-            Step::CheckNativeAudioDecoded {
-                description: "The remaining audible native receivers keep decoding while the quiet source is pinned",
+            Step::CheckWebRtcAudioDecoded {
+                description: "The remaining audible WebRTC receivers keep decoding while the quiet source is pinned",
                 participant: "listener",
                 min_samples: 4_800,
                 min_receivers: 2,
@@ -470,8 +470,8 @@ fn auto_off_hears_exactly_the_pins_test() {
                 participant: "listener",
                 expected: &["chosen"],
             },
-            Step::CheckNativeAudioDecoded {
-                description: "Actual native PCM and SDK decode progress, without per-block source attribution",
+            Step::CheckWebRtcAudioDecoded {
+                description: "Actual WebRTC PCM and SDK decode progress, without per-block source attribution",
                 participant: "listener",
                 min_samples: 4_800,
                 min_receivers: 1,
@@ -513,8 +513,8 @@ fn pinning_one_participant_does_not_select_another_test() {
                 participant: "listener",
                 expected: &["alice"],
             },
-            Step::CheckNativeAudioDecoded {
-                description: "Actual native PCM and SDK decode progress, without per-block source attribution",
+            Step::CheckWebRtcAudioDecoded {
+                description: "Actual WebRTC PCM and SDK decode progress, without per-block source attribution",
                 participant: "listener",
                 min_samples: 4_800,
                 min_receivers: 1,
@@ -548,8 +548,8 @@ fn saying_nothing_about_audio_keeps_automatic_selection_test() {
                 participant: "listener",
                 expected: &["loud", "quiet"],
             },
-            Step::CheckNativeAudioDecoded {
-                description: "Actual native PCM and SDK decode progress, without per-block source attribution",
+            Step::CheckWebRtcAudioDecoded {
+                description: "Actual WebRTC PCM and SDK decode progress, without per-block source attribution",
                 participant: "listener",
                 min_samples: 4_800,
                 min_receivers: 2,
@@ -579,8 +579,8 @@ fn audio_crosses_a_worker_boundary_test() {
                 participant: "far",
                 expected: &["speaker", "second"],
             },
-            Step::CheckNativeAudioDecoded {
-                description: "Actual native PCM and SDK decode progress, without per-block source attribution",
+            Step::CheckWebRtcAudioDecoded {
+                description: "Actual WebRTC PCM and SDK decode progress, without per-block source attribution",
                 participant: "far",
                 min_samples: 4_800,
                 min_receivers: 2,
@@ -591,8 +591,8 @@ fn audio_crosses_a_worker_boundary_test() {
                 participant: "further",
                 expected: &["speaker", "second"],
             },
-            Step::CheckNativeAudioDecoded {
-                description: "Actual native PCM and SDK decode progress, without per-block source attribution",
+            Step::CheckWebRtcAudioDecoded {
+                description: "Actual WebRTC PCM and SDK decode progress, without per-block source attribution",
                 participant: "further",
                 min_samples: 4_800,
                 min_receivers: 2,
@@ -643,7 +643,7 @@ fn an_audio_wildcard_does_not_subscribe_to_data_test() {
                 participant: "audio_listener",
                 expected: &["publisher"],
             },
-            Step::CheckNativeAudioDecoded {
+            Step::CheckWebRtcAudioDecoded {
                 description: "The audio-only listener is playing the speaker",
                 participant: "audio_listener",
                 min_samples: 4_800,
@@ -683,8 +683,8 @@ fn final_automatic_audio_listener_departure_test() {
                 participant: "listener",
                 expected: &["speaker"],
             },
-            Step::CheckNativeAudioDecoded {
-                description: "Actual native PCM and SDK decode progress, without per-block source attribution",
+            Step::CheckWebRtcAudioDecoded {
+                description: "Actual WebRTC PCM and SDK decode progress, without per-block source attribution",
                 participant: "listener",
                 min_samples: 4_800,
                 min_receivers: 1,

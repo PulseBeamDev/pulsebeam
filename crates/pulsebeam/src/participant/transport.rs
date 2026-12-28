@@ -140,7 +140,7 @@ struct Encoding {
 pub(crate) struct RtcDriver {
     rtc: RtcConnection,
     sdp: Option<SessionInfo>,
-    lite_control: Option<pulsebeam_rtc::UdpRtpControlStream>,
+    native_control: Option<pulsebeam_rtc::UdpRtpControlStream>,
     encodings: HashMap<Ssrc, Encoding>,
     input_observation: Option<InputObservation>,
     pub(super) udp_packets: UdpWork,
@@ -169,7 +169,7 @@ impl RtcDriver {
             Self {
                 rtc: endpoint.connection,
                 sdp: endpoint.sdp,
-                lite_control: endpoint.lite_control,
+                native_control: endpoint.native_control,
                 encodings: HashMap::new(),
                 input_observation: None,
                 udp_packets: UdpWork::default(),
@@ -641,19 +641,19 @@ impl RtcDriver {
         discarded
     }
 
-    pub(super) fn uses_lite_control(&self) -> bool {
-        self.lite_control.is_some()
+    pub(super) fn uses_native_control(&self) -> bool {
+        self.native_control.is_some()
     }
 
-    pub(super) fn lite_control_payload<'a>(&self, event: &'a Event) -> Option<&'a [u8]> {
-        self.lite_control
+    pub(super) fn native_control_payload<'a>(&self, event: &'a Event) -> Option<&'a [u8]> {
+        self.native_control
             .as_ref()?
             .receive_payload(event)
             .map(AsRef::as_ref)
     }
 
-    pub(super) fn write_lite_control(&mut self, payload: Vec<u8>) {
-        if let Some(stream) = self.lite_control.as_mut() {
+    pub(super) fn write_native_control(&mut self, payload: Vec<u8>) {
+        if let Some(stream) = self.native_control.as_mut() {
             // A refused datagram is loss. Only the requester retries, with the same identity.
             self.state.wake_if(
                 stream

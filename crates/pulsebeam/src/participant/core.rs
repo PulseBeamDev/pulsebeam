@@ -57,7 +57,7 @@ pub enum DisconnectReason {
 pub struct EndpointRtc {
     pub(crate) connection: pulsebeam_rtc::RtcConnection,
     pub(crate) sdp: Option<pulsebeam_rtc::SessionInfo>,
-    pub(super) lite_control: Option<pulsebeam_rtc::UdpRtpControlStream>,
+    pub(super) native_control: Option<pulsebeam_rtc::UdpRtpControlStream>,
 }
 
 impl From<pulsebeam_rtc::AcceptedConnection> for EndpointRtc {
@@ -65,7 +65,7 @@ impl From<pulsebeam_rtc::AcceptedConnection> for EndpointRtc {
         Self {
             connection: accepted.connection,
             sdp: Some(accepted.session),
-            lite_control: None,
+            native_control: None,
         }
     }
 }
@@ -85,7 +85,7 @@ impl
         Self {
             connection,
             sdp: None,
-            lite_control: Some(control),
+            native_control: Some(control),
         }
     }
 }
@@ -1815,7 +1815,7 @@ impl Connection {
     }
 
     fn handle_event(&mut self, now: Instant, e: Event, events: &mut PipelineSinkRef<'_>) {
-        if let Some(payload) = self.transport.lite_control_payload(&e) {
+        if let Some(payload) = self.transport.native_control_payload(&e) {
             if let Some(handoff) = &self.native_handoff
                 && !handoff.input_datagram(payload)
             {
@@ -2160,7 +2160,7 @@ impl Connection {
 
     fn poll_resource_datagram(&mut self) {
         use pulsebeam_core::rtp_wire::resource::{ResourceSender, SctpResourceRtp};
-        if self.web_resource_channel.is_none() && !self.transport.uses_lite_control() {
+        if self.web_resource_channel.is_none() && !self.transport.uses_native_control() {
             return;
         }
         let Some(payload) = self
@@ -2171,7 +2171,7 @@ impl Connection {
             return;
         };
         let Some(channel) = self.web_resource_channel else {
-            self.transport.write_lite_control(payload);
+            self.transport.write_native_control(payload);
             return;
         };
         let sequence = self.web_resource_sequence;

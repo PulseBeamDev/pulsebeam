@@ -1,5 +1,5 @@
 load("//tools/verus:defs.bzl", "verus_proof_test")
-load("@crates//:defs.bzl", "aliases", "crate_edition")
+load("@crates//:defs.bzl", "aliases", "crate_edition", "crate_deps")
 load("//tools:wasm-deps.bzl", "all_crate_deps")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_shared_library", "rust_test", "rust_clippy_test", "rustfmt_test")
@@ -15,8 +15,10 @@ extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Car
 
 _WIRE_DEPS = ["//crates/pulsebeam-core:agent-core-wire", "//crates/pulsebeam-proto:pulsebeam-proto-json"]
 
-rust_library(
-    name = "pulsebeam-agent-core",
+[rust_library(
+    name = "pulsebeam-agent-core" + suffix,
+    crate_name = "pulsebeam_agent_core",
+    crate_features = ["bindings"] if suffix else [],
     crate_root = "src/lib.rs",
     srcs = glob(["src/**/*.rs"], exclude = ["src/bin/**"]),
     compile_data = ["Cargo.toml", "//:Cargo.toml"],
@@ -24,13 +26,14 @@ rust_library(
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
-    deps = all_crate_deps(normal = True) + _WIRE_DEPS,
+    deps = (all_crate_deps(normal = True) if suffix else crate_deps(["getrandom", "log", "serde", "serde_json", "thiserror", "url"])) + _WIRE_DEPS,
     proc_macro_deps = all_crate_deps(proc_macro = True),
-)
+) for suffix in ["", "-bindings"]]
 
 rust_test(
     name = "unit_tests",
-    crate = ":pulsebeam-agent-core",
+    crate = ":pulsebeam-agent-core-bindings",
+    crate_features = ["bindings"],
     lint_config = ":lints",
     aliases = aliases(normal_dev = True, proc_macro_dev = True),
     deps = all_crate_deps(normal_dev = True),
@@ -40,6 +43,7 @@ rust_test(
 
 rust_shared_library(
     name = "native_library",
+    crate_features = ["bindings"],
     crate_name = "pulsebeam_agent_core",
     crate_root = "src/lib.rs",
     srcs = glob(["src/**/*.rs"], exclude = ["src/bin/**"]),

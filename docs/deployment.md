@@ -47,7 +47,7 @@ If you are producing the image yourself, see [Runtime image](/releasing#runtime-
    ```
 
    Replace `media.example.com` with your DNS name. Proxy signaling only.
-   WebRTC and Lite use UDP 3478 directly. WebRTC also supports passive
+   WebRTC and Native use UDP 3478 directly. WebRTC also supports passive
    ICE-TCP on TCP 3478.
    Clients must be able to reach the advertised addresses and port. Use `--iface`
    to select an interface on a multihomed host. Do not assume a proxy, NAT, or
@@ -65,7 +65,7 @@ If you are producing the image yourself, see [Runtime image](/releasing#runtime-
 | Listener in this example | Access |
 | --- | --- |
 | TCP 443, HTTPS proxy | Clients |
-| UDP 3478, WebRTC and Lite; TCP 3478, passive ICE-TCP | Clients |
+| UDP 3478, WebRTC and Native; TCP 3478, passive ICE-TCP | Clients |
 | TCP 7070, cleartext signaling | Loopback only |
 | TCP 6060, health, metrics and profiling | Loopback only |
 
@@ -76,11 +76,11 @@ collector. The internal routes do not authenticate callers.
 ## Route session requests to the same edge
 
 Use matching SDKs and server images. Web and Native create sessions at
-`/api/v1/native/webrtc`. Lite clients use `/api/v1/native/lite`. Keep
+`/api/v1/native/webrtc`. Native clients use `/api/v1/native/rtp`. Keep
 `PATCH` and `DELETE` requests to the returned `Location` on the same HTTPS
 origin and route them to the edge that created the session.
 
-Lite clients pin the edge's DTLS fingerprint from the authenticated HTTPS
+Native clients pin the edge's DTLS fingerprint from the authenticated HTTPS
 response. Use a trusted certificate at the proxy and make sure the advertised
 UDP address is reachable from the client.
 

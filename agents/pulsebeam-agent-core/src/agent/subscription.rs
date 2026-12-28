@@ -4,7 +4,7 @@ use crate::ffi::{
     ErrorInfo, PublicationAdmissionStatus, PublicationExecution, SubscriptionSourceStatus,
     VideoSubscriptionState,
 };
-use crate::native_state::Resource;
+use crate::webrtc_state::Resource;
 use pulsebeam_proto::state as wire;
 
 #[cfg(test)]
@@ -129,7 +129,7 @@ impl Agent {
                         .evaluation(&resource)
                         .and_then(data_delivery)
                         .is_some()
-                        && super::native::logical_payload_ready(active, &resource)
+                        && super::webrtc::logical_payload_ready(active, &resource)
                 })
             })
         });
@@ -181,17 +181,17 @@ impl Agent {
         let intent_revision = self.resources.intent_revision(owner).unwrap_or(0);
         let revisions;
         let outcome;
-        if self.transport == super::Transport::Lite {
+        if self.transport == super::Transport::Native {
             use wire::control_result::Outcome;
             let result = self
                 .active
                 .as_ref()
                 .filter(|active| !active.signaling_terminal)
                 .and_then(|active| {
-                    let super::Session::Lite(lite) = active else {
+                    let super::Session::Native(native) = active else {
                         return None;
                     };
-                    lite.data_publications.get(&owner)
+                    native.data_publications.get(&owner)
                 });
             let revision = result.map_or(0, |result| result.revision);
             (revisions, outcome) = match result.map(|result| &result.outcome) {
@@ -323,7 +323,7 @@ impl ReceiverState {
     ) -> Self {
         let active = agent.authorized_session();
         let logical = active.and_then(|session| {
-            super::native::logical_resource(session, selector, kind).map(|key| (session, key))
+            super::webrtc::logical_resource(session, selector, kind).map(|key| (session, key))
         });
         let evaluation = logical.and_then(|(session, key)| session.state.evaluation(key));
         let confirmed = logical.and_then(|(session, key)| session.state.confirmed(key));
@@ -358,7 +358,7 @@ impl ReceiverState {
             return result;
         };
         let Some((revision, state)) = confirmed.and_then(|value| {
-            crate::native_state::logical_state(value).map(|state| (value.evaluated_revision, state))
+            crate::webrtc_state::logical_state(value).map(|state| (value.evaluated_revision, state))
         }) else {
             if rejected_revision.is_some() {
                 result.admission = PublicationAdmissionStatus::Rejected;
@@ -379,7 +379,7 @@ impl ReceiverState {
                 }),
             Resource::LogicalData(_) => {
                 (hint.is_some() || !agent.resources.is_inherited_data_reader(owner))
-                    && super::native::logical_payload_ready(session, resource)
+                    && super::webrtc::logical_payload_ready(session, resource)
             }
             _ => false,
         };
@@ -489,12 +489,12 @@ fn logical_execution_error(
     active: &super::WebRtcSession,
     resource: &Resource,
 ) -> Option<ErrorInfo> {
-    if let Some(error) = super::native::receiver_preparation_error(active, resource) {
+    if let Some(error) = super::webrtc::receiver_preparation_error(active, resource) {
         return Some(error.clone());
     }
     let evaluation = match resource {
         Resource::LogicalData(_) => {
-            let physical = super::native::logical_payload(active, resource)?;
+            let physical = super::webrtc::logical_payload(active, resource)?;
             active.state.evaluation(&physical.resource)?
         }
         Resource::LogicalReception(slot) => {
@@ -530,7 +530,7 @@ pub(super) fn collection_receiver_error(
         super::SelectorTrackKind::Video => wire::TrackKind::Video,
         super::SelectorTrackKind::Data => return None,
     };
-    let resource = super::native::logical_resource(active, &source.address(), kind)?;
+    let resource = super::webrtc::logical_resource(active, &source.address(), kind)?;
     logical_execution_error(active, resource)
 }
 

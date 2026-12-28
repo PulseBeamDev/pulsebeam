@@ -25,7 +25,7 @@ class CliReleaseTest(unittest.TestCase):
         self.document = self.root / "doc"
         self.document.write_text("documentation\n")
         self.binary = self.root / BIN
-        self.binary.write_text('#!/bin/sh\ncase "$*" in\n"--help"|"bench --help") printf "%s\\n" "$*" ;;\n*) echo bad argument >&2; exit 2 ;;\nesac\n')
+        self.binary.write_text('#!/bin/sh\ncase "$*" in\n"--help"|"key --help"|"incident --help"|"ownership --help"|"token --help") printf "%s\\n" "$*" ;;\n*) echo bad argument >&2; exit 2 ;;\nesac\n')
         self.binary.chmod(0o755)
 
     def populate(self):
@@ -37,7 +37,7 @@ class CliReleaseTest(unittest.TestCase):
         bundle, proof = self.inputs / target, self.proofs / target
         bundle.mkdir(parents=True, exist_ok=True)
         proof.mkdir(parents=True, exist_ok=True)
-        pack(self.manifest, PLATFORMS[target], self.binary, self.document, self.document, bundle, self.document)
+        pack(self.manifest, PLATFORMS[target], self.binary, self.document, self.document, bundle)
         if wrapper is not None:
             (bundle / WRAPPER).write_bytes(wrapper)
         archive = bundle / github

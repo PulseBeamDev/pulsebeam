@@ -2,8 +2,8 @@ use super::common::{
     LinkProfile, LocalNodeSim, Participant, Playback, PlaybackExpectation, Room, Step, UdpDelay,
     VideoQuality,
 };
-use pulsebeam_agent_native::agent_core::DataDelivery;
 use std::time::Duration;
+use webrtc_peer::agent_core::DataDelivery;
 
 #[test]
 fn simulation_test() {
@@ -770,7 +770,7 @@ fn churn_test() {
 }
 
 #[test]
-fn duplicate_native_creation_without_a_receipt_leaves_the_incumbent_live() {
+fn duplicate_webrtc_creation_without_a_receipt_leaves_the_incumbent_live() {
     LocalNodeSim::new()
         .with_room(
             Room::new("terminal-takeover")
@@ -1130,10 +1130,10 @@ fn a_rejoining_publisher_is_shown_to_an_existing_viewer_test() {
         .with_room(
             Room::new("room1")
                 .with_participant(Participant::single_publisher("alice"))
-                .with_participant(Participant::subscriber("viewer").with_native_playback()),
+                .with_participant(Participant::subscriber("viewer").with_webrtc_playback()),
         )
         .run(vec![
-            Step::BeginNativePlayback {
+            Step::BeginWebRtcPlayback {
                 description: "Measure the initial native camera playback",
                 participant: "viewer",
                 after_pause: false,
@@ -1142,7 +1142,7 @@ fn a_rejoining_publisher_is_shown_to_an_existing_viewer_test() {
                 description: "Alice is on screen",
                 duration: Duration::from_secs(8),
             },
-            Step::CheckNativePlayback {
+            Step::CheckWebRtcPlayback {
                 description: "The viewer sees fresh changing native camera output from Alice",
                 participant: "viewer",
                 publisher: "alice",
@@ -1165,7 +1165,7 @@ fn a_rejoining_publisher_is_shown_to_an_existing_viewer_test() {
                 description: "Alice comes back, as a participant the room has never seen",
                 participant: "alice",
             },
-            Step::BeginNativePlayback {
+            Step::BeginWebRtcPlayback {
                 description: "Exclude only the intentional absence before resumed playback",
                 participant: "viewer",
                 after_pause: true,
@@ -1174,7 +1174,7 @@ fn a_rejoining_publisher_is_shown_to_an_existing_viewer_test() {
                 description: "The rejoined publisher becomes visible within ten seconds",
                 duration: Duration::from_secs(10),
             },
-            Step::CheckNativePlayback {
+            Step::CheckWebRtcPlayback {
                 description: "The viewer sees fresh native output from Alice's new admission",
                 participant: "viewer",
                 publisher: "alice",
@@ -1240,19 +1240,19 @@ fn a_dropped_connection_recovers_as_the_same_participant_test() {
 // pixels and advancing decoder stats, not arrival-ordered transformer bytes.
 // Keep the separate encoded recovery contract above unchanged.
 #[test]
-fn native_video_reacquires_sources_and_observers_after_reconnect_test() {
+fn webrtc_video_reacquires_sources_and_observers_after_reconnect_test() {
     LocalNodeSim::new()
         .with_room(
             Room::new("native-generation-media")
                 .with_participant(Participant::single_publisher("alice"))
-                .with_participant(Participant::subscriber("viewer").with_native_decoded_video()),
+                .with_participant(Participant::subscriber("viewer").with_webrtc_decoded_video()),
         )
         .run(vec![
             Step::Run {
                 description: "Initial native video is playing",
                 duration: Duration::from_secs(6),
             },
-            Step::CheckNativeDecodedVideo {
+            Step::CheckWebRtcDecodedVideo {
                 description: "Initial observer receives genuine changing native pixels",
                 participant: "viewer",
                 dimensions: (320, 180),
@@ -1294,7 +1294,7 @@ fn native_video_reacquires_sources_and_observers_after_reconnect_test() {
                 description: "The viewer keeps the admitted identity too",
                 participant: "viewer",
             },
-            Step::CheckNativeDecodedVideo {
+            Step::CheckWebRtcDecodedVideo {
                 description: "Fresh-generation native pixels and decoder statistics advance",
                 participant: "viewer",
                 dimensions: (320, 180),

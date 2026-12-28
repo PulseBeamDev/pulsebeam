@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-pub(super) mod lite;
+pub(super) mod native;
 pub(crate) mod policy;
 pub(super) mod web;
 

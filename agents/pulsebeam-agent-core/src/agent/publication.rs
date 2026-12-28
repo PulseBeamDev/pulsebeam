@@ -3,7 +3,7 @@ use crate::ffi::{
     EffectiveMediaFormat, ErrorCode, ErrorInfo, PublicationAdmission, PublicationAdmissionStatus,
     PublicationConfigurationSnapshot, PublicationDemand, PublicationExecution, PublicationState,
 };
-use crate::native_state::Resource;
+use crate::webrtc_state::Resource;
 use pulsebeam_proto::state as wire;
 
 impl Agent {

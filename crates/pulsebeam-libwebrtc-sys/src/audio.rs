@@ -11,16 +11,6 @@ use crate::{
     peer::{FactoryInner, PeerError, PeerErrorKind, PeerInner},
 };
 
-/// A platform audio device reported by the native artifact. Device lists can
-/// change; re-enumerate before using an index, and handle selection failure.
-#[cfg(feature = "native")]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AudioDevice {
-    pub index: u16,
-    pub name: String,
-    pub id: String,
-}
-
 /// An invalid or unsupported PCM frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AudioFrameError {
@@ -642,20 +632,6 @@ impl AudioTrack {
             inner: Rc::new(TrackInner {
                 native,
                 _source: Some(source.inner.clone()),
-                _factory: factory,
-            }),
-        }
-    }
-
-    #[cfg(feature = "native")]
-    pub(crate) fn microphone(
-        native: cxx::UniquePtr<ffi::NativeAudioTrack>,
-        factory: Rc<FactoryInner>,
-    ) -> Self {
-        Self {
-            inner: Rc::new(TrackInner {
-                native,
-                _source: None,
                 _factory: factory,
             }),
         }

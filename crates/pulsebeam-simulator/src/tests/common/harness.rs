@@ -1,10 +1,10 @@
 use super::media::FixtureEncoding;
-pub use super::native_video::{Playback, PlaybackExpectation};
 use super::provenance::FixturePublishers;
+pub use super::webrtc_video::{Playback, PlaybackExpectation};
 use crate::tests::common::client::{
-    AudioReceiveLog, ClientObservation, DecodedVideoSizes, NativeTrafficBaseline,
-    NativeTrafficStatistics, QualityVideoReference, RequestedVideo, SimClientBuilder,
-    VideoReceiveLog, VideoReceiveStats,
+    AudioReceiveLog, ClientObservation, DecodedVideoSizes, QualityVideoReference, RequestedVideo,
+    SimClientBuilder, VideoReceiveLog, VideoReceiveStats, WebRtcTrafficBaseline,
+    WebRtcTrafficStatistics,
 };
 use crate::tests::common::decoder::{
     MAX_AUDIO_REFERENCE_PEAK, MAX_REFERENCE_MEAN_ABSOLUTE, MAX_REFERENCE_PEAK,
@@ -16,9 +16,6 @@ use crate::tests::common::{
 };
 use anyhow::Context;
 use pulsebeam::node::{IceTcpConfig, IceTcpLimits};
-use pulsebeam_agent_native::agent_core::{
-    DataDelivery, DataEvent, TopicPublisher, TopicRegistrations, TopicSubscriber,
-};
 pub use pulsebeam_runtime::net::shaper::{Capacity, Loss, Reorder};
 use pulsebeam_testdata::{QualityVideoLayer, QualityVideoSource};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -28,6 +25,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
+use webrtc_peer::agent_core::{
+    DataDelivery, DataEvent, TopicPublisher, TopicRegistrations, TopicSubscriber,
+};
 // Compare participant and coordinator timestamps on the driver's shared clock.
 use std::time::Instant;
 
@@ -74,16 +74,16 @@ pub struct Participant {
     /// Publish a synthetic temporal Dependency Descriptor with this many layers,
     /// so the SFU can exercise decode-target shedding.
     pub temporal_dd: Option<u8>,
-    pub video_receive_mode: pulsebeam_agent_native::ReceiveMode,
-    pub audio_receive_mode: pulsebeam_agent_native::ReceiveMode,
-    pub audio_input: pulsebeam_agent_native::AudioInput,
+    pub video_receive_mode: webrtc_peer::ReceiveMode,
+    pub audio_receive_mode: webrtc_peer::ReceiveMode,
+    pub audio_input: webrtc_peer::AudioInput,
     /// Make the published payload opaque (simulating SFrame/E2EE), forcing the SFU
     /// to forward on the Dependency Descriptor alone.
     pub opaque_payload: bool,
     pub corrupt_video_payload: bool,
-    pub native_playback_only: bool,
+    pub webrtc_playback_only: bool,
     pub solid_picture: Option<Arc<super::media::SolidVideoInput>>,
-    pub native_video_fixture: Option<Arc<super::media::NativeVideoFixture>>,
+    pub webrtc_video_fixture: Option<Arc<super::media::WebRtcVideoFixture>>,
     pub corrupt_audio_payload: bool,
     pub suppress_natural_keyframe_repeats: bool,
     /// Model a legacy peer that never negotiates the Dependency Descriptor
@@ -98,10 +98,10 @@ impl Participant {
             external_id: None,
             role: Role::Publisher,
             rids: rids.to_vec(),
-            native_video_fixture: None,
-            video_receive_mode: pulsebeam_agent_native::ReceiveMode::Encoded,
-            audio_receive_mode: pulsebeam_agent_native::ReceiveMode::Decoded,
-            audio_input: pulsebeam_agent_native::AudioInput::Pcm,
+            webrtc_video_fixture: None,
+            video_receive_mode: webrtc_peer::ReceiveMode::Encoded,
+            audio_receive_mode: webrtc_peer::ReceiveMode::Decoded,
+            audio_input: webrtc_peer::AudioInput::Pcm,
             quality_video: None,
             slots: 0,
             starts_disconnected: false,
@@ -114,7 +114,7 @@ impl Participant {
             audio_slots: 0,
             opaque_payload: false,
             corrupt_video_payload: false,
-            native_playback_only: false,
+            webrtc_playback_only: false,
             solid_picture: None,
             corrupt_audio_payload: false,
             suppress_natural_keyframe_repeats: false,
@@ -126,11 +126,11 @@ impl Participant {
         Self {
             name,
             external_id: None,
-            native_video_fixture: None,
+            webrtc_video_fixture: None,
             role: Role::Publisher,
-            video_receive_mode: pulsebeam_agent_native::ReceiveMode::Encoded,
-            audio_receive_mode: pulsebeam_agent_native::ReceiveMode::Decoded,
-            audio_input: pulsebeam_agent_native::AudioInput::Pcm,
+            video_receive_mode: webrtc_peer::ReceiveMode::Encoded,
+            audio_receive_mode: webrtc_peer::ReceiveMode::Decoded,
+            audio_input: webrtc_peer::AudioInput::Pcm,
             rids: Vec::new(),
             quality_video: None,
             slots: 0,
@@ -144,7 +144,7 @@ impl Participant {
             audio_slots: 0,
             opaque_payload: false,
             corrupt_video_payload: false,
-            native_playback_only: false,
+            webrtc_playback_only: false,
             solid_picture: None,
             corrupt_audio_payload: false,
             suppress_natural_keyframe_repeats: false,
@@ -171,11 +171,11 @@ impl Participant {
         Self {
             name,
             external_id: None,
-            native_video_fixture: None,
+            webrtc_video_fixture: None,
             role: Role::Subscriber,
-            video_receive_mode: pulsebeam_agent_native::ReceiveMode::Encoded,
-            audio_receive_mode: pulsebeam_agent_native::ReceiveMode::Decoded,
-            audio_input: pulsebeam_agent_native::AudioInput::Pcm,
+            video_receive_mode: webrtc_peer::ReceiveMode::Encoded,
+            audio_receive_mode: webrtc_peer::ReceiveMode::Decoded,
+            audio_input: webrtc_peer::AudioInput::Pcm,
             rids: Vec::new(),
             quality_video: None,
             slots: 1,
@@ -189,7 +189,7 @@ impl Participant {
             audio_slots: 0,
             opaque_payload: false,
             corrupt_video_payload: false,
-            native_playback_only: false,
+            webrtc_playback_only: false,
             solid_picture: None,
             corrupt_audio_payload: false,
             suppress_natural_keyframe_repeats: false,
@@ -202,11 +202,11 @@ impl Participant {
         Self {
             name,
             external_id: None,
-            native_video_fixture: None,
+            webrtc_video_fixture: None,
             role: Role::Subscriber,
-            video_receive_mode: pulsebeam_agent_native::ReceiveMode::Encoded,
-            audio_receive_mode: pulsebeam_agent_native::ReceiveMode::Decoded,
-            audio_input: pulsebeam_agent_native::AudioInput::Pcm,
+            video_receive_mode: webrtc_peer::ReceiveMode::Encoded,
+            audio_receive_mode: webrtc_peer::ReceiveMode::Decoded,
+            audio_input: webrtc_peer::AudioInput::Pcm,
             rids: Vec::new(),
             quality_video: None,
             slots,
@@ -220,7 +220,7 @@ impl Participant {
             audio_slots: 0,
             opaque_payload: false,
             corrupt_video_payload: false,
-            native_playback_only: false,
+            webrtc_playback_only: false,
             solid_picture: None,
             corrupt_audio_payload: false,
             suppress_natural_keyframe_repeats: false,
@@ -241,11 +241,11 @@ impl Participant {
         Self {
             name,
             external_id: None,
-            native_video_fixture: None,
+            webrtc_video_fixture: None,
             role: Role::DataOnly,
-            video_receive_mode: pulsebeam_agent_native::ReceiveMode::Encoded,
-            audio_receive_mode: pulsebeam_agent_native::ReceiveMode::Decoded,
-            audio_input: pulsebeam_agent_native::AudioInput::Pcm,
+            video_receive_mode: webrtc_peer::ReceiveMode::Encoded,
+            audio_receive_mode: webrtc_peer::ReceiveMode::Decoded,
+            audio_input: webrtc_peer::AudioInput::Pcm,
             rids: Vec::new(),
             quality_video: None,
             slots: 0,
@@ -259,7 +259,7 @@ impl Participant {
             audio_slots: 0,
             opaque_payload: false,
             corrupt_video_payload: false,
-            native_playback_only: false,
+            webrtc_playback_only: false,
             solid_picture: None,
             corrupt_audio_payload: false,
             suppress_natural_keyframe_repeats: false,
@@ -315,7 +315,7 @@ impl Participant {
     /// Also publish audio, at the given loudness in negative dBov.
     ///
     /// Around -30 is someone talking; below about -60 is a quiet room. This controls fixture
-    /// signal amplitude, not subscription selection or inferred native RTP metadata.
+    /// signal amplitude, not subscription selection or inferred WebRTC RTP metadata.
     pub fn speaking_at(mut self, level_dbov: i8) -> Self {
         self.audio_level_dbov = Some(level_dbov);
         self
@@ -341,32 +341,32 @@ impl Participant {
 
     /// Publish a synthetic L1T{layers} temporal Dependency Descriptor so the SFU
     /// can shed decode targets.
-    pub fn with_native_pcm_audio(mut self) -> Self {
-        self.audio_input = pulsebeam_agent_native::AudioInput::Pcm;
+    pub fn with_webrtc_pcm_audio(mut self) -> Self {
+        self.audio_input = webrtc_peer::AudioInput::Pcm;
         self
     }
 
-    pub fn with_native_decoded_audio(mut self) -> Self {
-        self.audio_receive_mode = pulsebeam_agent_native::ReceiveMode::Decoded;
+    pub fn with_webrtc_decoded_audio(mut self) -> Self {
+        self.audio_receive_mode = webrtc_peer::ReceiveMode::Decoded;
         self
     }
 
-    pub fn with_native_decoded_video(mut self) -> Self {
-        self.video_receive_mode = pulsebeam_agent_native::ReceiveMode::Decoded;
+    pub fn with_webrtc_decoded_video(mut self) -> Self {
+        self.video_receive_mode = webrtc_peer::ReceiveMode::Decoded;
         self
     }
 
-    pub fn with_encoded_and_native_decoded_video(mut self) -> Self {
-        self.video_receive_mode = pulsebeam_agent_native::ReceiveMode::EncodedAndDecoded;
+    pub fn with_encoded_and_webrtc_decoded_video(mut self) -> Self {
+        self.video_receive_mode = webrtc_peer::ReceiveMode::EncodedAndDecoded;
         self
     }
 
-    pub fn with_native_video_fixture(
+    pub fn with_webrtc_video_fixture(
         mut self,
-        fixture: Arc<super::media::NativeVideoFixture>,
+        fixture: Arc<super::media::WebRtcVideoFixture>,
     ) -> Self {
         self.temporal_dd = Some(fixture.temporal_layers());
-        self.native_video_fixture = Some(fixture);
+        self.webrtc_video_fixture = Some(fixture);
         self
     }
 
@@ -382,7 +382,7 @@ impl Participant {
         self
     }
 
-    /// End-user native playback: encoded samples authenticate origin only.
+    /// End-user WebRTC playback: encoded samples authenticate origin only.
     /// No independent decoder or observer-driven keyframe retry controls RTC.
     pub fn with_solid_video(mut self, picture: Arc<super::media::SolidVideoInput>) -> Self {
         self.solid_picture = Some(picture);
@@ -393,9 +393,9 @@ impl Participant {
         self
     }
 
-    pub fn with_native_playback(mut self) -> Self {
-        self.video_receive_mode = pulsebeam_agent_native::ReceiveMode::EncodedAndDecoded;
-        self.native_playback_only = true;
+    pub fn with_webrtc_playback(mut self) -> Self {
+        self.video_receive_mode = webrtc_peer::ReceiveMode::EncodedAndDecoded;
+        self.webrtc_playback_only = true;
         self
     }
 
@@ -405,12 +405,12 @@ impl Participant {
     }
 
     pub fn with_encoded_audio(mut self) -> Self {
-        self.audio_receive_mode = pulsebeam_agent_native::ReceiveMode::Encoded;
+        self.audio_receive_mode = webrtc_peer::ReceiveMode::Encoded;
         self
     }
 
     pub fn with_corrupt_audio_payload(mut self) -> Self {
-        self.audio_receive_mode = pulsebeam_agent_native::ReceiveMode::Encoded;
+        self.audio_receive_mode = webrtc_peer::ReceiveMode::Encoded;
         self.corrupt_audio_payload = true;
         self
     }
@@ -450,7 +450,7 @@ pub struct VideoQuality {
     pub max_decoder_error_keyframes: u64,
     pub max_missing_parameter_set_keyframes: u64,
     pub max_non_contiguous: u64,
-    pub native_temporal_indices: &'static [i32],
+    pub webrtc_temporal_indices: &'static [i32],
 }
 
 impl VideoQuality {
@@ -463,12 +463,12 @@ impl VideoQuality {
             max_decoder_error_keyframes: 0,
             max_missing_parameter_set_keyframes: 0,
             max_non_contiguous: 0,
-            native_temporal_indices: &[],
+            webrtc_temporal_indices: &[],
         }
     }
 
-    pub fn require_native_temporal_indices(mut self, indices: &'static [i32]) -> Self {
-        self.native_temporal_indices = indices;
+    pub fn require_webrtc_temporal_indices(mut self, indices: &'static [i32]) -> Self {
+        self.webrtc_temporal_indices = indices;
         self
     }
 
@@ -550,7 +550,7 @@ pub enum Step {
         timeout: Duration,
     },
     /// Require fresh source-specific independent decode at the supplied fixture size.
-    /// This is encoded delivery evidence, not native playout or an allocation rank.
+    /// This is encoded delivery evidence, not WebRTC playout or an allocation rank.
     WaitForVideoAtResolution {
         description: &'static str,
         participant: &'static str,
@@ -562,7 +562,7 @@ pub enum Step {
         duration: Duration,
     },
     WaitForControllerStallEnd,
-    CheckNativeInputDuringControllerStall,
+    CheckWebRtcInputDuringControllerStall,
     ReconnectThroughWrongSocket {
         description: &'static str,
         participant: &'static str,
@@ -745,7 +745,7 @@ pub enum Step {
 
     /// Explicit measurement boundary, not a wait. Only an intentional absence
     /// may exclude the gap before the first resumed frame.
-    BeginNativePlayback {
+    BeginWebRtcPlayback {
         description: &'static str,
         participant: &'static str,
         after_pause: bool,
@@ -758,7 +758,7 @@ pub enum Step {
         description: &'static str,
         participant: &'static str,
     },
-    /// Actual supplied capture and native pixels, including uniform content.
+    /// Actual supplied capture and WebRTC pixels, including uniform content.
     WaitForSourceVideo {
         description: &'static str,
         participant: &'static str,
@@ -767,30 +767,30 @@ pub enum Step {
         temporal_index: Option<u8>,
         timeout: Duration,
     },
-    /// Validate supplied input and bounded native playback service independently.
+    /// Validate supplied input and bounded WebRTC playback service independently.
     MeasureSourceWindow {
         description: &'static str,
         participant: &'static str,
         publisher: &'static str,
         encodings: &'static [&'static str],
         duration: Duration,
-        service: super::native_origin::SourceService,
+        service: super::webrtc_origin::SourceService,
     },
-    /// Measure simultaneous joins from their request to the first fresh native decode.
+    /// Measure simultaneous joins from their request to the first fresh WebRTC decode.
     MeasureJoinToDecode {
         description: &'static str,
         viewers: &'static [(&'static str, &'static str)],
         timeout: Duration,
     },
     /// Bounded first-visible-output contract, anchored at this step's start.
-    WaitForNativeVideo {
+    WaitForWebRtcVideo {
         description: &'static str,
         participant: &'static str,
         publisher: &'static str,
         min_resolution: (u32, u32),
         timeout: Duration,
     },
-    CheckNativePlayback {
+    CheckWebRtcPlayback {
         description: &'static str,
         participant: &'static str,
         publisher: &'static str,
@@ -801,31 +801,31 @@ pub enum Step {
     // ── Assertions ─────────────────────────────────────────────────────────
     /// Deep QoE check: frames are renderable, SPS/PPS present before keyframes,
     /// no backward timestamp jumps, bounded sequence gaps.
-    CheckNativeDecodedVideo {
+    CheckWebRtcDecodedVideo {
         description: &'static str,
         participant: &'static str,
         dimensions: (u32, u32),
         min_fresh_frames: u64,
     },
-    CheckNativeDecodedCadence {
+    CheckWebRtcDecodedCadence {
         description: &'static str,
         participant: &'static str,
         dimensions: (u32, u32),
         min_fresh_frames: u64,
         rtp_ticks: u32,
     },
-    /// Admission-specific actual native I420 progress, separate from the
+    /// Admission-specific actual WebRTC I420 progress, separate from the
     /// encoded observer and its independent H264 decoder.
-    CheckNativeVideoDecodedFromInterval {
+    CheckWebRtcVideoDecodedFromInterval {
         description: &'static str,
         participant: &'static str,
         publisher: &'static str,
         min_frames: u64,
         min_resolution: (u32, u32),
     },
-    /// Source-authenticated native progress over the entire last Run. This is
+    /// Source-authenticated WebRTC progress over the entire last Run. This is
     /// not a cadence, deadline or all-frame fidelity assertion under contention.
-    CheckNativeSourceProgress {
+    CheckWebRtcSourceProgress {
         description: &'static str,
         participant: &'static str,
         publisher: &'static str,
@@ -970,30 +970,30 @@ pub enum Step {
         participant: &'static str,
         min_bytes: u64,
     },
-    CheckNativeAudioDecoded {
+    CheckWebRtcAudioDecoded {
         description: &'static str,
         participant: &'static str,
         min_samples: u64,
         min_receivers: usize,
         max_silence: Option<Duration>,
     },
-    WaitForNativeAudioRecovery {
+    WaitForWebRtcAudioRecovery {
         description: &'static str,
         participant: &'static str,
         min_samples: u64,
         timeout: Duration,
     },
-    CheckNativeAudioQuiet {
+    CheckWebRtcAudioQuiet {
         description: &'static str,
         participant: &'static str,
         min_blocks: u64,
         timeout: Duration,
     },
-    CheckNativeAudioSilent {
+    CheckWebRtcAudioSilent {
         description: &'static str,
         participant: &'static str,
     },
-    /// Native encoded packets and independent decoder results, without publisher tags.
+    /// WebRTC encoded packets and independent decoder results, without publisher tags.
     CheckEncodedAudio {
         description: &'static str,
         participant: &'static str,
@@ -1165,7 +1165,7 @@ enum PendingDriverOp {
     RelabelOwnedVideo(String),
     ReplaceVideoSource(Arc<AtomicBool>),
     ReleaseReplacedVideoSource(Arc<AtomicBool>),
-    ApplicationAgent(Arc<Mutex<Option<pulsebeam_agent_native::Agent>>>),
+    ApplicationAgent(Arc<Mutex<Option<webrtc_peer::Agent>>>),
     DeclarePublishTopic(String, DataDelivery),
     DeclareSubscribeTopic(Vec<TopicSubscriber>),
     PublishData(String, DataDelivery, Vec<u8>),
@@ -1297,8 +1297,8 @@ struct ParticipantShared {
     quality_references: Arc<Mutex<BTreeMap<String, &'static QualityVideoReference>>>,
     h264_publishers: Arc<Mutex<FixturePublishers>>,
     solid_picture: Option<Arc<super::media::SolidVideoInput>>,
-    statistics: Mutex<Option<NativeTrafficStatistics>>,
-    interval_statistics: Mutex<NativeTrafficBaseline>,
+    statistics: Mutex<Option<WebRtcTrafficStatistics>>,
+    interval_statistics: Mutex<WebRtcTrafficBaseline>,
     connected: Mutex<bool>,
     keyframe_recovery: Arc<Mutex<KeyframeRecoveryProbe>>,
     media_kinds: Mutex<HashMap<String, (bool, bool)>>,
@@ -1317,8 +1317,7 @@ struct ParticipantShared {
 
 impl ParticipantShared {
     fn record_observation(&self, observation: ClientObservation) -> anyhow::Result<()> {
-        if observation.snapshot.connection
-            == pulsebeam_agent_native::agent_core::ConnectionState::Connected
+        if observation.snapshot.connection == webrtc_peer::agent_core::ConnectionState::Connected
             && let Some(id) = observation.snapshot.participant_id.as_ref()
         {
             let mut current = self.participant_id.lock().unwrap();
@@ -1330,7 +1329,7 @@ impl ParticipantShared {
         let mut sources = self.interval_audio_sources.lock().unwrap();
         for publication in observation.snapshot.audio_mapping.values() {
             anyhow::ensure!(
-                publication.kind == pulsebeam_agent_native::agent_core::MediaKind::Audio,
+                publication.kind == webrtc_peer::agent_core::MediaKind::Audio,
                 "public audio assignment has the wrong kind"
             );
             sources.insert(publication.participant_id.clone());
@@ -1339,9 +1338,9 @@ impl ParticipantShared {
         Ok(())
     }
 
-    fn record_statistics(&self, sample: Option<NativeTrafficStatistics>) -> anyhow::Result<()> {
+    fn record_statistics(&self, sample: Option<WebRtcTrafficStatistics>) -> anyhow::Result<()> {
         if let Some(stats) = &sample {
-            let at = super::native::callback_clock()?.project(stats.timestamp_us)?;
+            let at = super::webrtc::callback_clock()?.project(stats.timestamp_us)?;
             self.interval_statistics.lock().unwrap().observe(stats, at);
         }
         *self.statistics.lock().unwrap() = sample;
@@ -1367,7 +1366,7 @@ impl ParticipantShared {
             h264_publishers,
             solid_picture,
             statistics: Mutex::new(None),
-            interval_statistics: Mutex::new(NativeTrafficBaseline::default()),
+            interval_statistics: Mutex::new(WebRtcTrafficBaseline::default()),
             connected: Mutex::new(false),
             keyframe_recovery: Arc::default(),
             media_kinds: Mutex::new(HashMap::new()),
@@ -1396,12 +1395,12 @@ struct ParticipantHandle {
     interval_video_baseline: VideoReceiveStats,
     interval_decoded_video_baseline: BTreeMap<String, u64>,
     interval_decoded_size_baseline: BTreeMap<String, DecodedVideoSizes>,
-    native_video_baseline: super::native_video::NativeDecodedVideoLog,
-    native_playback_track: Option<pulsebeam_agent_native::NativeReceiverInfo>,
-    native_playback_started: bool,
-    native_origin_interval: Instant,
-    native_video_stats_timestamp: Option<i64>,
-    native_video_decoder_frames: Option<(pulsebeam_agent_native::NativeReceiverInfo, u64)>,
+    webrtc_video_baseline: super::webrtc_video::WebRtcDecodedVideoLog,
+    webrtc_playback_track: Option<webrtc_peer::WebRtcReceiverInfo>,
+    webrtc_playback_started: bool,
+    webrtc_origin_interval: Instant,
+    webrtc_video_stats_timestamp: Option<i64>,
+    webrtc_video_decoder_frames: Option<(webrtc_peer::WebRtcReceiverInfo, u64)>,
     /// Ground truth, from the plan rather than from anything the SFU said.
     ///
     /// The room invariant is checked against these: what this participant actually publishes, and
@@ -1434,7 +1433,7 @@ impl ParticipantHandle {
             .unwrap()
             .as_ref()
             .and_then(|stats| stats.bytes_sent)
-            .expect("traffic assertion requires actual native bytesSent")
+            .expect("traffic assertion requires actual WebRTC bytesSent")
     }
     fn rx_bytes(&self) -> u64 {
         self.shared
@@ -1443,7 +1442,7 @@ impl ParticipantHandle {
             .unwrap()
             .as_ref()
             .and_then(|stats| stats.bytes_received)
-            .expect("traffic assertion requires actual native bytesReceived")
+            .expect("traffic assertion requires actual WebRTC bytesReceived")
     }
     fn keyframe_requests(&self) -> u64 {
         self.shared
@@ -1452,29 +1451,29 @@ impl ParticipantHandle {
             .unwrap()
             .as_ref()
             .and_then(|stats| stats.keyframe_requests)
-            .expect("PLI assertion requires actual outbound-video native pliCount")
+            .expect("PLI assertion requires actual outbound-video WebRTC pliCount")
     }
     fn interval_delta(
         &self,
-        field: fn(&NativeTrafficStatistics) -> Option<u64>,
+        field: fn(&WebRtcTrafficStatistics) -> Option<u64>,
     ) -> Result<u64, String> {
         let guard = self.shared.statistics.lock().unwrap();
         let current = guard
             .as_ref()
-            .ok_or("native interval ending sample unavailable")?;
+            .ok_or("WebRTC interval ending sample unavailable")?;
         let baseline = self.shared.interval_statistics.lock().unwrap();
         current.interval_delta(baseline.sample(), field)
     }
-    fn interval_baseline(&self, field: fn(&NativeTrafficStatistics) -> Option<u64>) -> u64 {
+    fn interval_baseline(&self, field: fn(&WebRtcTrafficStatistics) -> Option<u64>) -> u64 {
         let guard = self.shared.statistics.lock().unwrap();
         let current = guard
             .as_ref()
-            .expect("native interval ending sample unavailable");
+            .expect("WebRTC interval ending sample unavailable");
         let baseline = self.shared.interval_statistics.lock().unwrap();
         let delta = current
             .interval_delta(baseline.sample(), field)
-            .expect("traffic assertion requires a valid native interval");
-        field(current).expect("validated native field") - delta
+            .expect("traffic assertion requires a valid WebRTC interval");
+        field(current).expect("validated WebRTC field") - delta
     }
     fn interval_tx_baseline(&self) -> u64 {
         self.interval_baseline(|stats| stats.bytes_sent)
@@ -1522,7 +1521,7 @@ impl ParticipantHandle {
 
     fn snapshot_interval(&mut self) {
         self.shared.interval_audio_sources.lock().unwrap().clear();
-        self.native_origin_interval = Instant::now();
+        self.webrtc_origin_interval = Instant::now();
         let sample = self.shared.statistics.lock().unwrap().clone();
         let generation = self
             .shared
@@ -1531,17 +1530,17 @@ impl ParticipantHandle {
             .unwrap()
             .as_ref()
             .and_then(|observation| observation.snapshot.generation)
-            .map(pulsebeam_agent_native::agent_core::Generation::get);
+            .map(webrtc_peer::agent_core::Generation::get);
         self.shared.interval_statistics.lock().unwrap().begin(
             sample,
             generation,
-            self.native_origin_interval,
+            self.webrtc_origin_interval,
         );
         self.shared.audio_rx.lock().unwrap().begin_window();
         let mut video = self.shared.video_rx.lock().unwrap();
         video
-            .native_origin
-            .begin_progress(self.native_origin_interval);
+            .webrtc_origin
+            .begin_progress(self.webrtc_origin_interval);
         self.interval_video_baseline = video.stats();
         self.interval_decoded_video_baseline = video
             .decoded_by_publisher
@@ -1603,7 +1602,7 @@ async fn run_participant(
         .with_quality_references(shared.quality_references.clone())
         .with_h264_publishers(shared.h264_publishers.clone())
         .with_video_receive_mode(config.video_receive_mode)
-        .with_native_playback_only(config.native_playback_only)
+        .with_webrtc_playback_only(config.webrtc_playback_only)
         .with_audio_receive_mode(config.audio_receive_mode)
         .with_audio_input(config.audio_input)
         .with_audio_rx(shared.audio_rx.clone())
@@ -1634,8 +1633,8 @@ async fn run_participant(
                         .collect()
                 });
                 builder = builder.publish_video(layers);
-                if let Some(fixture) = &config.native_video_fixture {
-                    builder = builder.with_native_video_fixture(fixture.clone());
+                if let Some(fixture) = &config.webrtc_video_fixture {
+                    builder = builder.with_webrtc_video_fixture(fixture.clone());
                 }
                 if let Some((source, layer)) = config.quality_video {
                     builder = builder.publish_quality_video(source, layer);
@@ -1860,7 +1859,7 @@ fn step_name(step: &Step) -> &'static str {
         Step::WaitForVideoAtResolution { .. } => "WaitForVideoAtResolution",
         Step::BeginControllerStall { .. } => "BeginControllerStall",
         Step::WaitForControllerStallEnd => "WaitForControllerStallEnd",
-        Step::CheckNativeInputDuringControllerStall => "CheckNativeInputDuringControllerStall",
+        Step::CheckWebRtcInputDuringControllerStall => "CheckWebRtcInputDuringControllerStall",
         Step::ReconnectThroughWrongSocket { .. } => "ReconnectThroughWrongSocket",
         Step::ExhaustEndpointWorker { .. } => "ExhaustEndpointWorker",
         Step::UdpDelay(_) => "UdpDelay",
@@ -1892,14 +1891,14 @@ fn step_name(step: &Step) -> &'static str {
         Step::DeclareSubscribeTopic { .. } => "DeclareSubscribeTopic",
         Step::PublishData { .. } => "PublishData",
         Step::CheckDirectDelivery { .. } => "CheckDirectDelivery",
-        Step::BeginNativePlayback { .. } => "BeginNativePlayback",
-        Step::WaitForNativeVideo { .. } => "WaitForNativeVideo",
+        Step::BeginWebRtcPlayback { .. } => "BeginWebRtcPlayback",
+        Step::WaitForWebRtcVideo { .. } => "WaitForWebRtcVideo",
         Step::MeasureJoinToDecode { .. } => "MeasureJoinToDecode",
-        Step::CheckNativePlayback { .. } => "CheckNativePlayback",
-        Step::CheckNativeDecodedVideo { .. } => "CheckNativeDecodedVideo",
-        Step::CheckNativeDecodedCadence { .. } => "CheckNativeDecodedCadence",
-        Step::CheckNativeVideoDecodedFromInterval { .. } => "CheckNativeVideoDecodedFromInterval",
-        Step::CheckNativeSourceProgress { .. } => "CheckNativeSourceProgress",
+        Step::CheckWebRtcPlayback { .. } => "CheckWebRtcPlayback",
+        Step::CheckWebRtcDecodedVideo { .. } => "CheckWebRtcDecodedVideo",
+        Step::CheckWebRtcDecodedCadence { .. } => "CheckWebRtcDecodedCadence",
+        Step::CheckWebRtcVideoDecodedFromInterval { .. } => "CheckWebRtcVideoDecodedFromInterval",
+        Step::CheckWebRtcSourceProgress { .. } => "CheckWebRtcSourceProgress",
         Step::CheckSourceInputLoad { .. } => "CheckSourceInputLoad",
         Step::CheckVideoQuality { .. } => "CheckVideoQuality",
         Step::CheckVideoQualityInterval { .. } => "CheckVideoQualityInterval",
@@ -1920,10 +1919,10 @@ fn step_name(step: &Step) -> &'static str {
         Step::CheckConnected { .. } => "CheckConnected",
         Step::CheckNotConnected { .. } => "CheckNotConnected",
         Step::CheckRxBytes { .. } => "CheckRxBytes",
-        Step::CheckNativeAudioDecoded { .. } => "CheckNativeAudioDecoded",
-        Step::WaitForNativeAudioRecovery { .. } => "WaitForNativeAudioRecovery",
-        Step::CheckNativeAudioQuiet { .. } => "CheckNativeAudioQuiet",
-        Step::CheckNativeAudioSilent { .. } => "CheckNativeAudioSilent",
+        Step::CheckWebRtcAudioDecoded { .. } => "CheckWebRtcAudioDecoded",
+        Step::WaitForWebRtcAudioRecovery { .. } => "WaitForWebRtcAudioRecovery",
+        Step::CheckWebRtcAudioQuiet { .. } => "CheckWebRtcAudioQuiet",
+        Step::CheckWebRtcAudioSilent { .. } => "CheckWebRtcAudioSilent",
         Step::CheckEncodedAudio { .. } => "CheckEncodedAudio",
         Step::CheckEncodedAudioInterval { .. } => "CheckEncodedAudioInterval",
         Step::CheckAudioCatalogFrom { .. } => "CheckAudioCatalogFrom",
@@ -1962,7 +1961,7 @@ fn source_context(
 ) -> anyhow::Result<(String, u64)> {
     let source = handles
         .get(publisher)
-        .context("native publisher unavailable")?;
+        .context("WebRTC publisher unavailable")?;
     let admission = source
         .shared
         .observation
@@ -1970,16 +1969,16 @@ fn source_context(
         .unwrap()
         .as_ref()
         .and_then(|observation| observation.admission)
-        .context("native publisher admission unavailable")?;
+        .context("WebRTC publisher admission unavailable")?;
     let origin = super::provenance::current_source_key(
         &source.shared.h264_publishers.lock().unwrap(),
         &admission.to_string(),
         "v0",
     )
-    .context("native publisher has no constructed fixture source")?;
+    .context("WebRTC publisher has no constructed fixture source")?;
     let handle = handles
         .get(participant)
-        .context("native viewer unavailable")?;
+        .context("WebRTC viewer unavailable")?;
     let generation = handle
         .shared
         .observation
@@ -1987,7 +1986,7 @@ fn source_context(
         .unwrap()
         .as_ref()
         .and_then(|observation| observation.snapshot.generation)
-        .context("native viewer generation unavailable")?
+        .context("WebRTC viewer generation unavailable")?
         .get();
     Ok((origin, generation))
 }
@@ -2027,7 +2026,7 @@ fn current_source_proof(
     publisher: &str,
     since: Instant,
     temporal_index: Option<u8>,
-) -> anyhow::Result<super::native_origin::NativeOriginProof> {
+) -> anyhow::Result<super::webrtc_origin::WebRtcOriginProof> {
     let (origin, generation) = source_context(handles, participant, publisher)?;
     let log = handles
         .get(participant)
@@ -2040,48 +2039,48 @@ fn current_source_proof(
         .get(publisher)
         .and_then(|source| source.shared.solid_picture.as_ref())
         .map(|picture| picture.expected());
-    let proof = log.native_origin.require_current_content(
+    let proof = log.webrtc_origin.require_current_content(
         &origin,
         generation,
         since,
         expected,
         temporal_index,
     )?;
-    log.native_decoded
+    log.webrtc_decoded
         .require_valid_receiver(generation, proof.track.receiver)?;
     Ok(proof)
 }
 
-fn native_source_proof(
+fn webrtc_source_proof(
     handles: &PlanHandles,
     participant: &str,
     publisher: &str,
     min_frames: u64,
     min_resolution: (u32, u32),
-) -> anyhow::Result<super::native_origin::NativeOriginProof> {
+) -> anyhow::Result<super::webrtc_origin::WebRtcOriginProof> {
     let (origin, generation) = source_context(handles, participant, publisher)?;
     let handle = handles
         .get(participant)
-        .context("native viewer unavailable")?;
+        .context("WebRTC viewer unavailable")?;
     let log = handle.shared.video_rx.lock().unwrap();
-    let proof = log.native_origin.require_since(
+    let proof = log.webrtc_origin.require_since(
         &origin,
         generation,
-        handle.native_origin_interval,
+        handle.webrtc_origin_interval,
         min_frames,
         min_resolution,
     )?;
     // Lossy legacy playback permits decoder concealment. Exact fixture pixels
     // and event deadlines belong to explicit clean-source phases.
-    log.native_decoded
+    log.webrtc_decoded
         .require_valid_receiver(generation, proof.track.receiver)?;
     let statistics = handle.shared.statistics.lock().unwrap();
     let stats = statistics
         .as_ref()
-        .context("native decoder statistics unavailable")?;
+        .context("WebRTC decoder statistics unavailable")?;
     anyhow::ensure!(
         stats.generation == generation,
-        "native decoder report is from an old generation"
+        "WebRTC decoder report is from an old generation"
     );
     let interval = handle.shared.interval_statistics.lock().unwrap();
     if let Some(previous) = interval.sample()
@@ -2089,10 +2088,10 @@ fn native_source_proof(
     {
         anyhow::ensure!(
             stats.timestamp_us > previous.timestamp_us,
-            "native decoder report did not advance"
+            "WebRTC decoder report did not advance"
         );
     }
-    super::native_video::require_decoder_report(
+    super::webrtc_video::require_decoder_report(
         &stats.report_json,
         &proof.track.mid,
         proof.dimensions,
@@ -2135,9 +2134,9 @@ async fn measure_join_to_decode(
                 let (origin, generation) = source_context(handles, viewer, publisher)?;
                 let log = handles[viewer].shared.video_rx.lock().unwrap();
                 let (decoded, track) = log
-                    .native_origin
+                    .webrtc_origin
                     .first_fresh_decode(&origin, generation, requested)?;
-                log.native_decoded
+                log.webrtc_decoded
                     .require_valid_receiver(generation, track.receiver)?;
                 decoded
                     .checked_duration_since(requested)
@@ -2252,8 +2251,8 @@ impl MediaClaim {
         };
         Ok(Self {
             predicate,
-            source_endpoint: "native_rtc",
-            receiver_endpoint: "native_rtc",
+            source_endpoint: "libwebrtc",
+            receiver_endpoint: "libwebrtc",
             source_slot,
             receiver_slot,
             source_generation,
@@ -2399,7 +2398,7 @@ async fn execute_plan(
                     let last = &sequences[sequences.len().saturating_sub(40)..];
                     let gaps = events.iter().filter(|event| matches!(event, DataEvent::Gap { .. })).collect::<Vec<_>>();
                     let observation = handle.shared.observation.lock().unwrap();
-                    let generation = observation.as_ref().and_then(|state| state.snapshot.generation).map(pulsebeam_agent_native::agent_core::Generation::get);
+                    let generation = observation.as_ref().and_then(|state| state.snapshot.generation).map(webrtc_peer::agent_core::Generation::get);
                     let connection = observation.as_ref().map(|state| &state.snapshot.connection);
                     let subscribers = observation.as_ref().map(|state| state.data_subscribers.iter().filter(|(selector, _)| selector.topic == *topic).take(16).collect::<Vec<_>>());
                     anyhow::anyhow!("{participant} did not receive the expected payloads on {topic}: actual_len={actual_len} expected_len={} first_sequences={first:?} last_sequences={last:?} gaps={gaps:?} generation={generation:?} connection={connection:?} subscribers={subscribers:?}", expected.len())
@@ -2603,14 +2602,14 @@ async fn execute_plan(
                 tokio::time::sleep(until.saturating_duration_since(Instant::now())).await;
             }
 
-            Step::CheckNativeInputDuringControllerStall => {
+            Step::CheckWebRtcInputDuringControllerStall => {
                 anyhow::ensure!(
                     controller_stall_until.is_some_and(|until| Instant::now() < until),
-                    "native input checkpoint must occur while the controller is held"
+                    "WebRTC input checkpoint must occur while the controller is held"
                 );
                 anyhow::ensure!(
                     pulsebeam::sim_metrics::stalled_native_inputs() > 0,
-                    "no native input was admitted during the controller hold"
+                    "no WebRTC input was admitted during the controller hold"
                 );
             }
 
@@ -2839,7 +2838,7 @@ async fn execute_plan(
                 if matches!(step, Step::BeginHeldReconnect { .. }) {
                     handle.shared.bootstrap_hold.arm()?;
                 }
-                // This command rebuilds the harness driver, unlike native ICE reconnection.
+                // This command rebuilds the harness driver, unlike WebRTC ICE reconnection.
                 handle.shared.pending_ops.lock().unwrap().restart();
                 handle.present = true;
                 handle.send_command(ParticipantCmd::Reconnect);
@@ -2905,7 +2904,7 @@ async fn execute_plan(
                     .context("recovery budget overflow")?;
                 anyhow::ensure!(
                     Instant::now() <= deadline,
-                    "native service missed restoration budget"
+                    "WebRTC service missed restoration budget"
                 );
                 tokio::time::sleep(deadline.saturating_duration_since(Instant::now())).await;
                 tracing::info!(
@@ -2986,18 +2985,32 @@ async fn execute_plan(
                     .push(PendingDriverOp::MoveRoom(room, token, receipt.clone()));
                 tokio::time::timeout(*timeout, async {
                     loop {
-                        let accepted = handle.shared.observation.lock().unwrap().as_ref().is_some_and(|observation| {
-                            let snapshot = &observation.snapshot;
-                            snapshot.connection == pulsebeam_agent_native::agent_core::ConnectionState::Connected
-                                && snapshot.room_id.as_deref() == Some(*room)
-                                && snapshot.participant_id.as_deref() == Some(handle.endpoint.as_str())
-                                && snapshot.accepted_join_revision == Some(snapshot.join_revision)
-                                && snapshot.accepted_credential_revision == Some(snapshot.credential_revision)
-                        });
-                        if receipt.load(Ordering::Acquire) && accepted { break; }
+                        let accepted = handle
+                            .shared
+                            .observation
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|observation| {
+                                let snapshot = &observation.snapshot;
+                                snapshot.connection
+                                    == webrtc_peer::agent_core::ConnectionState::Connected
+                                    && snapshot.room_id.as_deref() == Some(*room)
+                                    && snapshot.participant_id.as_deref()
+                                        == Some(handle.endpoint.as_str())
+                                    && snapshot.accepted_join_revision
+                                        == Some(snapshot.join_revision)
+                                    && snapshot.accepted_credential_revision
+                                        == Some(snapshot.credential_revision)
+                            });
+                        if receipt.load(Ordering::Acquire) && accepted {
+                            break;
+                        }
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
-                }).await.with_context(|| format!("{description}: same-Agent room move did not settle"))?;
+                })
+                .await
+                .with_context(|| format!("{description}: same-Agent room move did not settle"))?;
                 handle.room_name = room;
             }
             Step::ReleaseRetainedVideoResources {
@@ -3266,13 +3279,13 @@ async fn execute_plan(
                     ));
             }
 
-            Step::CheckNativeDecodedVideo {
+            Step::CheckWebRtcDecodedVideo {
                 description,
                 participant,
                 dimensions,
                 min_fresh_frames,
             }
-            | Step::CheckNativeDecodedCadence {
+            | Step::CheckWebRtcDecodedCadence {
                 description,
                 participant,
                 dimensions,
@@ -3288,49 +3301,49 @@ async fn execute_plan(
                     .unwrap()
                     .as_ref()
                     .and_then(|observation| observation.snapshot.generation)
-                    .context("native decoded proof requires a live generation")?
+                    .context("WebRTC decoded proof requires a live generation")?
                     .get();
                 let mut log = handle.shared.video_rx.lock().unwrap();
                 let track = log
-                    .native_decoded
+                    .webrtc_decoded
                     .require(
-                        &handle.native_video_baseline,
+                        &handle.webrtc_video_baseline,
                         generation,
                         *dimensions,
                         *min_fresh_frames,
                         Instant::now(),
                     )
-                    .with_context(|| format!("{description}: {:?}", log.native_decoded))?;
-                if let Step::CheckNativeDecodedCadence { rtp_ticks, .. } = step {
+                    .with_context(|| format!("{description}: {:?}", log.webrtc_decoded))?;
+                if let Step::CheckWebRtcDecodedCadence { rtp_ticks, .. } = step {
                     anyhow::ensure!(
                         *min_fresh_frames >= 2,
                         "cadence requires at least one decoded interval"
                     );
-                    if let Some((previous, _)) = &handle.native_video_decoder_frames {
+                    if let Some((previous, _)) = &handle.webrtc_video_decoder_frames {
                         anyhow::ensure!(
                             previous == &track,
-                            "cadence switch replaced the native receiver"
+                            "cadence switch replaced the WebRTC receiver"
                         );
                     }
-                    log.native_decoded
+                    log.webrtc_decoded
                         .require_cadence(&track, *rtp_ticks, *min_fresh_frames - 1)
-                        .with_context(|| format!("{description}: native decoded cadence"))?;
+                        .with_context(|| format!("{description}: WebRTC decoded cadence"))?;
                 }
                 let statistics = handle.shared.statistics.lock().unwrap();
                 let stats = statistics
                     .as_ref()
-                    .context("native decoder statistics unavailable")?;
+                    .context("WebRTC decoder statistics unavailable")?;
                 anyhow::ensure!(
                     stats.generation == generation,
-                    "native decoder statistics are from an old generation"
+                    "WebRTC decoder statistics are from an old generation"
                 );
                 anyhow::ensure!(
                     handle
-                        .native_video_stats_timestamp
+                        .webrtc_video_stats_timestamp
                         .is_none_or(|previous| stats.timestamp_us > previous),
-                    "native decoder report did not advance"
+                    "WebRTC decoder report did not advance"
                 );
-                let decoded = super::native_video::require_decoder_report(
+                let decoded = super::webrtc_video::require_decoder_report(
                     &stats.report_json,
                     &track.mid,
                     *dimensions,
@@ -3340,22 +3353,22 @@ async fn execute_plan(
                     ?track,
                     ?dimensions,
                     min_fresh_frames,
-                    "fresh native decoded rung verified; native decoder-error counter is unavailable"
+                    "fresh WebRTC decoded rung verified; WebRTC decoder-error counter is unavailable"
                 );
-                if let Some((previous, previous_frames)) = &handle.native_video_decoder_frames
+                if let Some((previous, previous_frames)) = &handle.webrtc_video_decoder_frames
                     && previous.generation == generation
                     && previous.mid == track.mid
                 {
                     let fresh = decoded
                         .checked_sub(*previous_frames)
-                        .context("native SDK decoder count reset")?;
+                        .context("WebRTC SDK decoder count reset")?;
                     // RTCStats is sampled asynchronously from pixel delivery.
                     // Require actual SDK progress, not an identical interval count.
-                    anyhow::ensure!(fresh > 0, "native SDK decoder count did not advance");
+                    anyhow::ensure!(fresh > 0, "WebRTC SDK decoder count did not advance");
                 }
-                handle.native_video_decoder_frames = Some((track, decoded));
-                handle.native_video_stats_timestamp = Some(stats.timestamp_us);
-                handle.native_video_baseline = log.native_decoded.checkpoint();
+                handle.webrtc_video_decoder_frames = Some((track, decoded));
+                handle.webrtc_video_stats_timestamp = Some(stats.timestamp_us);
+                handle.webrtc_video_baseline = log.webrtc_decoded.checkpoint();
             }
 
             Step::UpdateSolidVideo {
@@ -3387,7 +3400,7 @@ async fn execute_plan(
                 timeout,
             } => {
                 let start = Instant::now();
-                get_handle(handles, participant, description)?.native_origin_interval = start;
+                get_handle(handles, participant, description)?.webrtc_origin_interval = start;
                 let mut pending = None;
                 tokio::time::timeout(*timeout, async {
                     loop {
@@ -3396,7 +3409,7 @@ async fn execute_plan(
                             Ok(proof)
                         }) {
                             Ok(proof) => {
-                                tracing::info!(?proof, ?start, "new supplied capture reached actual native I420");
+                                tracing::info!(?proof, ?start, "new supplied capture reached actual WebRTC I420");
                                 break;
                             }
                             Err(error) => pending = Some(error),
@@ -3442,7 +3455,7 @@ async fn execute_plan(
                     handles,
                     participant,
                     publisher,
-                    handle.native_origin_interval,
+                    handle.webrtc_origin_interval,
                     None,
                 )?;
                 let ledger = handle
@@ -3455,7 +3468,7 @@ async fn execute_plan(
                     .context("actual source ledger unavailable")?;
                 let period = ledger.lock().unwrap().period;
                 let start = Instant::now();
-                let phase = super::native_origin::SourceWindow {
+                let phase = super::webrtc_origin::SourceWindow {
                     source: origin,
                     track: proof.track,
                     encodings: encodings
@@ -3466,7 +3479,7 @@ async fn execute_plan(
                     end: start
                         .checked_add(*duration)
                         .context("source interval overflow")?,
-                    timing: super::native_origin::SourceTiming {
+                    timing: super::webrtc_origin::SourceTiming {
                         period,
                         buffering_allowance: Duration::ZERO,
                         service: *service,
@@ -3477,7 +3490,7 @@ async fn execute_plan(
                     .video_rx
                     .lock()
                     .unwrap()
-                    .native_origin
+                    .webrtc_origin
                     .begin_source_window(phase.clone())?;
                 tokio::time::sleep(*duration).await;
                 loop {
@@ -3495,30 +3508,30 @@ async fn execute_plan(
                     "{description}: source or viewer lifetime changed during the source window"
                 );
                 let mut log = handle.shared.video_rx.lock().unwrap();
-                log.native_decoded
+                log.webrtc_decoded
                     .require_valid_receiver(generation, phase.track.receiver)?;
                 let proof = log
-                    .native_origin
+                    .webrtc_origin
                     .finish_source_window(&ledger.lock().unwrap(), Instant::now())
-                    .with_context(|| format!("{description}: supplied/native source window"))?;
-                tracing::info!(?proof, ?phase, deadline = ?phase.timing.deadline()?, "native source service verified");
+                    .with_context(|| format!("{description}: supplied/WebRTC source window"))?;
+                tracing::info!(?proof, ?phase, deadline = ?phase.timing.deadline()?, "WebRTC source service verified");
             }
             Step::CheckDirectDelivery { split } => {
                 super::media_claims::assert_direct_delivery(*split, 0);
             }
-            Step::BeginNativePlayback {
+            Step::BeginWebRtcPlayback {
                 description,
                 participant,
                 after_pause,
             } => {
                 let handle = get_handle(handles, participant, description)?;
-                handle.native_playback_started = true;
-                handle.native_origin_interval = Instant::now();
+                handle.webrtc_playback_started = true;
+                handle.webrtc_origin_interval = Instant::now();
                 let mut log = handle.shared.video_rx.lock().unwrap();
-                handle.native_video_baseline = if *after_pause {
-                    log.native_decoded.checkpoint_after_pause()
+                handle.webrtc_video_baseline = if *after_pause {
+                    log.webrtc_decoded.checkpoint_after_pause()
                 } else {
-                    log.native_decoded.checkpoint()
+                    log.webrtc_decoded.checkpoint()
                 };
             }
             Step::MeasureJoinToDecode {
@@ -3528,25 +3541,25 @@ async fn execute_plan(
             } => {
                 measure_join_to_decode(handles, description, viewers, *timeout).await?;
             }
-            Step::WaitForNativeVideo {
+            Step::WaitForWebRtcVideo {
                 description,
                 participant,
                 publisher,
                 min_resolution,
                 timeout,
             } => {
-                get_handle(handles, participant, description)?.native_origin_interval =
+                get_handle(handles, participant, description)?.webrtc_origin_interval =
                     Instant::now();
                 let mut pending = None;
                 tokio::time::timeout(*timeout, async {
                     loop {
-                        match native_source_proof(handles, participant, publisher, 2, *min_resolution)
+                        match webrtc_source_proof(handles, participant, publisher, 2, *min_resolution)
                             .and_then(|proof| {
                                 let handle = handles.get(participant).context("viewer unavailable")?;
                                 let log = handle.shared.video_rx.lock().unwrap();
                                 // First visible output is distinct from the subsequent
                                 // continuous-playback contract.
-                                log.native_decoded.require_recent(&proof.track, Instant::now())?;
+                                log.webrtc_decoded.require_recent(&proof.track, Instant::now())?;
                                 Ok(proof)
                             }) {
                             Ok(_) => match assert_convergence(handles, description).await {
@@ -3558,16 +3571,16 @@ async fn execute_plan(
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                     anyhow::Ok(())
-                }).await.with_context(|| format!("{description}: first native output did not arrive within {timeout:?}; last={pending:?}"))??;
+                }).await.with_context(|| format!("{description}: first WebRTC output did not arrive within {timeout:?}; last={pending:?}"))??;
             }
-            Step::CheckNativePlayback {
+            Step::CheckWebRtcPlayback {
                 description,
                 participant,
                 publisher,
                 expected,
                 fresh_receiver,
             } => {
-                let proof = native_source_proof(
+                let proof = webrtc_source_proof(
                     handles,
                     participant,
                     publisher,
@@ -3586,18 +3599,18 @@ async fn execute_plan(
                             report = %String::from_utf8_lossy(
                                 &stats.report_json[..stats.report_json.len().min(65_536)]
                             ),
-                            "native decoder statistics at source-proof failure"
+                            "WebRTC decoder statistics at source-proof failure"
                         );
                     }
                 })?;
                 let handle = get_handle(handles, participant, description)?;
                 anyhow::ensure!(
-                    handle.native_playback_started,
-                    "native playback window was not started"
+                    handle.webrtc_playback_started,
+                    "WebRTC playback window was not started"
                 );
                 if *fresh_receiver {
                     let previous = handle
-                        .native_playback_track
+                        .webrtc_playback_track
                         .as_ref()
                         .context("no previous source playback")?;
                     anyhow::ensure!(
@@ -3613,9 +3626,9 @@ async fn execute_plan(
                     .video_rx
                     .lock()
                     .unwrap()
-                    .native_decoded
+                    .webrtc_decoded
                     .require_playback(
-                        &handle.native_video_baseline,
+                        &handle.webrtc_video_baseline,
                         &proof.track,
                         *expected,
                         Instant::now(),
@@ -3628,21 +3641,21 @@ async fn execute_plan(
                                 generation = stats.generation,
                                 timestamp_us = stats.timestamp_us,
                                 report = %String::from_utf8_lossy(&stats.report_json),
-                                "native decoder statistics at playback failure"
+                                "WebRTC decoder statistics at playback failure"
                             );
                         }
                     })?;
-                handle.native_playback_track = Some(proof.track.clone());
-                tracing::info!(description, participant, publisher, ?expected, ?proof.track, "source-authenticated native playback verified");
+                handle.webrtc_playback_track = Some(proof.track.clone());
+                tracing::info!(description, participant, publisher, ?expected, ?proof.track, "source-authenticated WebRTC playback verified");
             }
-            Step::CheckNativeVideoDecodedFromInterval {
+            Step::CheckWebRtcVideoDecodedFromInterval {
                 description,
                 participant,
                 publisher,
                 min_frames,
                 min_resolution,
             } => {
-                let proof = native_source_proof(
+                let proof = webrtc_source_proof(
                     handles,
                     participant,
                     publisher,
@@ -3652,10 +3665,10 @@ async fn execute_plan(
                 .with_context(|| format!("{description}: {participant} <- {publisher}"))?;
                 tracing::info!(description, participant, publisher, ?proof.track,
                     ?proof.dimensions, native_frames = proof.frames,
-                    "authenticated admission-specific native I420 progress verified");
+                    "authenticated admission-specific WebRTC I420 progress verified");
             }
 
-            Step::CheckNativeSourceProgress {
+            Step::CheckWebRtcSourceProgress {
                 description,
                 participant,
                 publisher,
@@ -3667,13 +3680,13 @@ async fn execute_plan(
                     .get(participant)
                     .with_context(|| format!("{description}: participant unavailable"))?;
                 let log = handle.shared.video_rx.lock().unwrap();
-                log.native_decoded.require_callback_collector()?;
+                log.webrtc_decoded.require_callback_collector()?;
                 let proof = log
-                    .native_origin
+                    .webrtc_origin
                     .require_progress(
                         &source,
                         generation,
-                        handle.native_origin_interval,
+                        handle.webrtc_origin_interval,
                         *min_frames,
                         *min_resolution,
                     )
@@ -3681,8 +3694,8 @@ async fn execute_plan(
                         tracing::error!(
                             participant,
                             publisher,
-                            decoded = ?log.native_decoded,
-                            "native callback facts at source-progress failure"
+                            decoded = ?log.webrtc_decoded,
+                            "WebRTC callback facts at source-progress failure"
                         );
                         for owner in [participant, publisher] {
                             if let Some(peer) = handles.get(owner)
@@ -3697,13 +3710,13 @@ async fn execute_plan(
                                     report = %String::from_utf8_lossy(
                                         &stats.report_json[..stats.report_json.len().min(65_536)]
                                     ),
-                                    "native peer statistics at source-progress failure"
+                                    "WebRTC peer statistics at source-progress failure"
                                 );
                             }
                         }
                     })
                     .with_context(|| format!("{description}: {participant} <- {publisher}"))?;
-                log.native_decoded
+                log.webrtc_decoded
                     .require_valid_receiver(generation, proof.track.receiver)?;
                 tracing::info!(
                     description,
@@ -3712,7 +3725,7 @@ async fn execute_plan(
                     ?proof.track,
                     ?proof.min_dimensions,
                     native_frames = proof.frames,
-                    "phase-wide source-correlated native I420 progress verified"
+                    "phase-wide source-correlated WebRTC I420 progress verified"
                 );
             }
             Step::CheckSourceInputLoad {
@@ -3726,7 +3739,7 @@ async fn execute_plan(
                 let handle = handles
                     .get(participant)
                     .context("input load viewer unavailable")?;
-                let start = handle.native_origin_interval;
+                let start = handle.webrtc_origin_interval;
                 let end = Instant::now();
                 let elapsed = end.duration_since(start).as_secs_f64();
                 let load = |publisher, encoding, max_temporal| -> anyhow::Result<_> {
@@ -3856,25 +3869,25 @@ async fn execute_plan(
                                 generation = stats.generation,
                                 timestamp_us = stats.timestamp_us,
                                 report = %String::from_utf8_lossy(&stats.report_json),
-                                "native SDK statistics at video delivery failure"
+                                "WebRTC SDK statistics at video delivery failure"
                             ),
                             None => tracing::error!(
                                 participant = name,
-                                "native SDK statistics unavailable at video delivery failure"
+                                "WebRTC SDK statistics unavailable at video delivery failure"
                             ),
                         }
                     }
-                    tracing::error!(native_queue_drops = log.native_queue_drops, receivers = ?log.by_receiver, "native receiver timelines at video delivery failure");
+                    tracing::error!(webrtc_queue_drops = log.webrtc_queue_drops, receivers = ?log.by_receiver, "WebRTC receiver timelines at video delivery failure");
                 }
                 assert_video_quality(n, total, description, participant, quality, &log);
-                if !quality.native_temporal_indices.is_empty() {
+                if !quality.webrtc_temporal_indices.is_empty() {
                     let generation = native_generation
-                        .expect("native temporal witness requires a live graph")
+                        .expect("WebRTC temporal witness requires a live graph")
                         .get();
-                    log.require_native_temporal_indices(
+                    log.require_webrtc_temporal_indices(
                         generation,
                         quality.min_frames,
-                        quality.native_temporal_indices,
+                        quality.webrtc_temporal_indices,
                     )
                     .unwrap_or_else(|error| {
                         panic!("step {n}/{total} {kind}: {description} ({participant}): {error}")
@@ -3890,8 +3903,8 @@ async fn execute_plan(
                 tracing::info!("[step {n}/{total}: {kind}] \"{description}\" ({participant})");
                 let handle = get_handle(handles, participant, description)?;
                 assert!(
-                    !handle.video_rx().native_decoded_only(),
-                    "encoded independent-decoder oracle cannot qualify native playout; use CheckNativeDecodedVideo"
+                    !handle.video_rx().webrtc_decoded_only(),
+                    "encoded independent-decoder oracle cannot qualify WebRTC playout; use CheckWebRtcDecodedVideo"
                 );
                 let stats = handle.video_stats_since_interval();
                 assert!(
@@ -4072,8 +4085,7 @@ async fn execute_plan(
                             .any(|source| source.id == publication_id)
                             && observation.publications.get(&publication_id).is_some_and(
                                 |publication| {
-                                    publication.kind
-                                        == pulsebeam_agent_native::agent_core::MediaKind::Video
+                                    publication.kind == webrtc_peer::agent_core::MediaKind::Video
                                         && publication.track_id == label
                                 }
                             ),
@@ -4098,7 +4110,7 @@ async fn execute_plan(
                             .0,
                     )
                 };
-                // Native track IDs identify receiver bindings, not publications.
+                // WebRTC track IDs identify receiver bindings, not publications.
                 // This fixture has one v0 source; authenticate its actual coded
                 // bytes and decode under the current admission independently
                 // of the separately checked catalog/mapping.
@@ -4481,7 +4493,7 @@ async fn execute_plan(
                         .filter(|request| **request == target)
                         .count()
                         >= 2,
-                    "{description}: selected slot/RID must be requested and retried; native sibling requests cannot substitute: {:?}",
+                    "{description}: selected slot/RID must be requested and retried; WebRTC sibling requests cannot substitute: {:?}",
                     probe.requests
                 );
                 let source_id = source.participant_id().expect("admitted source");
@@ -4495,11 +4507,11 @@ async fn execute_plan(
                 );
                 let expected = probe
                     .target_resolution
-                    .expect("a native target request was observed");
+                    .expect("a WebRTC target request was observed");
                 assert_eq!(
                     (rendered.width, rendered.height),
                     (usize::from(expected.0), usize::from(expected.1)),
-                    "{description}: fresh decoding must be the actual selected encoding, not a native sibling"
+                    "{description}: fresh decoding must be the actual selected encoding, not a WebRTC sibling"
                 );
             }
 
@@ -4541,7 +4553,7 @@ async fn execute_plan(
                 );
             }
 
-            Step::CheckNativeAudioDecoded {
+            Step::CheckWebRtcAudioDecoded {
                 description,
                 participant,
                 min_samples,
@@ -4549,10 +4561,10 @@ async fn execute_plan(
                 max_silence,
             } => {
                 let handle = get_handle(handles, participant, description)?;
-                require_native_audio(handle, *min_samples, *min_receivers, *max_silence)?;
+                require_webrtc_audio(handle, *min_samples, *min_receivers, *max_silence)?;
             }
 
-            Step::WaitForNativeAudioRecovery {
+            Step::WaitForWebRtcAudioRecovery {
                 description,
                 participant,
                 min_samples,
@@ -4563,7 +4575,7 @@ async fn execute_plan(
                 let waiting = tokio::time::timeout(*timeout, async {
                     while handle
                         .audio_rx()
-                        .native_pcm
+                        .webrtc_pcm
                         .require(
                             generation,
                             *min_samples,
@@ -4577,12 +4589,12 @@ async fn execute_plan(
                     }
                 })
                 .await;
-                require_native_audio(handle, *min_samples, 1, Some(Duration::from_millis(300)))
-                    .with_context(|| format!("{description}: native PCM recovery proof"))?;
-                waiting.with_context(|| format!("{description}: native PCM recovery timed out"))?;
+                require_webrtc_audio(handle, *min_samples, 1, Some(Duration::from_millis(300)))
+                    .with_context(|| format!("{description}: WebRTC PCM recovery proof"))?;
+                waiting.with_context(|| format!("{description}: WebRTC PCM recovery timed out"))?;
             }
 
-            Step::CheckNativeAudioQuiet {
+            Step::CheckWebRtcAudioQuiet {
                 description,
                 participant,
                 min_blocks,
@@ -4606,38 +4618,38 @@ async fn execute_plan(
                     .audio_rx
                     .lock()
                     .unwrap()
-                    .native_pcm
+                    .webrtc_pcm
                     .begin_window();
                 let waiting = tokio::time::timeout(*timeout, async {
-                    while require_native_quiet_audio(handle, generation, &before, *min_blocks)
+                    while require_webrtc_quiet_audio(handle, generation, &before, *min_blocks)
                         .is_err()
                     {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                 })
                 .await;
-                require_native_quiet_audio(handle, generation, &before, *min_blocks).with_context(
+                require_webrtc_quiet_audio(handle, generation, &before, *min_blocks).with_context(
                     || format!("{description}: fresh quiet PCM and decode progress"),
                 )?;
                 waiting.with_context(|| format!("{description}: quiet PCM window timed out"))?;
             }
 
-            Step::CheckNativeAudioSilent {
+            Step::CheckWebRtcAudioSilent {
                 description,
                 participant,
             } => {
                 let handle = get_handle(handles, participant, description)?;
                 let generation = audio_generation(handle)?;
-                handle.audio_rx().native_pcm.require_silent(generation)?;
+                handle.audio_rx().webrtc_pcm.require_silent(generation)?;
                 let statistics = handle.shared.statistics.lock().unwrap();
                 let stats = statistics
                     .as_ref()
-                    .context("native silence requires actual native report")?;
+                    .context("WebRTC silence requires actual WebRTC report")?;
                 anyhow::ensure!(
                     stats.generation == generation,
-                    "native silence report belongs to an old generation"
+                    "WebRTC silence report belongs to an old generation"
                 );
-                super::native_audio::require_no_audio(&stats.report_json)?;
+                super::webrtc_audio::require_no_audio(&stats.report_json)?;
             }
 
             Step::CheckEncodedAudio {
@@ -4736,7 +4748,7 @@ async fn execute_plan(
                 let audio = handle.audio_rx();
                 anyhow::ensure!(
                     audio.encoded_observers > 0,
-                    "{description}: SSRC observations require encoded native metadata"
+                    "{description}: SSRC observations require encoded WebRTC metadata"
                 );
                 let streams: BTreeSet<_> = audio
                     .by_receiver
@@ -4754,7 +4766,7 @@ async fn execute_plan(
                     !want.is_empty()
                         && receivers.len() == want.len()
                         && streams.len() == want.len(),
-                    "{description}: expected {} distinct native receivers and SSRC streams, got receivers={receivers:?}, SSRCs={streams:?}",
+                    "{description}: expected {} distinct WebRTC receivers and SSRC streams, got receivers={receivers:?}, SSRCs={streams:?}",
                     want.len()
                 );
                 for (receiver, observed) in audio
@@ -4766,7 +4778,7 @@ async fn execute_plan(
                         ?receiver,
                         observed.packets,
                         observed.max_seq_gap,
-                        "actual native encoded sequence observations; holes are not an audio-loss or playout verdict"
+                        "actual WebRTC encoded sequence observations; holes are not an audio-loss or playout verdict"
                     );
                 }
             }
@@ -5275,14 +5287,14 @@ fn assert_room_state_consistent(handles: &PlanHandles, after: &str) {
 // Includes ICE-Lite idle detection and control/worker retirement.
 const CRASH_RETIREMENT_BUDGET: Duration = Duration::from_secs(20);
 
-fn require_native_audio(
+fn require_webrtc_audio(
     handle: &ParticipantHandle,
     min_samples: u64,
     min_receivers: usize,
     max_silence: Option<Duration>,
 ) -> anyhow::Result<()> {
     let generation = audio_generation(handle)?;
-    let tracks = handle.audio_rx().native_pcm.require(
+    let tracks = handle.audio_rx().webrtc_pcm.require(
         generation,
         min_samples,
         min_receivers,
@@ -5292,23 +5304,23 @@ fn require_native_audio(
     let statistics = handle.shared.statistics.lock().unwrap();
     let stats = statistics
         .as_ref()
-        .context("native audio statistics unavailable")?;
+        .context("WebRTC audio statistics unavailable")?;
     anyhow::ensure!(
         stats.generation == generation,
-        "native audio statistics belong to an old generation"
+        "WebRTC audio statistics belong to an old generation"
     );
     for track in tracks {
-        super::native_audio::require_decoder_report(&stats.report_json, &track.mid)?;
+        super::webrtc_audio::require_decoder_report(&stats.report_json, &track.mid)?;
         tracing::info!(
             ?track,
             min_samples,
-            "native PCM decode verified without per-block publication or decoder-error claims"
+            "WebRTC PCM decode verified without per-block publication or decoder-error claims"
         );
     }
     Ok(())
 }
 
-fn require_native_quiet_audio(
+fn require_webrtc_quiet_audio(
     handle: &ParticipantHandle,
     generation: u64,
     before: &[u8],
@@ -5321,7 +5333,7 @@ fn require_native_quiet_audio(
     let tracks =
         handle
             .audio_rx()
-            .native_pcm
+            .webrtc_pcm
             .require_quiet(generation, min_blocks, 1, Instant::now())?;
     let statistics = handle.shared.statistics.lock().unwrap();
     let stats = statistics
@@ -5332,11 +5344,11 @@ fn require_native_quiet_audio(
         "quiet audio statistics belong to an old generation"
     );
     for track in tracks {
-        super::native_audio::require_decoder_progress(before, &stats.report_json, &track.mid)?;
+        super::webrtc_audio::require_decoder_progress(before, &stats.report_json, &track.mid)?;
         tracing::info!(
             ?track,
             min_blocks,
-            "fresh quiet PCM with non-concealed native decode progress, without per-block publication attribution"
+            "fresh quiet PCM with non-concealed WebRTC decode progress, without per-block publication attribution"
         );
     }
     Ok(())
@@ -5350,8 +5362,8 @@ fn audio_generation(handle: &ParticipantHandle) -> anyhow::Result<u64> {
         .unwrap()
         .as_ref()
         .and_then(|observation| observation.snapshot.generation)
-        .map(pulsebeam_agent_native::agent_core::Generation::get)
-        .context("audio oracle requires a live native generation")
+        .map(webrtc_peer::agent_core::Generation::get)
+        .context("audio oracle requires a live WebRTC generation")
 }
 
 fn audio_expected(handles: &PlanHandles, expected: &[&str]) -> anyhow::Result<BTreeSet<String>> {
@@ -5453,8 +5465,8 @@ fn assert_video_quality(
 ) {
     let kind = "CheckVideoQuality";
     assert!(
-        !log.native_decoded_only(),
-        "encoded independent-decoder oracle cannot qualify native playout; use CheckNativeDecodedVideo"
+        !log.webrtc_decoded_only(),
+        "encoded independent-decoder oracle cannot qualify WebRTC playout; use CheckWebRtcDecodedVideo"
     );
     assert!(
         log.frames >= quality.min_frames,
@@ -5551,7 +5563,7 @@ fn assert_video_quality(
 // ── LocalNodeSim ────────────────────────────────────────────────────────────
 
 /// Receiver decoding or imposed-link queue/drop measurements.
-/// Source identity, native I420 and presentation require their own proof.
+/// Source identity, WebRTC I420 and presentation require their own proof.
 #[derive(Clone, Copy, Debug)]
 pub enum Property {
     /// Video frames decoded during the last run after a complete, parameterized keyframe.
@@ -5696,7 +5708,7 @@ pub struct LinkReport {
     pub capacity_bps: Option<u64>,
     pub capacity_fixed: bool,
     pub window: Duration,
-    /// Actual native interval bytes, unavailable without two fresh reports in
+    /// Actual WebRTC interval bytes, unavailable without two fresh reports in
     /// the same generation. Diagnostics do not invent an initial zero sample.
     pub received_bytes: Option<u64>,
     pub decoded_video: BTreeMap<&'static str, u64>,
@@ -6385,7 +6397,7 @@ impl LocalNodeSim {
 
     fn run_inner(self, plan: Vec<Step>) -> HashMap<&'static str, LinkReport> {
         // Seed each plan on the thread driving all its hosts.
-        let _transport_capture = pulsebeam_agent_native::capture_native_transport();
+        let _transport_capture = webrtc_peer::capture_webrtc_transport();
         crate::sim_rand::set_thread_rng(self.rng_seed);
         fastrand::seed(self.rng_seed);
         // Loss, reordering and duplication come from the shaper's own stream, not
@@ -6596,12 +6608,12 @@ impl LocalNodeSim {
                         interval_video_baseline: VideoReceiveStats::default(),
                         interval_decoded_video_baseline: BTreeMap::new(),
                         interval_decoded_size_baseline: BTreeMap::new(),
-                        native_video_baseline: Default::default(),
-                        native_playback_track: None,
-                        native_playback_started: false,
-                        native_origin_interval: Instant::now(),
-                        native_video_stats_timestamp: None,
-                        native_video_decoder_frames: None,
+                        webrtc_video_baseline: Default::default(),
+                        webrtc_playback_track: None,
+                        webrtc_playback_started: false,
+                        webrtc_origin_interval: Instant::now(),
+                        webrtc_video_stats_timestamp: None,
+                        webrtc_video_decoder_frames: None,
                         publishes_video: matches!(participant.role, Role::Publisher)
                             || participant.subscribes && !participant.rids.is_empty(),
                         publishes_audio: participant.audio_level_dbov.is_some(),
@@ -6714,7 +6726,7 @@ impl LocalNodeSim {
                     }
                 }
             }
-            if super::native::step(&mut sim).expect("simulation failed") {
+            if super::webrtc::step(&mut sim).expect("simulation failed") {
                 break;
             }
         }

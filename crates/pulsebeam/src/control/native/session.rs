@@ -1,4 +1,4 @@
-use pulsebeam_proto::native_lite::ResourceCarrier;
+use pulsebeam_proto::native::ResourceCarrier;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::Bound::{Excluded, Unbounded};

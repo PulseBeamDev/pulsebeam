@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use super::decoder::{H264ReferenceDecoder, PixelSample};
-use pulsebeam_agent_native::{EncodingLimits, H264Frame, InputFrame, ProducerInput, StreamUpdate};
+use webrtc_peer::{EncodingLimits, H264Frame, InputFrame, ProducerInput, StreamUpdate};
 
-use pulsebeam_rtc_simulation::NativeH264AccessUnit;
+use pulsebeam_rtc_simulation::WebRtcH264AccessUnit;
 
 /// Application fixture declaration, not an RTP-engine encoding object.
 #[derive(Clone, Debug)]
@@ -19,30 +19,30 @@ impl FixtureEncoding {
     }
 }
 
-pub struct NativeVideoFixture {
+pub struct WebRtcVideoFixture {
     temporal_layers: u8,
-    encodings: BTreeMap<String, Vec<NativeH264AccessUnit>>,
+    encodings: BTreeMap<String, Vec<WebRtcH264AccessUnit>>,
 }
 
-impl std::fmt::Debug for NativeVideoFixture {
+impl std::fmt::Debug for WebRtcVideoFixture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NativeVideoFixture")
+        f.debug_struct("WebRtcVideoFixture")
             .field("temporal_layers", &self.temporal_layers)
             .field("rids", &self.encodings.keys())
             .finish_non_exhaustive()
     }
 }
 
-impl NativeVideoFixture {
+impl WebRtcVideoFixture {
     /// Build application-owned input once, before any scenario is driven.
     pub fn stock_temporal(
-        encodings: &[(&str, pulsebeam_rtc_simulation::NativeH264FixtureEncoding)],
+        encodings: &[(&str, pulsebeam_rtc_simulation::WebRtcH264FixtureEncoding)],
         temporal_layers: u8,
         frames: u32,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             !encodings.is_empty() && encodings.len() <= 3,
-            "native fixture needs one to three explicitly named encodings"
+            "WebRTC fixture needs one to three explicitly named encodings"
         );
         let world = pulsebeam_rtc_simulation::SimulationWorld::acquire();
         let mut supplied = BTreeMap::new();
@@ -81,24 +81,24 @@ impl NativeVideoFixture {
             declared.len() == rids.len()
                 && declared.len() == self.encodings.len()
                 && declared.iter().all(|rid| self.encodings.contains_key(*rid)),
-            "provided native corpora must match every declared RID"
+            "provided WebRTC corpora must match every declared RID"
         );
         Ok(())
     }
 
-    pub fn encoding(&self, rid: &str) -> Option<&[NativeH264AccessUnit]> {
+    pub fn encoding(&self, rid: &str) -> Option<&[WebRtcH264AccessUnit]> {
         self.encodings.get(rid).map(Vec::as_slice)
     }
 }
 
-pub fn native_temporal_fixture(rids: &[&str]) -> Arc<NativeVideoFixture> {
-    use pulsebeam_rtc_simulation::NativeH264FixtureEncoding;
+pub fn webrtc_temporal_fixture(rids: &[&str]) -> Arc<WebRtcVideoFixture> {
+    use pulsebeam_rtc_simulation::WebRtcH264FixtureEncoding;
     Arc::new(
-        NativeVideoFixture::stock_temporal(
+        WebRtcVideoFixture::stock_temporal(
             &[
                 (
                     "q",
-                    NativeH264FixtureEncoding {
+                    WebRtcH264FixtureEncoding {
                         width: 320,
                         height: 180,
                         bitrate_kbps: 200,
@@ -106,7 +106,7 @@ pub fn native_temporal_fixture(rids: &[&str]) -> Arc<NativeVideoFixture> {
                 ),
                 (
                     "h",
-                    NativeH264FixtureEncoding {
+                    WebRtcH264FixtureEncoding {
                         width: 640,
                         height: 360,
                         bitrate_kbps: 500,
@@ -114,7 +114,7 @@ pub fn native_temporal_fixture(rids: &[&str]) -> Arc<NativeVideoFixture> {
                 ),
                 (
                     "f",
-                    NativeH264FixtureEncoding {
+                    WebRtcH264FixtureEncoding {
                         width: 1280,
                         height: 720,
                         bitrate_kbps: 1_000,
@@ -207,7 +207,7 @@ pub struct KeyframeRecoveryProbe {
 }
 
 pub fn video_frames(data: &[u8]) -> Arc<[Arc<[u8]>]> {
-    pulsebeam_agent_native::media::H264FrameSlicer::new(data)
+    webrtc_peer::media::H264FrameSlicer::new(data)
         .map(Arc::from)
         .collect()
 }
@@ -303,11 +303,11 @@ impl VideoSource {
             .collect();
         Self::new(frames, first_idr, fps)
     }
-    pub fn from_native(frames: &[NativeH264AccessUnit], fps: u32) -> Self {
+    pub fn from_webrtc(frames: &[WebRtcH264AccessUnit], fps: u32) -> Self {
         let first_idr = frames
             .iter()
             .position(|frame| frame.keyframe)
-            .expect("native keyframe");
+            .expect("WebRTC keyframe");
         let frames = frames
             .iter()
             .map(|frame| H264Frame {
@@ -337,7 +337,7 @@ impl VideoSource {
             recovery_probe: Arc::default(),
         }
     }
-    /// Restart the fixture at its genuine IDR for a fresh native source handle.
+    /// Restart the fixture at its genuine IDR for a fresh WebRTC source handle.
     /// Fixture bytes, application picture selection and probes survive rearm.
     pub fn fresh(&self) -> Self {
         Self {
@@ -433,7 +433,7 @@ impl VideoSource {
         frame.timestamp_us = timestamp_us;
         tracing::trace!(target: "pulsebeam_fixture_video", corpus_index = self.index, timestamp_us, width = frame.width, height = frame.height, keyframe = frame.keyframe, "fixture capture");
         if frame.keyframe {
-            tracing::debug!(timestamp_us, width = frame.width, height = frame.height, temporal_index = ?frame.temporal_index, bytes = frame.payload.len(), "submitting fixture H264 keyframe to native source");
+            tracing::debug!(timestamp_us, width = frame.width, height = frame.height, temporal_index = ?frame.temporal_index, bytes = frame.payload.len(), "submitting fixture H264 keyframe to WebRTC source");
         }
         if self.opaque {
             frame.payload = opaque_frame(&frame.payload);
@@ -475,13 +475,13 @@ impl VideoSource {
         frame
     }
     /// One caller capture batch, with actual encoding-specific elementary
-    /// streams. Never submit independent per-RID frames to a native sender.
+    /// streams. Never submit independent per-RID frames to a WebRTC sender.
     pub async fn run_batch(mut sources: Vec<(Option<String>, Self)>, media: ProducerInput) {
         assert!(!sources.is_empty());
         let fps = sources[0].1.fps;
         assert!(sources.iter().all(|(_, source)| source.fps == fps));
-        let capture_origin = media.capture_time_us().await.expect("native capture clock");
-        let capture_clock = super::native::callback_clock().expect("fixture capture clock anchor");
+        let capture_origin = media.capture_time_us().await.expect("WebRTC capture clock");
+        let capture_clock = super::webrtc::callback_clock().expect("fixture capture clock anchor");
         let feedback = media.feedback();
         let mut last_keyframes = vec![true; sources.len()];
         let mut repeat_keyframe = vec![false; sources.len()];
@@ -500,7 +500,7 @@ impl VideoSource {
                 match update {
                     StreamUpdate::Value(feedback) => {
                         require_encoder_feedback(&feedback, &last_keyframes)
-                            .expect("unrecoverable native encoder rejection");
+                            .expect("unrecoverable WebRTC encoder rejection");
                         let indexed = feedback
                             .encoding_keyframes_requested
                             .iter()
@@ -561,7 +561,7 @@ impl VideoSource {
             media
                 .submit(input)
                 .await
-                .expect("native fixture submission");
+                .expect("WebRTC fixture submission");
             for (encoding, source) in &sources {
                 source.admit(sequence, encoding.as_deref().unwrap_or(""));
             }
@@ -570,12 +570,12 @@ impl VideoSource {
     }
 }
 
-// Native keyframe feedback is observed only after an encode attempt. An
+// WebRTC keyframe feedback is observed only after an encode attempt. An
 // already-submitted delta can be rejected for that request. Recover precisely
 // that case by honoring the request with genuine fixture IDR bytes; all other
 // errors remain fatal and no rejected frame is counted as output.
 fn require_encoder_feedback(
-    feedback: &pulsebeam_agent_native::ProducerFeedback,
+    feedback: &webrtc_peer::ProducerFeedback,
     last_keyframes: &[bool],
 ) -> anyhow::Result<()> {
     let Some(error) = &feedback.encoder_error else {
@@ -595,12 +595,12 @@ fn require_encoder_feedback(
         feedback.keyframe_requested && last_keyframes.contains(&false)
     };
     anyhow::ensure!(
-        *error == pulsebeam_agent_native::VideoEncoderError::InvalidFrame && requested_delta,
-        "native encoder rejection: {error:?}; feedback={feedback:?}; last_keyframes={last_keyframes:?}"
+        *error == webrtc_peer::VideoEncoderError::InvalidFrame && requested_delta,
+        "WebRTC encoder rejection: {error:?}; feedback={feedback:?}; last_keyframes={last_keyframes:?}"
     );
     tracing::debug!(
         ?error,
-        "native rejected an already-submitted delta for a keyframe request"
+        "WebRTC rejected an already-submitted delta for a keyframe request"
     );
     Ok(())
 }
@@ -667,13 +667,13 @@ impl VbrSource {
         } as f64;
         self.target_bps += (goal - self.target_bps) * self.profile.target_step;
         u32::try_from(saturating_u64(self.target_bps.round()))
-            .expect("fixture bitrate must fit native limit")
+            .expect("fixture bitrate must fit WebRTC limit")
     }
     pub async fn run(mut self, media: ProducerInput) {
         let mut last_keyframe = true;
         let mut sequence = 0u64;
-        let capture_origin = media.capture_time_us().await.expect("native capture clock");
-        let capture_clock = super::native::callback_clock().expect("fixture capture clock anchor");
+        let capture_origin = media.capture_time_us().await.expect("WebRTC capture clock");
+        let capture_clock = super::webrtc::callback_clock().expect("fixture capture clock anchor");
         let feedback = media.feedback();
         let started = tokio::time::Instant::now();
         let loop_duration = self
@@ -697,7 +697,7 @@ impl VbrSource {
                     match update {
                         StreamUpdate::Value(feedback) => {
                             require_encoder_feedback(&feedback, &[last_keyframe])
-                                .expect("unrecoverable native VBR encoder rejection");
+                                .expect("unrecoverable WebRTC VBR encoder rejection");
                             refresh |= feedback.keyframe_requested
                                 || feedback.encoding_keyframes_requested.first() == Some(&true);
                         }
@@ -725,7 +725,7 @@ impl VbrSource {
                     max_framerate: None,
                 }])
                 .await
-                .expect("native VBR limits");
+                .expect("WebRTC VBR limits");
             let timestamp = capture_origin
                 .checked_add(i64::try_from(elapsed.as_micros()).unwrap())
                 .expect("capture timestamp range");
@@ -741,7 +741,7 @@ impl VbrSource {
             media
                 .submit(InputFrame::H264 { frame })
                 .await
-                .expect("native VBR frame");
+                .expect("WebRTC VBR frame");
             self.source.admit(sequence, "");
             sequence = sequence.checked_add(1).expect("fixture capture sequence");
             if self.source.index == self.source.first_idr {
@@ -799,13 +799,13 @@ fn has_nal(frame: &[u8], wanted: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pulsebeam_agent_native::{ProducerFeedback, VideoEncoderError};
+    use webrtc_peer::{ProducerFeedback, VideoEncoderError};
 
     #[test]
-    fn provided_native_rids_must_cover_the_declaration_exactly_once() {
+    fn provided_webrtc_rids_must_cover_the_declaration_exactly_once() {
         // Declaration arithmetic only; real codec bytes are qualified in RTC
-        // owner tests and the existing clean native conference.
-        let fixture = NativeVideoFixture {
+        // owner tests and the existing clean WebRTC conference.
+        let fixture = WebRtcVideoFixture {
             temporal_layers: 3,
             encodings: BTreeMap::from([("q".into(), Vec::new()), ("h".into(), Vec::new())]),
         };
@@ -937,7 +937,7 @@ mod tests {
     }
 
     #[test]
-    fn loss_probe_discards_only_the_first_requested_target_not_native_sibling_requests() {
+    fn loss_probe_discards_only_the_first_requested_target_not_webrtc_sibling_requests() {
         // State-only values, never submitted as RTC media.
         let frame = H264Frame {
             payload: Vec::new(),
@@ -960,7 +960,7 @@ mod tests {
         source.request(&slot, &Some("h".into()));
         assert_eq!(
             source.index, 0,
-            "native sibling responses are not discarded"
+            "WebRTC sibling responses are not discarded"
         );
         assert_eq!(probe.lock().unwrap().discarded_responses, 0);
         source.index = 1;
@@ -975,7 +975,7 @@ mod tests {
         assert_eq!(
             probe.requests.len(),
             3,
-            "all native requests remain visible"
+            "all WebRTC requests remain visible"
         );
     }
 

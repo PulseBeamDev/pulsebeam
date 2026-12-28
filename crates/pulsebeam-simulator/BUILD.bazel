@@ -12,13 +12,13 @@ filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "uniffi.tom
 cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Cargo.toml")
 extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Cargo.toml")
 
-ROUTED_RECOVERY_CASE = "tests::native_runtime::provisioned::regional::recovery::routed_media_recovery"
-REGIONAL_PROGRAM = "src/tests/native_runtime/provisioned/regional/replay-v1.json"
-REGIONAL_DISCOVERY_CASE = "tests::native_runtime::provisioned::regional::regional_wan_does_not_route_foreign_project_demand_for_the_same_names"
-REGIONAL_SCALE_CASE = "tests::native_runtime::provisioned::regional::scale::sparse_regional_rooms_isolate_catalog_and_delivery_under_churn"
-REGIONAL_PROTECTED_CASE_PREFIX = "tests::native_runtime::provisioned::regional::regional_h264_protected_"
-REGIONAL_SIBLING_CASE = "tests::native_runtime::provisioned::regional::sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source"
-REGIONAL_WEIGHTED_CASE = "tests::native_runtime::provisioned::regional::regional_weighted_routes_aggregate_child_demand"
+ROUTED_RECOVERY_CASE = "tests::webrtc_runtime::provisioned::regional::recovery::routed_media_recovery"
+REGIONAL_PROGRAM = "src/tests/webrtc_runtime/provisioned/regional/replay-v1.json"
+REGIONAL_DISCOVERY_CASE = "tests::webrtc_runtime::provisioned::regional::regional_wan_does_not_route_foreign_project_demand_for_the_same_names"
+REGIONAL_SCALE_CASE = "tests::webrtc_runtime::provisioned::regional::scale::sparse_regional_rooms_isolate_catalog_and_delivery_under_churn"
+REGIONAL_PROTECTED_CASE_PREFIX = "tests::webrtc_runtime::provisioned::regional::regional_h264_protected_"
+REGIONAL_SIBLING_CASE = "tests::webrtc_runtime::provisioned::regional::sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source"
+REGIONAL_WEIGHTED_CASE = "tests::webrtc_runtime::provisioned::regional::regional_weighted_routes_aggregate_child_demand"
 
 MEDIA_TEST_BINARIES = {"control": "test_binary"} | {variant: "test_binary_" + variant for variant in VARIANTS}
 
@@ -51,10 +51,10 @@ MEDIA_TEST_BINARIES = {"control": "test_binary"} | {variant: "test_binary_" + va
         "//crates/pulsebeam-rtc/simulation:pulsebeam-rtc-simulation",
         "//server/rust:pulsebeam-server",
         "//agents/pulsebeam-agent-core",
-        "//agents/pulsebeam-agent-lite:pulsebeam-agent-lite-sim",
-        "//agents/pulsebeam-agent-lite:packet_client-sim",
-        "//crates/pulsebeam:lite_fixture-sim",
         "//agents/pulsebeam-agent-native:pulsebeam-agent-native-sim",
+        "//agents/pulsebeam-agent-native:packet_client-sim",
+        "//crates/pulsebeam:native_fixture-sim",
+        "//crates/pulsebeam-rtc/simulation:webrtc_peer",
         "//crates/pulsebeam-udp:pulsebeam-udp-sim",
     ],
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
@@ -95,18 +95,18 @@ REPLAY_ARGS = ["$(rootpath :sim_binary)"] + INCIDENT_ARGS
 REPLAY_DATA = [":sim_binary"] + INCIDENT_DATA
 
 ENDPOINT_MEDIA_CASES = {
-    "taking_turns": "tests::audio::taking_turns_keeps_native_audio_receivers_source_bound_test",
+    "taking_turns": "tests::audio::taking_turns_keeps_webrtc_audio_receivers_source_bound_test",
     "quiet_named": "tests::audio::automatic_audio_keeps_quiet_named_sources_test",
-    "dtx": "tests::audio::native_pcm_recovers_after_encoder_dtx_test",
+    "dtx": "tests::audio::webrtc_pcm_recovers_after_encoder_dtx_test",
     "selected_decode": "tests::video::each_viewer_must_report_decoded_selected_source_independently_test",
     "media_scopes": "tests::video::audio_and_video_selections_keep_independent_source_scopes_test",
-    "temporal_switch": "tests::video::selected_fabric_temporal_dd_reaches_local_native_decoder",
+    "temporal_switch": "tests::video::selected_fabric_temporal_dd_reaches_local_webrtc_decoder",
     "pli_loss": "tests::video::stable_receiver_decodes_after_the_first_pli_response_is_lost_test",
     "late_join": "tests::video::a_pli_starts_late_subscription_without_natural_keyframe_repeats_test",
-    "opus_lifetime": "tests::native_state::native_opus_resource_lifetime",
-    "opus_lifetime_same_worker": "tests::native_state::native_opus_resource_lifetime_same_worker",
-    "byte_lifetime_cross_worker": "tests::native_state::bytes::byte_record_lifetimes_cross_worker",
-    "byte_lifetime_same_worker": "tests::native_state::bytes::byte_record_lifetimes_same_worker",
+    "opus_lifetime": "tests::webrtc_state::webrtc_opus_resource_lifetime",
+    "opus_lifetime_same_worker": "tests::webrtc_state::webrtc_opus_resource_lifetime_same_worker",
+    "byte_lifetime_cross_worker": "tests::webrtc_state::bytes::byte_record_lifetimes_cross_worker",
+    "byte_lifetime_same_worker": "tests::webrtc_state::bytes::byte_record_lifetimes_same_worker",
 }
 
 [py_test(
@@ -123,9 +123,9 @@ test_suite(
     tests = [":endpoint_media_" + name for name in ENDPOINT_MEDIA_CASES],
 )
 PUBLIC_RTC_CASES = {
-    "same_worker": "tests::native_state::sdp::public_rtc_same_worker",
-    "cross_worker": "tests::native_state::sdp::public_rtc_cross_worker",
-    "regional": "tests::native_runtime::provisioned::public_rtc::public_rtc_regional",
+    "same_worker": "tests::webrtc_state::sdp::public_rtc_same_worker",
+    "cross_worker": "tests::webrtc_state::sdp::public_rtc_cross_worker",
+    "regional": "tests::webrtc_runtime::provisioned::public_rtc::public_rtc_regional",
 }
 
 [py_test(
@@ -146,12 +146,12 @@ WORKSPACE_STATUS = "//tools:simulation-status.sh"
 WORKSPACE_STATUS_ARGS = ["--workspace-status", "$(rootpath %s)" % WORKSPACE_STATUS]
 
 REGIONAL_TOPIC_CASES = {
-    "regional_latest": "tests::native_runtime::provisioned::fabric_wan_diamond_converges",
-    "regional_reliable": "tests::native_runtime::provisioned::provisioned_wan_ordered_repair_stops_at_relay_cache_miss",
-    "regional_unreliable": "tests::native_runtime::provisioned::provisioned_wan_delivers_lossy_sdk_fragments",
+    "regional_latest": "tests::webrtc_runtime::provisioned::fabric_wan_diamond_converges",
+    "regional_reliable": "tests::webrtc_runtime::provisioned::provisioned_wan_ordered_repair_stops_at_relay_cache_miss",
+    "regional_unreliable": "tests::webrtc_runtime::provisioned::provisioned_wan_delivers_lossy_webrtc_fragments",
 }
 
-MIXED_TOPIC_CASE = "tests::lite::topics::mixed_topic_lifetimes"
+MIXED_TOPIC_CASE = "tests::native::topics::mixed_topic_lifetimes"
 
 rust_test(
     name = "tcp_binary",
@@ -189,7 +189,7 @@ py_test(
     main = "//tools:run-simulations.py",
     args = [
         "$(rootpath :sim_binary)", "--jobs", str(SIMULATION_JOBS),
-        "--exclude-prefix", "tests::native_runtime::provisioned::regional::replay::",
+        "--exclude-prefix", "tests::webrtc_runtime::provisioned::regional::replay::",
         "--exclude-prefix", REGIONAL_DISCOVERY_CASE,
         "--exclude-prefix", REGIONAL_PROTECTED_CASE_PREFIX,
         "--exclude-prefix", REGIONAL_SCALE_CASE,
@@ -229,7 +229,7 @@ py_test(
     main = "//tools:run-simulations.py",
     args = [
         "$(rootpath :sim_binary)", "--exact", "--seed", "1",
-        "--filter", "tests::native_runtime::provisioned::provisioned_wan_warm_video_switches_only_on_owner_selection",
+        "--filter", "tests::webrtc_runtime::provisioned::provisioned_wan_warm_video_switches_only_on_owner_selection",
     ] + INCIDENT_ARGS,
     data = [":sim_binary"] + INCIDENT_DATA,
     size = "small",
@@ -273,7 +273,7 @@ py_test(
     main = "//tools:run-simulations.py",
     args = [
         "$(rootpath :sim_binary)", "--exact", "--seed", "1",
-        "--filter", "tests::video::whole_source_fabric_h264_reaches_native_decoder",
+        "--filter", "tests::video::whole_source_fabric_h264_reaches_webrtc_decoder",
     ] + INCIDENT_ARGS,
     data = [":sim_binary"] + INCIDENT_DATA,
     size = "small",
@@ -304,7 +304,7 @@ py_test(
         "$(rootpath :sim_binary)",
         "--exact",
         "--seed", "1",
-        "--filter", "tests::native_runtime::provisioned::provisioned_wan_shared_hop_keeps_opus_and_av1_base_playing",
+        "--filter", "tests::webrtc_runtime::provisioned::provisioned_wan_shared_hop_keeps_opus_and_av1_base_playing",
     ] + INCIDENT_ARGS,
     data = [":sim_binary"] + INCIDENT_DATA,
     size = "small",
@@ -360,7 +360,7 @@ py_test(
     main = "//tools:run-simulations.py",
     args = [
         "$(rootpath :sim_binary)",
-        "--filter", "tests::native_runtime::provisioned::local_reliable_topic_replacement_and_late_join",
+        "--filter", "tests::webrtc_runtime::provisioned::local_reliable_topic_replacement_and_late_join",
         "--exact",
     ] + INCIDENT_ARGS,
     data = [":sim_binary"] + INCIDENT_DATA,
@@ -420,7 +420,7 @@ py_test(
     main = "//tools:run-simulations.py",
     args = [
         "$(rootpath :sim_binary)",
-        "--filter", "tests::native_runtime::provisioned::regional::authorization::protected_viewer_loses_media_after_subscribe_authority_cutoff",
+        "--filter", "tests::webrtc_runtime::provisioned::regional::authorization::protected_viewer_loses_media_after_subscribe_authority_cutoff",
         "--exact",
     ] + INCIDENT_ARGS,
     data = [":sim_binary"] + INCIDENT_DATA,
@@ -614,8 +614,12 @@ test_suite(
 test_suite(name = "provenance_contract", tests = ["//tools:simulation_provenance_contract"])
 test_suite(
     name = "fast",
+    tests = [":tcp_transport", ":media_qualification", ":membership_fast", ":provenance_contract"],
+)
+test_suite(
+    name = "interop",
     tests = [
-        ":admission_refinement", ":endpoint_media_contract", ":media_fast", ":tcp_transport", ":media_qualification", ":membership_fast", ":provenance_contract",
+        ":admission_refinement", ":endpoint_media_contract", ":media_fast",
         ":mixed_topics", ":public_rtc_contract", ":regional_contract_histories", ":regional_room_scale",
     ],
 )

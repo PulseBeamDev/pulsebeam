@@ -81,13 +81,6 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
             .build()
             .is_err()
     );
-    #[cfg(feature = "native")]
-    assert!(
-        Session::with_runtime(runtime(), Default::default())
-            .native_audio(AudioDeviceLayer::PlatformDefault)
-            .build()
-            .is_err()
-    );
     assert!(Session::new(Default::default()).is_err());
     let mut session = managed(&world, &endpoint);
     let peer = session.create_peer(PeerConfiguration::default()).unwrap();

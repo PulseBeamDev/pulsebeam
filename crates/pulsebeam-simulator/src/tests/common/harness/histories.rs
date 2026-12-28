@@ -14,11 +14,11 @@ struct Bound {
     crashed: bool,
 }
 
-struct HeldNativeMedia {
+struct HeldWebRtcMedia {
     participant_id: String,
     admission: pulsebeam_core::identity::ConnectionId,
     held_at_us: i64,
-    baseline: NativeTrafficStatistics,
+    baseline: WebRtcTrafficStatistics,
 }
 
 struct Transition {
@@ -580,7 +580,7 @@ async fn execute_inner(
         .await?;
     recover(&mut state, handles, false).await?;
     let mut continuing_before = decoded(handles, "continuing", &anchor);
-    let mut held_media = BTreeMap::<u8, HeldNativeMedia>::new();
+    let mut held_media = BTreeMap::<u8, HeldWebRtcMedia>::new();
     let mut data_lanes = BTreeMap::<Delivery, DataLane>::new();
     for (index, op) in history.ops.iter().enumerate() {
         witness.phase = format!("operation:{op:?}");
@@ -610,7 +610,7 @@ async fn execute_inner(
                             && before
                                 .snapshot
                                 .generation
-                                .map(pulsebeam_agent_native::agent_core::Generation::get)
+                                .map(webrtc_peer::agent_core::Generation::get)
                                 == Some(held.baseline.generation),
                         "held media source changed admission or native generation before retirement"
                     );
@@ -715,7 +715,7 @@ async fn execute_inner(
             }
             Op::Hold(i) => {
                 let who = fault_target(*i);
-                let held_at_us = super::super::native::now_us()?;
+                let held_at_us = super::super::webrtc::now_us()?;
                 state.holds.insert(*i, Instant::now());
                 pulsebeam_sim_net::set_pair(
                     ips[who],
@@ -751,7 +751,7 @@ async fn execute_inner(
                     .context("no fresh native video sender report after hold")??;
                     held_media.insert(
                         *i,
-                        HeldNativeMedia {
+                        HeldWebRtcMedia {
                             participant_id,
                             admission,
                             held_at_us,

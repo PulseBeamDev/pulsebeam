@@ -29,7 +29,6 @@ def cli_artifacts():
         srcs = [
             "//crates/pulsebeam-cli:LICENSE",
             "//crates/pulsebeam-cli:README.md",
-            "//crates/pulsebeam-libwebrtc-sys:webrtc_notices",
         ],
         attributes = pkg_attributes(mode = "0644"),
         target_compatible_with = LINUX,

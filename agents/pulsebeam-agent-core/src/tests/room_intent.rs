@@ -13,7 +13,7 @@ fn begin_join(agent: &mut Agent, room: &str) -> (Generation, OperationId) {
             resources: resources(channel(1)),
         }))
         .unwrap();
-    let (operation, request) = native_request(agent, generation);
+    let (operation, request) = webrtc_request(agent, generation);
     let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
     assert_eq!(body["room"], room);
     assert_eq!(agent.snapshot().desired_room.as_deref(), Some(room));
@@ -35,7 +35,7 @@ fn roomless_bootstrap_omits_presence_and_unchanged_presence_does_not_reconnect()
             resources: resources(cid),
         }))
         .unwrap();
-    let (operation, request) = native_request(&mut agent, generation);
+    let (operation, request) = webrtc_request(&mut agent, generation);
     let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
     assert!(body.get("room").is_none());
     activate_connection(&mut agent, generation, operation, cid);
@@ -122,7 +122,7 @@ fn credential_admission_denial_retries_only_new_intent_and_preserves_its_scope()
                 resources: resources(channel(1)),
             }))
             .unwrap();
-        let (operation, request) = native_request(agent, generation);
+        let (operation, request) = webrtc_request(agent, generation);
         assert_eq!(request.method, HttpMethod::Post);
         (generation, operation, request)
     };

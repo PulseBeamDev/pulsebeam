@@ -5,7 +5,7 @@ use crate::{ChannelId, Generation, HttpResponse, OfferResources, OperationId, Ti
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostEvent {
     Rtc(RtcEvent),
-    Lite(crate::LiteEvent),
+    Native(crate::NativeEvent),
     Http(HttpEvent),
     Timer(TimerEvent),
     DataChannel(DataChannelEvent),

@@ -29,9 +29,6 @@
 #include "api/packet_socket_factory.h"
 #include "rtc_base/network.h"
 #include "api/crypto/crypto_options.h"
-#if defined(PULSEBEAM_WEBRTC_NATIVE_AUDIO)
-#include "api/audio/create_audio_device_module.h"
-#endif
 #include "api/audio/builtin_audio_processing_builder.h"
 #include "api/audio_codecs/audio_decoder_factory_template.h"
 #include "api/audio_codecs/builtin_audio_decoder_factory.h"
@@ -703,7 +700,6 @@ struct NativePeerConnectionFactory::State {
   webrtc::scoped_refptr<webrtc::FrameTransformerInterface> opus_transformer;
   std::shared_ptr<ReadinessSignal> readiness;
   webrtc::scoped_refptr<HeadlessAudioDevice> headless_audio_device;
-  webrtc::scoped_refptr<webrtc::AudioDeviceModule> audio_device;
   webrtc::scoped_refptr<webrtc::AudioProcessing> audio_processing;
   FfiAudioProcessingConfig processing_config{};
   webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> factory;
@@ -720,7 +716,6 @@ struct NativePeerConnection::State {
   std::unordered_map<std::string, std::shared_ptr<AudioReceiverBinding>> audio_bindings;
   webrtc::scoped_refptr<webrtc::FrameTransformerInterface> opus_transformer;
   webrtc::scoped_refptr<HeadlessAudioDevice> headless_audio_device;
-  bool native_audio_enabled = false;
   webrtc::scoped_refptr<webrtc::PeerConnectionInterface> peer;
   std::shared_ptr<EventState> events;
   std::unique_ptr<PeerObserver> observer;
@@ -738,10 +733,6 @@ NativePeerConnectionFactory::NativePeerConnectionFactory(
 NativePeerConnectionFactory::~NativePeerConnectionFactory() {
   if (state_ && state_->factory && state_->signaling_thread) {
     state_->signaling_thread->BlockingCall([this] { state_->factory = nullptr; });
-  }
-  if (state_ && state_->audio_device && state_->network_thread) {
-    // PulseAudio's ADM must also be destroyed on its construction thread.
-    state_->network_thread->BlockingCall([this] { state_->audio_device = nullptr; });
   }
 }
 const std::unique_ptr<NativePeerConnectionFactory::State>&
@@ -776,11 +767,6 @@ NativePeerConnectionFactory::audio_processing() const noexcept {
 FfiAudioProcessingConfig NativePeerConnectionFactory::audio_processing_config() const noexcept {
   return state_->processing_config;
 }
-webrtc::scoped_refptr<webrtc::AudioDeviceModule>
-NativePeerConnectionFactory::audio_device() const noexcept {
-  return state_->audio_device;
-}
-
 std::shared_ptr<ReadinessSignal>
 NativePeerConnectionFactory::readiness() const noexcept {
   return state_->readiness;
@@ -854,7 +840,6 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
     bool pcm_audio,
     bool h264_level_4,
     std::unique_ptr<NativeVideoEncoderFactory> video_encoder,
-    AudioDeviceLayer audio_layer,
     const NativeRtcEventLogFactory* event_log_factory,
     const NativeReadiness* readiness,
     const FfiAudioProcessingConfig& processing,
@@ -907,51 +892,8 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
       return nullptr;
     }
   }
-  // Core and default peers stay headless. Native ADM construction is an
-  // explicit opt-in and is never linked by the core bridge.
-  webrtc::scoped_refptr<HeadlessAudioDevice> headless_audio_device;
-  webrtc::scoped_refptr<webrtc::AudioDeviceModule> platform_audio_device;
-  if (audio_layer != AudioDeviceLayer::Headless) {
-#if defined(PULSEBEAM_WEBRTC_NATIVE_AUDIO)
-    using Adm = webrtc::AudioDeviceModule;
-    Adm::AudioLayer layer;
-    switch (audio_layer) {
-      case AudioDeviceLayer::PlatformDefault: layer = Adm::kPlatformDefaultAudio; break;
-      case AudioDeviceLayer::LinuxAlsa: layer = Adm::kLinuxAlsaAudio; break;
-      case AudioDeviceLayer::LinuxPulse: layer = Adm::kLinuxPulseAudio; break;
-      case AudioDeviceLayer::Dummy: layer = Adm::kDummyAudio; break;
-      default: error = "unknown native audio backend"; return nullptr;
-    }
-    worker_thread->BlockingCall([&] {
-      platform_audio_device = webrtc::CreateAudioDeviceModule(*dependencies.env, layer);
-    });
-    if (!platform_audio_device) {
-      error = "native audio device module unavailable for the selected backend";
-      return nullptr;
-    }
-    // WebRtcVoiceEngine::Init calls adm_helpers::Init on the worker and
-    // RTC_CHECKs the result. Fail gracefully before constructing a peer on
-    // hosts without a usable sound service instead of aborting the process.
-    const auto initialization_status = worker_thread->BlockingCall([&] {
-      return platform_audio_device->Init();
-    });
-    if (initialization_status != 0) {
-      // The PulseAudio backend checks destructor thread affinity as well.
-      worker_thread->BlockingCall([&] {
-        platform_audio_device = nullptr;
-      });
-      error = "native audio device module initialization failed: " + std::to_string(initialization_status);
-      return nullptr;
-    }
-    dependencies.adm = platform_audio_device;
-#else
-    error = "native audio requires a native artifact";
-    return nullptr;
-#endif
-  } else {
-    headless_audio_device = webrtc::make_ref_counted<HeadlessAudioDevice>();
-    dependencies.adm = headless_audio_device;
-  }
+  auto headless_audio_device = webrtc::make_ref_counted<HeadlessAudioDevice>();
+  dependencies.adm = headless_audio_device;
   if (pcm_audio) {
     dependencies.audio_encoder_factory = webrtc::CreateBuiltinAudioEncoderFactory();
     dependencies.audio_decoder_factory = webrtc::CreateBuiltinAudioDecoderFactory();
@@ -996,9 +938,6 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
   auto factory =
       webrtc::CreateModularPeerConnectionFactory(std::move(dependencies));
   if (!factory) {
-    if (platform_audio_device) {
-      worker_thread->BlockingCall([&] { platform_audio_device = nullptr; });
-    }
     error = "CreateModularPeerConnectionFactory failed";
     return nullptr;
   }
@@ -1017,7 +956,6 @@ std::unique_ptr<NativePeerConnectionFactory> new_peer_connection_factory(
   }
   state->readiness = readiness ? readiness->signal() : nullptr;
   state->headless_audio_device = std::move(headless_audio_device);
-  state->audio_device = std::move(platform_audio_device);
   state->audio_processing = std::move(processing_selection->module);
   state->processing_config = processing;
   state->factory = std::move(factory);
@@ -1055,61 +993,6 @@ rust::Vec<FfiRtpCodecCapabilityFields> factory_rtp_capabilities_value(
     out.push_back(rtp_codec_capability_fields(std::move(codec)));
   }
   return out;
-}
-
-bool factory_audio_devices(const NativePeerConnectionFactory& factory,
-                           bool recording, rust::Vec<FfiAudioDevice>& devices,
-                           rust::String& error) noexcept {
-  auto adm = factory.audio_device();
-  if (!adm || !factory.worker_thread()) {
-    error = "device enumeration requires a native-audio factory";
-    return false;
-  }
-  bool ok = false;
-  factory.worker_thread()->BlockingCall([&] {
-    const int count = recording ? adm->RecordingDevices() : adm->PlayoutDevices();
-    if (count < 0) { error = "audio device enumeration failed"; return; }
-    for (int index = 0; index < count; ++index) {
-      char name[webrtc::kAdmMaxDeviceNameSize] = {};
-      char guid[webrtc::kAdmMaxGuidSize] = {};
-      const int status = recording
-          ? adm->RecordingDeviceName(index, name, guid)
-          : adm->PlayoutDeviceName(index, name, guid);
-      if (status != 0) {
-        devices.clear();
-        error = "audio device name lookup failed";
-        return;
-      }
-      FfiAudioDevice device{};
-      device.index = static_cast<std::uint16_t>(index);
-      device.name = name;
-      device.id = guid;
-      devices.push_back(std::move(device));
-    }
-    ok = true;
-  });
-  return ok;
-}
-bool factory_select_audio_device(const NativePeerConnectionFactory& factory,
-                                 bool recording, std::uint16_t index,
-                                 rust::String& error) noexcept {
-  auto adm = factory.audio_device();
-  if (!adm || !factory.worker_thread()) {
-    error = "device selection requires a native-audio factory";
-    return false;
-  }
-  bool ok = false;
-  factory.worker_thread()->BlockingCall([&] {
-    const int count = recording ? adm->RecordingDevices() : adm->PlayoutDevices();
-    if (count < 0 || index >= count) {
-      error = "audio device index is not currently available";
-      return;
-    }
-    ok = (recording ? adm->SetRecordingDevice(index)
-                    : adm->SetPlayoutDevice(index)) == 0;
-    if (!ok) error = "audio device selection failed or is currently active";
-  });
-  return ok;
 }
 
 // A peer-scoped additional trust anchor for TURN/TLS. The upstream adapter
@@ -1224,7 +1107,6 @@ std::unique_ptr<NativePeerConnection> create_peer_connection(
   auto state = std::make_unique<NativePeerConnection::State>();
   state->opus_transformer = factory.state()->opus_transformer;
   state->headless_audio_device = factory.state()->headless_audio_device;
-  state->native_audio_enabled = factory.state()->audio_device != nullptr;
   state->peer = result.MoveValue();
   state->events = std::move(events);
   state->observer = std::move(observer);
@@ -1478,32 +1360,6 @@ FfiPeerEvent peer_take_event(const NativePeerConnection& peer) noexcept {
 FfiPeerEventObservation peer_event_observation(const NativePeerConnection& peer) noexcept {
   return peer.state()->events->Observation();
 }
-bool peer_set_native_audio_enabled(const NativePeerConnection& peer,
-                                   bool recording, bool enabled,
-                                   rust::String& error) noexcept {
-  const auto& state = peer.state();
-  if (!state || !state->native_audio_enabled) {
-    error = "native audio is not enabled for this factory";
-    return false;
-  }
-  bool ok = false;
-  state->signaling_thread->BlockingCall([&] {
-    if (state->closed || !state->peer) {
-      error = "peer connection is closed";
-      return;
-    }
-    // WebRTC owns the ADM start/stop decisions and only starts a device when
-    // corresponding send/receive streams exist. Do not call ADM directly.
-    if (recording) {
-      state->peer->SetAudioRecording(enabled);
-    } else {
-      state->peer->SetAudioPlayout(enabled);
-    }
-    ok = true;
-  });
-  return ok;
-}
-
 bool factory_control_call_allowed(const NativePeerConnectionFactory& factory) noexcept {
   const auto& state = factory.state();
   if (!state || state->signaling_thread->IsCurrent()) return true;

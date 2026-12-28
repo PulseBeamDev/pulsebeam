@@ -57,10 +57,10 @@ try {
     writeFileSync(manifest, JSON.stringify({ name, version: "0.0.0-fixture" }));
     assert.match(run([]).stderr, /reinstall with optional dependencies enabled/);
     writeFileSync(manifest, JSON.stringify({ name, version: base.version }));
-    const result = run(["bench", "--arg", "two words", "", "; $HOME"]);
+    const result = run(["incident", "--arg", "two words", "", "; $HOME"]);
     assert.equal(result.stderr, "");
     assert.equal(result.status, 37);
-    assert.equal(result.stdout, "<bench>\n<--arg>\n<two words>\n<>\n<; $HOME>\nstdin fixture\n");
+    assert.equal(result.stdout, "<incident>\n<--arg>\n<two words>\n<>\n<; $HOME>\nstdin fixture\n");
 
     writeFileSync(binary, "#!/bin/sh\nkill -TERM $$\n");
     assert.equal(run([]).status, 143);

@@ -18,7 +18,6 @@ SDK_PACKAGES = {
     "web": "@pulsebeam/web",
     "react": "@pulsebeam/react",
     "server": "@pulsebeam/server",
-    "agent": "@pulsebeam/agent",
 }
 PACKAGES = {**SDK_PACKAGES, "cli": cli_package.CLI}
 REGISTRY = "https://registry.npmjs.org/"
@@ -55,47 +54,6 @@ def plan(tag, manifests):
     raise ValueError("expected a package-scoped tag: " + ", ".join(f"npm-{key}-v*" for key in PACKAGES))
 
 
-def validate_agent(manifest, files):
-    package_plan("agent", {manifest["name"]: manifest})
-    for field, expected in (
-        ("type", "module"), ("os", ["linux"]), ("cpu", ["x64"]),
-        ("libc", ["glibc"]), ("engines", {"node": ">=22 <23"}),
-    ):
-        if manifest.get(field) != expected:
-            raise ValueError(f"agent has invalid {field}")
-    dependencies = manifest.get("dependencies", {})
-    if not isinstance(dependencies, dict) or any(
-        dependencies.get(name) != "0.31.0-6" for name in ("@ubjs/core", "@ubjs/node")
-    ):
-        raise ValueError("agent requires pinned @ubjs dependencies")
-    for group in ("dependencies", "peerDependencies", "optionalDependencies", "devDependencies"):
-        requirements = manifest.get(group, {})
-        if not isinstance(requirements, dict) or any(
-            not isinstance(value, str) or any(marker in value for marker in ("link:", "workspace:", "file:"))
-            or re.match(r"^(?:\.{1,2}/|/|~/|[A-Za-z]:[\\/])", value)
-            for value in requirements.values()
-        ):
-            raise ValueError("public dependencies cannot use local workspace paths")
-    entry = {"types": "./dist/index.d.ts", "import": "./dist/index.js"}
-    if manifest.get("exports") != {".": entry}:
-        raise ValueError("agent must export only the bundled root entry")
-    library = "package/dist/libpulsebeam_agent_native.so"
-    public = {"package/" + path[2:] for path in entry.values()}
-    if {name for name in files if name.startswith("package/dist/")} != public | {library}:
-        raise ValueError("agent dist must contain only the bundle, declarations and native library")
-    if not all(files[name] for name in public):
-        raise ValueError("agent public export is empty")
-    for document in (
-        "THIRD_PARTY_NOTICES.md", "RUST_STANDARD_LIBRARY_NOTICES.html",
-        "NODE_ADDON_SOURCE_MANIFEST.json", "NODE_ADDON_SOURCE_NOTICES.json",
-        "NODE_ADDON_SOURCE_PROVENANCE.txt", "NODE_ADDON_RUST_STANDARD_LIBRARY_NOTICES.html",
-    ):
-        if not files.get("package/" + document):
-            raise ValueError(f"agent is missing {document}")
-    if not files[library].startswith(b"\x7fELF"):
-        raise ValueError("agent is missing its ELF native library")
-
-
 def validate_archive(path, expected):
     with tarfile.open(path, "r:gz") as archive:
         files = {}
@@ -116,12 +74,9 @@ def validate_archive(path, expected):
     for document in ("README.md", "LICENSE"):
         if not files.get(f"package/{document}"):
             raise ValueError(f"package is missing {document}")
-    if manifest["name"] == "@pulsebeam/agent":
-        validate_agent(manifest, files)
-    else:
-        for entry in manifest["exports"]["."].values():
-            if not entry.startswith("./dist/") or not files.get("package/" + entry[2:]):
-                raise ValueError("public export is missing from the archive")
+    for entry in manifest["exports"]["."].values():
+        if not entry.startswith("./dist/") or not files.get("package/" + entry[2:]):
+            raise ValueError("public export is missing from the archive")
     for group in ("dependencies", "peerDependencies"):
         for requirement in manifest.get(group, {}).values():
             if any(marker in requirement for marker in ("link:", "workspace:", "file:")):

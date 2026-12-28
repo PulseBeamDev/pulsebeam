@@ -1,8 +1,8 @@
 use super::*;
 
-mod lite;
 #[cfg(feature = "transport-conformance")]
 mod member;
+mod native;
 use crate::control::native::{ResourcePermissions, handoff};
 use pulsebeam_proto::state as wire;
 
@@ -56,7 +56,7 @@ fn register_viewer(
     AuthorizationLease,
     handoff::EndpointHandoff,
 ) {
-    register_viewer_at(actor, project, connection_id(200), lite::resources())
+    register_viewer_at(actor, project, connection_id(200), native::resources())
 }
 
 fn register_viewer_at(
@@ -198,7 +198,7 @@ async fn empty_catalog_recovers_a_lost_first_publisher_wake() {
     let room = RoomId::new("catalog-source").unwrap();
     let room_key = ProjectRoomKey { project, room };
     let (_, _, _, mut endpoint) = register_viewer(&mut actor, project);
-    let mut request = lite::first_request();
+    let mut request = native::first_request();
     let mut frame = None;
     let mut track = None;
     let mut initial = None;
@@ -216,7 +216,7 @@ async fn empty_catalog_recovers_a_lost_first_publisher_wake() {
             }
             "initial_page_1" | "query_page_1" => {
                 assert!(frame.is_none());
-                frame = Some(lite::exchange(&mut actor, &mut endpoint, &request));
+                frame = Some(native::exchange(&mut actor, &mut endpoint, &request));
             }
             "publish_first" => {
                 assert!(frame.is_some() && initial.is_none() && track.is_none());
@@ -233,7 +233,7 @@ async fn empty_catalog_recovers_a_lost_first_publisher_wake() {
             }
             "initial_page_2" | "query_page_2" => {
                 let (bytes, outcome) = frame.take().expect("staged cut");
-                let page = lite::page(outcome);
+                let page = native::page(outcome);
                 assert!(matches!(page.progress, Some(Progress::Complete(_))));
                 if action == "initial_page_2" {
                     assert!(track.is_some() && page.records.is_empty());
@@ -287,14 +287,14 @@ async fn catalog_query_capacity_refuses_only_excess_work() {
     let request = |id| wire::ControlCatalogRequest {
         query: id,
         request: id,
-        ..lite::first_request()
+        ..native::first_request()
     };
     for id in 1..=8 {
-        lite::send(&endpoint, &request(id));
+        native::send(&endpoint, &request(id));
         actor.service_native_connections();
     }
     assert!(endpoint.output_datagram().is_none());
-    lite::send(&endpoint, &request(1));
+    native::send(&endpoint, &request(1));
     actor.service_native_connections();
     assert!(
         endpoint.output_datagram().is_none(),
@@ -305,18 +305,18 @@ async fn catalog_query_capacity_refuses_only_excess_work() {
         query: 99,
         ..request(1)
     };
-    lite::send(&endpoint, &changed);
+    native::send(&endpoint, &changed);
     actor.service_native_connections();
-    lite::failure(
-        lite::receive(&mut endpoint, &changed).1,
+    native::failure(
+        native::receive(&mut endpoint, &changed).1,
         wire::FailureCode::InvalidConfiguration,
     );
 
     let extra = request(9);
-    lite::send(&endpoint, &extra);
+    native::send(&endpoint, &extra);
     actor.service_native_connections();
-    lite::failure(
-        lite::receive(&mut endpoint, &extra).1,
+    native::failure(
+        native::receive(&mut endpoint, &extra).1,
         wire::FailureCode::CapacityExceeded,
     );
 
@@ -327,7 +327,7 @@ async fn catalog_query_capacity_refuses_only_excess_work() {
             let reply =
                 datagram::decode_catalog_result(&output, datagram::MAX_CONTROL_BYTES).unwrap();
             assert_eq!(reply.query, reply.request);
-            let page = lite::page(reply.outcome.unwrap());
+            let page = native::page(reply.outcome.unwrap());
             assert!(matches!(page.progress, Some(Progress::Complete(_))));
             assert!(complete.insert(reply.request));
         }
@@ -339,9 +339,9 @@ async fn catalog_query_capacity_refuses_only_excess_work() {
         !complete.is_empty(),
         "refusing extra work must not close admitted reads"
     );
-    // Lite may drop concurrent replies at the carrier. Lost results are read again.
+    // Native may drop concurrent replies at the carrier. Lost results are read again.
     for id in (1..=9).filter(|id| !complete.contains(id)) {
-        let retry = lite::page(lite::exchange(&mut actor, &mut endpoint, &request(id)).1);
+        let retry = native::page(native::exchange(&mut actor, &mut endpoint, &request(id)).1);
         assert!(matches!(retry.progress, Some(Progress::Complete(_))));
     }
 }
@@ -434,7 +434,7 @@ async fn catalog_paginates_presence_independently_of_known_source_subscription()
         endpoint: &mut handoff::EndpointHandoff,
         request: &wire::ControlCatalogRequest,
     ) -> Outcome {
-        lite::send(endpoint, request);
+        native::send(endpoint, request);
         for _ in 0..64 {
             actor.service_native_connections();
             service_catalog(actor);
@@ -453,7 +453,7 @@ async fn catalog_paginates_presence_independently_of_known_source_subscription()
     let first_request = |query| wire::ControlCatalogRequest {
         query,
         request: query,
-        ..lite::first_request()
+        ..native::first_request()
     };
     let collect = |actor: &mut ControllerActor,
                    endpoint: &mut handoff::EndpointHandoff,
@@ -462,7 +462,7 @@ async fn catalog_paginates_presence_independently_of_known_source_subscription()
         let mut publications = Vec::new();
         let mut cut = None;
         for _ in 0..32 {
-            let page = lite::page(read(actor, endpoint, &request));
+            let page = native::page(read(actor, endpoint, &request));
             assert_eq!(*cut.get_or_insert(page.view_revision), page.view_revision);
             assert!(page.records.len() <= datagram::MAX_CATALOG_ROWS);
             for record in page.records {
@@ -485,7 +485,7 @@ async fn catalog_paginates_presence_independently_of_known_source_subscription()
     let (present, publications) = collect(&mut actor, &mut endpoint, first_request(1));
     assert_eq!(present, ordered);
     assert_eq!(publications, [track.id().as_str()]);
-    let first = lite::page(read(&mut actor, &mut endpoint, &first_request(40)));
+    let first = native::page(read(&mut actor, &mut endpoint, &first_request(40)));
     let Progress::NextCursor(old_cursor) = first.progress.unwrap() else {
         panic!("presence set must span pages");
     };
@@ -506,7 +506,7 @@ async fn catalog_paginates_presence_independently_of_known_source_subscription()
         cursor: old_cursor,
         ..first_request(40)
     };
-    lite::failure(
+    native::failure(
         read(&mut actor, &mut endpoint, &continuation),
         wire::FailureCode::ResourceGone,
     );
@@ -518,7 +518,7 @@ async fn catalog_paginates_presence_independently_of_known_source_subscription()
     lease.revision = 2;
     lease.permissions = source_permissions(&["subscribe"]);
     authorize(&mut actor, participant, connection, &lease);
-    lite::failure(
+    native::failure(
         read(&mut actor, &mut endpoint, &first_request(100)),
         wire::FailureCode::PermissionDenied,
     );

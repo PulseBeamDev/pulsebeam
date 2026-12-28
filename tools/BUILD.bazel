@@ -97,12 +97,6 @@ py_library(
     srcs = ["binding_workspace.py"],
 )
 
-py_binary(
-    name = "native-codegen",
-    srcs = ["native-codegen.py"],
-    main = "native-codegen.py",
-    deps = [":binding_workspace"],
-)
 
 py_binary(
     name = "ubrn-codegen",
@@ -121,7 +115,6 @@ IDE_INPUTS = {
     "core-module": "//agents/pulsebeam-agent-web:generated/wasm/src/pulsebeam_agent_core_module.rs",
     "entrypoint": "//agents/pulsebeam-agent-web:generated/index.web.ts",
     "next": "//apps/meet:framework_types",
-    "native": "//agents/pulsebeam-agent-native:bindings",
 }
 
 py_binary(
@@ -155,7 +148,6 @@ test_suite(
     name = "verification_oss_contract",
     tests = [
         ":launcher_contract",
-        "//crates/pulsebeam-libwebrtc-sys:native_build_test",
         "//crates/pulsebeam-transport:fuzz_driver_contract",
     ],
 )
