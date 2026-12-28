@@ -752,7 +752,8 @@ impl NodeBuilder {
         let spare_core = pulsebeam_runtime::rt::spare_core(workers);
 
         // This is the only owner of data-plane execution. The caller runtime
-        // remains the control runtime for controller/API/metrics tasks.
+        // also drives HTTPS and may host other applications. Only tune
+        // scheduling on threads the executor owns.
         tracing::info!(workers, "starting node runtime");
         const ADDITIONAL_SERVICES: usize = 1024;
         let mut executor =

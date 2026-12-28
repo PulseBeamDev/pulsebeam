@@ -1,4 +1,4 @@
-//! Low-priority passive ICE-TCP I/O. Adoption binds a socket to one endpoint input.
+//! Passive ICE-TCP I/O. Adoption binds a socket to one endpoint input.
 
 #[cfg(test)]
 mod tests;
@@ -10,7 +10,7 @@ use pulsebeam_runtime::{
         ReceiveTime,
         tcp::{self, TcpListener, TcpStream},
     },
-    role::{self, IdleRole},
+    role::{self, IoRole},
     rt::{EndpointInput, FrameCompletion, FrameReceipt},
     sync::{self, CancellationToken, Semaphore, mpsc, oneshot},
     task::{self, JoinSet},
@@ -378,7 +378,7 @@ impl Routing {
 }
 
 pub(crate) struct Service {
-    role: IdleRole,
+    role: IoRole,
 }
 
 impl Service {
@@ -397,16 +397,15 @@ impl Service {
     ) -> io::Result<(Self, SocketAddr)> {
         limits.validate(routing.workers)?;
         let stop = shutdown.clone();
-        let (role, bound) =
-            IdleRole::start("pb-ice-tcp", spare_core, shutdown, move || async move {
-                let listener = tcp::bind(bind).await?;
-                let bound = listener.local_addr()?;
-                Ok((
-                    bound,
-                    accept_loop(listener, advertised, routing, limits, inboxes, stop),
-                ))
-            })
-            .await?;
+        let (role, bound) = IoRole::start("pb-ice-tcp", spare_core, shutdown, move || async move {
+            let listener = tcp::bind(bind).await?;
+            let bound = listener.local_addr()?;
+            Ok((
+                bound,
+                accept_loop(listener, advertised, routing, limits, inboxes, stop),
+            ))
+        })
+        .await?;
         Ok((Self { role }, bound))
     }
 
@@ -423,7 +422,7 @@ fn observe_cpu(previous: &mut u64) {
 
 #[allow(
     clippy::disallowed_types,
-    reason = "semaphores are confined to the low-priority TCP executor and cloned at admission, not on UDP packet paths"
+    reason = "semaphores are confined to the TCP executor and cloned at admission, not on UDP packet paths"
 )]
 async fn accept_loop(
     listener: TcpListener,
@@ -600,6 +599,12 @@ async fn flow(
     let read = async move {
         let mut nulls = 0usize;
         loop {
+            if !time::timeout(limits.stalled_io_timeout, port.wait_tcp_capacity())
+                .await
+                .map_err(io::Error::other)?
+            {
+                return Ok(());
+            }
             let packet = match time::timeout(limits.stalled_io_timeout, reader.recv()).await {
                 Ok(result) => result?,
                 Err(_) if !reader.is_partial() => continue,

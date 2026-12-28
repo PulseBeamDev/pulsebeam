@@ -474,6 +474,53 @@ fn frame_quota_follows_deferred_input_and_egress_full_retires_flow() {
     });
 }
 
+#[cfg(feature = "sim")]
+#[test]
+fn full_tcp_lane_pauses_reads_but_not_writes_or_retirement() {
+    pulsebeam_runtime::testing::run_local(host(), async {
+        let limits = Limits {
+            max_frame_bytes: 128,
+            stalled_io_timeout: Duration::from_millis(50),
+            ..Limits::default()
+        };
+        let (service, bound, mut inbox) = start(limits).await;
+        let client = TcpStream::connect(bound).await.unwrap();
+        let (mut read, mut write) = pulsebeam_runtime::net::tcp::split(client, 128).unwrap();
+        write.send(&stun(address(1))).await.unwrap();
+        let Adoption {
+            mut flow,
+            first_stun,
+            reply,
+        } = inbox.receiver.recv().await.unwrap();
+        drop(first_stun);
+        let (mut wakes, wake) = pulsebeam_runtime::rt::EndpointWake::pair();
+        let (port, mut frames) = pulsebeam_runtime::rt::EndpointInbox::pair::<1, 1>(wake);
+        assert!(reply.send(port).is_ok());
+        for byte in [1, 2, 3] {
+            write.send(&[byte]).await.unwrap();
+        }
+        std::future::poll_fn(|cx| wakes.poll(cx)).await;
+        time::sleep(Duration::from_millis(10)).await;
+        assert!(flow.try_send(b"reply".to_vec()));
+        assert_eq!(read.recv().await.unwrap().unwrap(), b"reply");
+        for byte in [1, 2] {
+            let Some(EndpointInput::Tcp(TcpInput::Frame(packet))) = frames.pop() else {
+                panic!("lost frame {byte}");
+            };
+            assert_eq!(packet.packet, [byte]);
+            std::future::poll_fn(|cx| wakes.poll(cx)).await;
+        }
+        // Withhold the final credit. A stalled consumer cannot pin the socket.
+        flow.take_drain().unwrap().await.unwrap();
+        assert!(!flow.is_open());
+        let Some(EndpointInput::Tcp(TcpInput::Frame(last))) = frames.pop() else {
+            panic!("lost final frame");
+        };
+        assert_eq!(last.packet, [3]);
+        service.finish().await.unwrap();
+    });
+}
+
 #[test]
 fn full_endpoint_releases_socket_without_waiting_for_the_frame_consumer() {
     pulsebeam_runtime::testing::run_local(host(), async {

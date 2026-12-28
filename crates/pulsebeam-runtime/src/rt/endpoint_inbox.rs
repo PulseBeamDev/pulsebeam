@@ -18,6 +18,7 @@ pub enum EndpointInput<U, T> {
 struct Credits {
     udp: AtomicUsize,
     tcp: AtomicUsize,
+    tcp_space: crate::sync::Notify,
 }
 
 impl Credits {
@@ -49,6 +50,21 @@ impl<U, T> Clone for EndpointPort<U, T> {
 impl<U, T> EndpointPort<U, T> {
     pub fn is_closed(&self) -> bool {
         self.queue.is_closed()
+    }
+
+    /// Wait before reading another frame, without reserving a slot for an
+    /// idle socket. Other flows can race the read, so offer remains fallible.
+    pub async fn wait_tcp_capacity(&self) -> bool {
+        loop {
+            let changed = self.credits.tcp_space.notified();
+            if self.is_closed() {
+                return false;
+            }
+            if self.credits.tcp.load(Relaxed) != 0 {
+                return true;
+            }
+            changed.await;
+        }
     }
 
     pub fn offer(&self, input: EndpointInput<U, T>) -> bool {
@@ -88,6 +104,7 @@ impl<U, T> EndpointInbox<U, T> {
         let credits = Arc::new(Credits {
             udp: AtomicUsize::new(UDP),
             tcp: AtomicUsize::new(TCP),
+            tcp_space: crate::sync::Notify::new(),
         });
         (
             EndpointPort {
@@ -120,7 +137,10 @@ impl<U, T> EndpointInbox<U, T> {
     pub fn pop(&mut self) -> Option<EndpointInput<U, T>> {
         self.fill()?;
         let input = self.head.take()?;
-        self.credits.lane(&input).fetch_add(1, Relaxed);
+        let previous = self.credits.lane(&input).fetch_add(1, Relaxed);
+        if previous == 0 && matches!(input, EndpointInput::Tcp(_)) {
+            self.credits.tcp_space.notify_waiters();
+        }
         Some(input)
     }
 
@@ -129,6 +149,7 @@ impl<U, T> EndpointInbox<U, T> {
         if let Some(mut queue) = self.queue.take() {
             // A stale port may outlive the receiver. Release TCP permits now.
             queue.close();
+            self.credits.tcp_space.notify_waiters();
             while queue.try_recv().is_ok() {}
         }
     }
@@ -143,6 +164,30 @@ impl<U, T> Drop for EndpointInbox<U, T> {
 #[cfg(test)]
 mod tests {
     use super::{EndpointInbox, EndpointInput::*};
+
+    #[test]
+    fn tcp_readers_wake_on_credit_or_close_not_udp_progress() {
+        use std::task::{Context, Poll, Waker};
+        let (port, mut inbox) = EndpointInbox::pair::<1, 1>(Waker::noop().clone());
+        let (mut signal, waker) = crate::rt::EndpointWake::pair();
+        let mut cx = Context::from_waker(&waker);
+        assert!(port.offer(Udp(1)));
+        assert!(port.offer(Tcp(2)));
+        let mut wait = std::pin::pin!(port.wait_tcp_capacity());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(inbox.pop(), Some(Udp(1)));
+        assert!(!signal.take());
+        assert_eq!(inbox.pop(), Some(Tcp(2)));
+        assert!(signal.take());
+        assert_eq!(wait.as_mut().poll(&mut cx), Poll::Ready(true));
+
+        assert!(port.offer(Tcp(3)));
+        let mut wait = std::pin::pin!(port.wait_tcp_capacity());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        inbox.close();
+        assert!(signal.take());
+        assert_eq!(wait.as_mut().poll(&mut cx), Poll::Ready(false));
+    }
 
     #[test]
     fn held_batch_counts_against_its_lane_and_moves_with_the_receiver() {

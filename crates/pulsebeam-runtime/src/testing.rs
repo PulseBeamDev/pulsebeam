@@ -11,6 +11,16 @@ use std::{future::Future, net::IpAddr};
 #[cfg(feature = "sim")]
 pub use crate::rt::migration_ownership::{MoveStamp, Runnable};
 
+/// Compare the hosting thread's policy and nice value without assuming
+/// which scheduling settings the test runner inherited.
+#[cfg(target_os = "linux")]
+pub fn thread_scheduling() -> impl Eq + std::fmt::Debug {
+    (
+        thread_priority::thread_schedule_policy().expect("read thread scheduling policy"),
+        rustix::process::getpriority_process(None).expect("read thread nice value"),
+    )
+}
+
 pub fn test_host_ip(sim_host_ip: &str) -> IpAddr {
     #[cfg(feature = "sim")]
     {
