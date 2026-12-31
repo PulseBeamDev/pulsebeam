@@ -39,6 +39,7 @@ class SimulationRunnerContract(unittest.TestCase):
     def invoke(self, *args, failing=(), claim_input=None):
         executed = []
         self.search_modes = []
+        self.stack_sizes = set()
         output = StringIO()
 
         def run(command, trace, **kwargs):
@@ -48,6 +49,7 @@ class SimulationRunnerContract(unittest.TestCase):
                 return 0, None, 1
             name = command[2]
             self.search_modes.append(kwargs["env"].get("PULSEBEAM_HISTORY_SEARCH"))
+            self.stack_sizes.add(kwargs["env"].get("RUST_MIN_STACK"))
             executed.append((name, kwargs["env"].get("PULSEBEAM_SIM_SEED"), command))
             trace.write(f"complete trace for {name}\n")
             trace.write("[simulation-generated] budget=20 accepted=28 rejected=0 failed=0\n")
@@ -168,8 +170,10 @@ class SimulationRunnerContract(unittest.TestCase):
     def test_bundles_keep_their_replay_owner(self):
         for target in ("membership_replay", "tcp_replay", "iterate"):
             owner = f"//crates/pulsebeam-simulator:{target}"
-            status, _, output = self.invoke("--replay-target", owner)
+            with patch.dict(os.environ, {"RUST_MIN_STACK": "2097152"}):
+                status, _, output = self.invoke("--replay-target", owner)
             self.assertEqual(status, 0, output)
+            self.assertEqual(self.stack_sizes, {"8388608" if target == "iterate" else "2097152"})
             self.assertEqual(self.manifest["replay_target"], owner)
             self.assertTrue(all(replay["replay_target"] == owner for replay in self.replays))
             self.assertTrue(all(owner in case["replay"] for case in self.manifest["cases"]))

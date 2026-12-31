@@ -21,6 +21,7 @@ import time
 # Only replay-affecting settings, never an environment dump. Seed and corpus
 # are captured separately. Keep unset values absent on replay as well.
 SETTINGS = ("RUST_LOG", "PULSEBEAM_REGIONAL_SCALE_ROOMS")
+ITERATION_OWNER = "//crates/pulsebeam-simulator:iterate"
 PROPERTY_INPUT = "PULSEBEAM_SIM_PROPERTY_INCIDENT"
 PROPERTY_FILE = "property-incident.scenario.json"
 REPLAY_RECEIPT = "concrete-replay.receipt"
@@ -384,6 +385,10 @@ def execute(args, bundle, assess=None):
             "TEST_TMPDIR": str(scratch),
             "TMPDIR": str(scratch),
         }
+        if bundle.replay_target == ITERATION_OWNER:
+            # Unoptimized libtest retains large nested Native futures on its
+            # test thread. Reserve 8 MiB only for this advisory binary.
+            env["RUST_MIN_STACK"] = str(8 * 1024 * 1024)
         claims_file = outputs / MEDIA_CLAIMS_FILE
         if assess is None:
             env["PULSEBEAM_SIM_MEDIA_CLAIMS"] = str(claims_file)
@@ -531,7 +536,7 @@ def execute(args, bundle, assess=None):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
-    parser.add_argument("--replay-target", choices=["//:replay", "//crates/pulsebeam-simulator:iterate",
+    parser.add_argument("--replay-target", choices=["//:replay", ITERATION_OWNER,
                                                     "//crates/pulsebeam-simulator:membership_replay",
                                                     "//crates/pulsebeam-simulator:tcp_replay"],
                         default="//:replay", help="Bazel owner for retained replay commands")
