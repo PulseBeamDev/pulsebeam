@@ -389,6 +389,9 @@ struct SourceProgress {
     dimensions: (u32, u32),
     capture: u64,
     frames: u64,
+    // Phase-relative decode times for this source, receiver and format only.
+    output_span: (Duration, Duration),
+    longest_output_gap: (Duration, Duration),
 }
 
 #[derive(Clone, Debug)]
@@ -634,12 +637,19 @@ impl WebRtcOriginCorrelation {
             picture.progress_credited = true;
             return;
         }
+        let output = native.at.duration_since(phase.start);
         let total = phase.totals.iter_mut().find(|total| {
             total.source == event.event.source
                 && total.track == native.track
                 && total.dimensions == native.dimensions
         });
         if let Some(total) = total {
+            let (first, last) = total.output_span;
+            let (start, end) = total.longest_output_gap;
+            if output.saturating_sub(last) > end.saturating_sub(start) {
+                total.longest_output_gap = (last, output);
+            }
+            total.output_span = (first.min(output), last.max(output));
             total.capture = event.event.capture;
             total.frames = total
                 .frames
@@ -652,6 +662,8 @@ impl WebRtcOriginCorrelation {
                 dimensions: native.dimensions,
                 capture: event.event.capture,
                 frames: 1,
+                output_span: (output, output),
+                longest_output_gap: (output, output),
             });
         } else {
             phase.failure = Some("source progress lifetime/format budget exhausted");
@@ -1103,6 +1115,11 @@ mod tests {
                 log.require_progress(&window.source, 1, window.start, 7, (4, 4))
                     .is_err()
             );
+            // Keep the earliest equally long gap, even after the pictures are evicted.
+            let progress = &log.progress.as_ref().unwrap().totals[0];
+            let ms = Duration::from_millis;
+            assert_eq!(progress.output_span, (ms(1), ms(6)));
+            assert_eq!(progress.longest_output_gap, (ms(1), ms(2)));
             // Replaying a credited capture with new RTP time cannot fill the quota.
             event_output(
                 &mut log,
