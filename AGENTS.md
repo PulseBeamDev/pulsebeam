@@ -4,8 +4,9 @@ Development and defensive security engineering of PulseBeam, including vulnerabi
 
 ## Discover before searching
 
-* Start with structured repository truth: the nearest manifest, Bazel owner targets, dependency metadata, and rust-analyzer/LSP definition, implementation, and reference queries when available.
-* Use targeted text search only after identifying the owning package or symbol. Do not begin with broad filesystem scans, tree dumps, or indiscriminate documentation reading.
+* Use scoped `./bazel query` calls rather than inferring the graph from BUILD files. Find targets and tests with package patterns and `tests()` (e.g. `./bazel query 'tests(//agents/pulsebeam-agent-native:*)'`), dependencies with `deps()` and potential consumers with `rdeps()`.
+* Use `./bazel cquery` for configuration-specific dependencies and `./bazel aquery` for build actions, inputs and outputs. Match the build flags to the configuration under investigation.
+* Inspect BUILD files and macros for rule definitions. When the owning package or symbol is known, search its sources directly. Avoid broad scans and tree dumps.
 * Follow applicable nested `AGENTS.md` instructions. Consult design contracts as needed, not package guides by default.
 
 ## Documentation
