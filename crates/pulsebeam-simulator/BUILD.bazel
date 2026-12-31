@@ -65,7 +65,9 @@ ITERATION = "iteration_binary"
         "//crates/pulsebeam-udp:pulsebeam-udp-sim",
     ],
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
-    tags = ["manual"],
+    # Each edit links a large, short-lived executable. Keep it in the local
+    # action cache without evicting reusable dependencies from the shared cache.
+    tags = ["manual", "no-cache"] if target == ITERATION else ["manual"],
 ) for variant, target in MEDIA_TEST_BINARIES.items() + [("control", ITERATION)]]
 
 # Target-local rustc_flags do not optimize dependencies. Apply the simulation
