@@ -22,6 +22,10 @@ REGIONAL_WEIGHTED_CASE = "tests::webrtc_runtime::provisioned::regional::regional
 
 MEDIA_TEST_BINARIES = {"control": "test_binary"} | {variant: "test_binary_" + variant for variant in VARIANTS}
 
+# The iteration binary links the same optimized production libraries. Skip
+# optimization only for the final libtest crate, never for an acceptance owner.
+ITERATION = "iteration_binary"
+
 [rust_test(
     name = target,
     crate_name = "pulsebeam_simulator",
@@ -36,7 +40,10 @@ MEDIA_TEST_BINARIES = {"control": "test_binary"} | {variant: "test_binary_" + va
     edition = crate_edition(),
     lint_config = ":lints",
     rustc_env_files = [":cargo_env"],
-    rustc_flags = ["-Copt-level=2", "-Cdebug-assertions=yes", "-Coverflow-checks=yes"],
+    rustc_flags = (["-Copt-level=0", "-Cdebuginfo=0"] if target == ITERATION else ["-Copt-level=2"]) + [
+        "-Cdebug-assertions=yes",
+        "-Coverflow-checks=yes",
+    ],
     aliases = aliases(normal_dev = True, proc_macro_dev = True) | {
         ("//crates/pulsebeam:pulsebeam-sim" if variant == "control" else "//crates/pulsebeam:pulsebeam-sim-" + variant): "pulsebeam",
     },
@@ -59,7 +66,7 @@ MEDIA_TEST_BINARIES = {"control": "test_binary"} | {variant: "test_binary_" + va
     ],
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     tags = ["manual"],
-) for variant, target in MEDIA_TEST_BINARIES.items()]
+) for variant, target in MEDIA_TEST_BINARIES.items() + [("control", ITERATION)]]
 
 # Target-local rustc_flags do not optimize dependencies. Apply the simulation
 # profile to the complete dependency closure without changing other owners.
@@ -84,6 +91,14 @@ platform(
     target_platform = ":sim_platform",
     tags = ["manual"],
 ) for variant, target in MEDIA_TEST_BINARIES.items()]
+
+platform_transition_filegroup(
+    name = "iteration_sim",
+    testonly = True,
+    srcs = [":" + ITERATION],
+    target_platform = ":sim_platform",
+    tags = ["manual"],
+)
 
 # Reserve one CPU per isolated child, from the same budget used by the runner.
 SIMULATION_JOBS = 4
@@ -464,6 +479,16 @@ py_binary(
     main = "//tools:run-simulations.py",
     args = REPLAY_ARGS,
     data = REPLAY_DATA,
+)
+
+py_binary(
+    name = "iterate",
+    testonly = True,
+    srcs = ["//tools:run-simulations.py"],
+    main = "//tools:run-simulations.py",
+    args = ["$(rootpath :iteration_sim)", "--replay-target", "//crates/pulsebeam-simulator:iterate"] + INCIDENT_ARGS,
+    data = [":iteration_sim"] + INCIDENT_DATA,
+    tags = ["manual"],
 )
 
 py_binary(

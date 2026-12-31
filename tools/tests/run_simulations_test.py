@@ -165,8 +165,8 @@ class SimulationRunnerContract(unittest.TestCase):
         self.assertEqual(executed, [])
         self.assertIn("no non-ignored cases belong to partition", output)
 
-    def test_non_media_bundles_keep_their_replay_owner(self):
-        for target in ("membership_replay", "tcp_replay"):
+    def test_bundles_keep_their_replay_owner(self):
+        for target in ("membership_replay", "tcp_replay", "iterate"):
             owner = f"//crates/pulsebeam-simulator:{target}"
             status, _, output = self.invoke("--replay-target", owner)
             self.assertEqual(status, 0, output)
@@ -204,6 +204,29 @@ class SimulationRunnerContract(unittest.TestCase):
         status, executed, _ = self.invoke("--skip", EXCEPTION, "--exact", "--filter", SLOW, "--seed", "0", "--seeds", "2")
         self.assertEqual(status, 0)
         self.assertEqual([(item[0], item[1]) for item in executed], [(SLOW, "0"), (SLOW, "1")])
+
+    def test_exact_batch_keeps_seed_windows_and_single_case_replays(self):
+        status, executed, output = self.invoke("--exact", "--filter", SLOW, "--filter", FAST,
+                                               "--seed", "0", "--seeds", "2", failing=[SLOW])
+        self.assertEqual(status, 1, output)
+        self.assertEqual([(case, seed) for case, seed, _ in executed],
+                         [(FAST, "0"), (SLOW, "0"), (FAST, "1"), (SLOW, "1")])
+        self.assertEqual(len(self.manifest["discovery"]), 2)
+        self.assertEqual(self.manifest["selection"]["filter"], [SLOW, FAST])
+        self.assertCountEqual([(r["selection"]["filter"], r["selection"]["from_seed"]) for r in self.replays],
+                              [(FAST, 0), (SLOW, 0), (FAST, 1), (SLOW, 1)])
+        self.assertIn(f"FAIL {SLOW} seed=0", output)
+        self.assertIn(f"PASS {FAST} seed=1", output)
+
+    def test_exact_batch_rejects_partial_or_ambiguous_selection_before_any_case_runs(self):
+        for extra in (["--exact", "--filter", "missing"], ["--exact", "--filter", IGNORED],
+                      ["--exact", "--filter", SLOW, "--skip", SLOW],
+                      ["--exact", "--filter", SLOW, "--exclude-prefix", "tests::slow::"],
+                      ["--filter", SLOW], ["--exact", "--filter", FAST]):
+            with self.subTest(extra=extra):
+                status, executed, output = self.invoke("--filter", FAST, *extra)
+                self.assertNotEqual(status, 0, output)
+                self.assertEqual(executed, [])
 
     def test_without_exception_configuration_native_case_is_selected(self):
         status, executed, output = self.invoke()
@@ -382,6 +405,23 @@ class SimulationProcessesContract(unittest.TestCase):
             env=environment,
             capture_output=True, text=True, timeout=20,
         )
+
+    def test_batch_replays_together_but_concrete_history_stays_single_case(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            batch = ["--exact", "--filter", "tests::first", "--filter", "tests::second", "--jobs", "2"]
+            result = self.run_fixture(root, *batch)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            run, = (root / "simulations").iterdir()
+            replay = self.run_fixture(root, "--replay-bundle", str(run))
+            self.assertEqual(replay.returncode, 0, replay.stderr)
+            self.assertIn("PASS tests::first seed=committed", replay.stdout)
+            self.assertIn("PASS tests::second seed=committed", replay.stdout)
+            history = root / "input.history"
+            history.write_text("single")
+            invalid = self.run_fixture(root, *batch, env={"PULSEBEAM_SIM_HISTORY": str(history)})
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertIn("one exact case", invalid.stderr)
 
     def test_host_deadlines_fail_and_terminate_descendants(self):
         for blocked, option in [("discovery", "--discovery-timeout"), ("case", "--case-timeout")]:

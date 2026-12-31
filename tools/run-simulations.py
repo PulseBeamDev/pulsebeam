@@ -225,7 +225,7 @@ class Bundle:
         if history is not None and scenario is not None:
             raise ValueError("a replay cannot consume both a history and a property incident")
         if history is not None or scenario is not None:
-            if args.exact is not True or not args.filter or args.seeds != 1:
+            if args.exact is not True or not isinstance(args.filter, str) or not args.filter or args.seeds != 1:
                 raise ValueError("concrete replay requires one exact case and one seed selection")
         if scenario is not None:
             property_owner(scenario, args.filter, args.from_seed)
@@ -332,8 +332,14 @@ def execute(args, bundle, assess=None):
     listed = names(binary, bundle, seed_label, args.discovery_timeout)
     if listed is None:
         return 1
+    batch = isinstance(args.filter, list)
+    if batch and (args.exact is not True or len(args.filter) < 2
+                  or not all(isinstance(name, str) and name for name in args.filter)
+                  or len(set(args.filter)) != len(args.filter)):
+        raise ValueError("repeated --filter requires --exact and distinct, non-empty case names")
+    requested = set(args.filter) if batch else {args.filter}
     selected = [name for name in listed if name not in ignored
-                and (name == args.filter if args.exact else args.filter in name)]
+                and (name in requested if args.exact else args.filter in name)]
     for prefix in args.exclude_prefix:
         partition = [name for name in listed if name not in ignored and name.startswith(prefix)]
         if not partition:
@@ -344,10 +350,13 @@ def execute(args, bundle, assess=None):
             if name in selected:
                 selected.remove(name)
                 print(f"[simulation-result] SKIP {name}; explicit --skip selection", flush=True)
-    if not selected:
+    missing = requested.difference(selected) if batch else set()
+    if missing or not selected:
         bundle.manifest.update(status="failed", failure="selection")
         bundle.save()
-        print("no non-ignored simulations match the requested selection", file=sys.stderr)
+        reason = (f"requested cases not runnable: {sorted(missing)}" if missing else
+                  "no non-ignored simulations match the requested selection")
+        print(reason, file=sys.stderr)
         return 2
 
     print(f"[simulation-run] cases={len(selected)} seeds={args.seeds} jobs={args.jobs}", flush=True)
@@ -522,13 +531,14 @@ def execute(args, bundle, assess=None):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
-    parser.add_argument("--replay-target", choices=["//:replay", "//crates/pulsebeam-simulator:membership_replay",
+    parser.add_argument("--replay-target", choices=["//:replay", "//crates/pulsebeam-simulator:iterate",
+                                                    "//crates/pulsebeam-simulator:membership_replay",
                                                     "//crates/pulsebeam-simulator:tcp_replay"],
                         default="//:replay", help="Bazel owner for retained replay commands")
     parser.add_argument("--incident-cli", help="declared incident-report helper for media simulation")
     parser.add_argument("--artifacts-dir", help="persistent parent for a unique owned run; Bazel test outputs take precedence")
     parser.add_argument("--replay-bundle", help="retained run or case directory containing replay.json")
-    parser.add_argument("--filter", default="")
+    parser.add_argument("--filter", action="append", help="case substring; repeat with --exact to require all named cases")
     parser.add_argument("--exact", action="store_true", help="match the complete filtered case name")
     parser.add_argument("--history-search", choices=["off", "guided", "unguided", "compare"], default="off",
                         help="opt-in bounded advisory history search; compare uses equal per-arm budgets")
@@ -542,6 +552,13 @@ def main():
     parser.add_argument("--discovery-timeout", type=float, default=30, help="host-second deadline per discovery process")
     parser.add_argument("--case-timeout", type=float, default=600, help="host-second deadline per isolated case")
     args = parser.parse_args()
+    # Preserve scalar selection for individual cases and existing gate owners.
+    if not args.filter:
+        args.filter = ""
+    elif len(args.filter) == 1:
+        args.filter = args.filter[0]
+    elif args.replay_bundle:
+        parser.error("--replay-bundle restores its own selection")
     # Validate ordinary invocations before creating evidence, as before.
     def validate():
         if any(not math.isfinite(value) or value <= 0 for value in [args.discovery_timeout, args.case_timeout]):

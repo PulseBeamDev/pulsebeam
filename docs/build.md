@@ -495,6 +495,23 @@ for seed and replay identity.
 
 ### Iterate narrowly, accept completely
 
+After a simulator edit, run related cases in one build. Repeat `--filter` with
+`--exact` to require every named case. Each gets the same seed window, its own
+process and a separate replay command. Omit the seed to use authored defaults.
+
+```sh
+./bazel run //crates/pulsebeam-simulator:iterate -- --jobs 2 --exact \
+  --filter tests::video::selected_fabric_temporal_dd_reaches_local_webrtc_decoder \
+  --filter tests::video::selected_fabric_temporal_dd_reaches_cross_worker_webrtc_decoder
+```
+
+`iterate` keeps production libraries optimized but skips optimization of the
+test crate. Use it for short edit loops, not qualification or performance
+measurements. For longer runs and confirmation, use `//:replay` with the same
+selection. To localize a regression, compare the same cases and seeds on a
+known-good revision and the candidate. Compare the first differing output in
+grouped traces, not just the final totals. Bundles require the original runtime.
+
 Run the exact affected proof, then the nearest owner's fast gate while iterating.
 Use an exact slow test only when debugging that boundary, not an aggregate slow
 run per slice. Freeze the integrated candidate and run `./bazel test //:test`
