@@ -228,18 +228,31 @@ cost. Ignored exploratory cases, advisory seed sweeps and privileged diagnostics
 remain outside ordinary acceptance. Run the media simulator through `//:interop`, replay or sweep.
 Focused simulation evidence does not waive shared browser or production checks.
 
-Targeted selection uses the owning target and its harness:
+Simulation libraries retain optimization level 2, debug assertions and overflow
+checks. Named `dev`, `release`, and `profile` configurations preserve the relevant
+panic/assertion settings; use those build configurations for runtime binaries,
+not abort-panic settings for libtest.
+
+### Find and run one test
+
+Bazel identifies targets, not individual Rust cases. For example, find the
+Rust tests that directly include `src/rtcp.rs`, then list the RTCP cases in
+the unit target and run one by its full name:
 
 ```sh
-./bazel test //crates/pulsebeam-rtc:unit_tests --test_arg=--exact --test_arg=rtcp::tests::rejects_short_typed_feedback
-./bazel test //crates/pulsebeam-simulator:media_fast --test_arg=--filter --test_arg=tests::bwe
+pkg=//crates/pulsebeam-rtc
+./bazel query "kind(rust_test, rdeps($pkg:*, $pkg:src/rtcp.rs, 1))"
+./bazel run --config=local "$pkg:unit_tests" -- \
+  rtcp::tests:: --list --format=terse
+./bazel test --config=local "$pkg:unit_tests" --test_output=all \
+  --test_arg=--exact \
+  --test_arg=rtcp::tests::rejects_short_typed_feedback
 ```
 
-Simulation libraries retain optimization level 2, debug assertions and overflow
-checks. Named `dev`,
-`release`, and `profile` configurations preserve the relevant panic/assertion
-settings; use those build configurations for runtime binaries, not abort-panic
-settings for libtest.
+Check for `1 passed`. A stale name can give a green Bazel result with **zero
+tests run**. For targets that already supply case names, or for simulator
+filters, see [focused verification](#iterate-narrowly-accept-completely).
+For full-workload evidence, rerun without `--test_arg` or filters.
 
 ## Local client examples
 
