@@ -33,7 +33,7 @@ opus.workspace = true
 pulsebeam-sim-net = { path = "../pulsebeam-sim-net" }
 rand.workspace = true
 bolero-generator = "=0.13.6"
-rand_chacha = "=0.9.0"
+rand_chacha = "=0.10.1"
 pulsebeam = { path = "../pulsebeam", features = ["sim"] }
 pulsebeam-agent-core = { path = "../../agents/pulsebeam-agent-core" }
 pulsebeam-agent-native = { path = "../../agents/pulsebeam-agent-native" }

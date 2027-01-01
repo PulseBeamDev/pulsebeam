@@ -11,7 +11,7 @@ license.workspace = true
 [dependencies]
 bytes.workspace = true
 # 0.1.18 retains packet slices per fragment and exceeds the default SCTP reservation.
-dcsctp = "=0.1.17"
+dcsctp = "=0.1.18"
 is.workspace = true
 p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "std"] }
 pulsebeam-core = { path = "../pulsebeam-core", default-features = false }
