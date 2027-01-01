@@ -182,6 +182,10 @@ class ReleaseEvidenceContract(unittest.TestCase):
         self.git.side_effect = lambda workspace, *args: "c" * 40 if args[-1] == "HEAD" else self.clean_git(workspace, *args)
         self.assert_rejected("wrong native x86_64 artifact identity")
 
+    def test_effective_filter_not_in_explicit_flags(self):
+        self.edit_bep("optionsParsed", lambda options: options["cmdLine"].append("--test_arg=--list"))
+        self.assert_rejected("--test_arg")
+
     def test_remote_configuration_override(self):
         self.edit_bep("optionsParsed", lambda options: options["cmdLine"].append("--remote_cache=grpc://wrong"))
         self.assert_rejected("wrong effective native release option")

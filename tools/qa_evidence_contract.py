@@ -178,6 +178,14 @@ class EvidenceContract(EvidenceFixture):
         ci_check.assert_called_once_with(self.bep, CANDIDATE, INVOCATION, self.root, suite="//:test")
         self.assertEqual(json.loads(output.read_text()), expected)
 
+    def test_suite_expansion_cannot_prove_which_cases_ran(self):
+        options = self.find("optionsParsed")["optionsParsed"]["cmdLine"]
+        for args in (["--test_arg=--exact", "--test_arg=no_such_case"], ["--test_arg=--list"]):
+            with self.subTest(args=args):
+                options.extend(args)
+                self.reject("--test_arg")
+                del options[-len(args):]
+
     def test_wrong_candidate_and_configuration(self):
         for event_kind, field, value, reason in [
             ("started", "uuid", "619d2675-fa30-4c96-a00d-2ae4105de6f3", "requested test invocation"),
@@ -465,7 +473,8 @@ class RegionalEvidenceContract(EvidenceFixture):
         summary["totalNumCached"] = 0
         options = self.find("optionsParsed")["optionsParsed"]["cmdLine"]
         for option, reason in [(f"--remote_executor={NATIVELINK_ENDPOINT}", "local execution"),
-                               ("--test_filter=smaller", "excluded-test filter")]:
+                               ("--test_filter=smaller", "excluded-test filter"),
+                               ("--test_arg=--skip", "--test_arg")]:
             with self.subTest(option=option):
                 options.append(option)
                 self.reject(reason)

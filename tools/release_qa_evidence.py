@@ -13,8 +13,8 @@ import tomllib
 from uuid import UUID, uuid4
 
 from proof_receipt import require
-from qa_evidence import (SHA256, file_path, invocation_interval, one, read_events, same_keys, sha256,
-                         test_runs, unique_object)
+from qa_evidence import (SHA256, file_path, invocation_interval, one, read_events, require_unfiltered,
+                         same_keys, sha256, test_runs, unique_object)
 
 
 ARCHES = ("x86_64", "aarch64")
@@ -102,6 +102,7 @@ def test_evidence(path, owners, identity, invocation, bazel_version):
     require(sorted(flags) == sorted(expected_flags) and not options.get("invocationPolicy"),
             "unexpected native release invocation options")
     effective = options["cmdLine"]
+    require_unfiltered(effective)
     for prefix, values in (("--config=", CONFIG), ("--cache_test_results=", FRESH_OPTIONS[:1]),
                            ("--compilation_mode=", ("--compilation_mode=opt",)),
                            ("--remote_executor=", ("--remote_executor=",)),

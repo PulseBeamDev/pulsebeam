@@ -478,6 +478,9 @@ def invocation(events, candidate, invocation_id, workspace, suite=SUITE):
 
 
 def require_unfiltered(options):
+    # Bazel can report the full owner set even when libtest lists cases or runs none.
+    require(not any(arg.startswith("--test_arg=") for arg in options),
+            "BEP used --test_arg; rerun without test arguments to verify the full workload")
     require(not any(arg.startswith(("--test_tag_filters=", "--test_size_filters=", "--test_timeout_filters=",
                                     "--test_lang_filters=", "--test_filter=")) and arg.split("=", 1)[1]
                     for arg in options), "BEP used an excluded-test filter")

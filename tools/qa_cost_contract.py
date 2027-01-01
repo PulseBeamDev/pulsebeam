@@ -294,6 +294,13 @@ class CostContract(unittest.TestCase):
         with self.assertRaisesRegex(ReceiptError, "wrong or dirty checkout observation"):
             self.run_fixture()
 
+    def test_cost_requires_the_full_owner_workload(self):
+        for bep in self.bundle.glob("*/bep.jsonl"):
+            self.update_event(bep.parent, "optionsParsed",
+                              lambda item: item["optionsParsed"]["cmdLine"].append("--test_arg=smaller"))
+        with self.assertRaisesRegex(ReceiptError, "--test_arg"):
+            self.run_fixture()
+
     def test_host_and_jobs_and_config_mismatch(self):
         sample = self.sample()
         for flag, profile, expected in ((1, "--jobs=9", "cost option: jobs"), (0, "--config=dev", "cost option: config")):
