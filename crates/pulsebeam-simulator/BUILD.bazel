@@ -71,7 +71,8 @@ ITERATION = "iteration_binary"
 ) for variant, target in MEDIA_TEST_BINARIES.items() + [("control", ITERATION)]]
 
 # Target-local rustc_flags do not optimize dependencies. Apply the simulation
-# profile to the complete dependency closure without changing other owners.
+# profile to the complete dependency closure. The host WebRTC archive also
+# uses this platform, so preserve host constraints and GN settings here.
 platform(
     name = "sim_platform",
     parents = ["@platforms//host"],

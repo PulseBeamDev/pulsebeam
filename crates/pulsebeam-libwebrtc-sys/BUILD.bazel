@@ -21,6 +21,9 @@ native_build(
     name = "gn_native",
     visibility = ["//visibility:private"],
     bridge = "src/bridge.rs",
+    # GN uses its own compiler settings. Share one host archive with the
+    # simulator instead of rebuilding WebRTC for its Rust profile.
+    shared_host_platform = "//crates/pulsebeam-simulator:sim_platform",
     adapters = glob(["native/**"]),
 )
 

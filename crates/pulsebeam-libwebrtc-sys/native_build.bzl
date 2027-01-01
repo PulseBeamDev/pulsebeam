@@ -91,9 +91,25 @@ def _native_build_impl(ctx):
         OutputGroupInfo(**groups),
     ]
 
+_PLATFORMS = "//command_line_option:platforms"
+
+def _shared_host_configuration(settings, attr):
+    if attr.shared_host_platform and settings[_PLATFORMS] == [Label("@bazel_tools//tools:host_platform")]:
+        return {_PLATFORMS: [attr.shared_host_platform]}
+    return {}
+
+_shared_host_transition = transition(
+    implementation = _shared_host_configuration,
+    inputs = [_PLATFORMS],
+    outputs = [_PLATFORMS],
+)
+
 native_build = rule(
     implementation = _native_build_impl,
+    cfg = _shared_host_transition,
     attrs = {
+        "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
+        "shared_host_platform": attr.label(),
         "bridge": attr.label(allow_single_file = [".rs"], mandatory = True),
         "adapters": attr.label_list(allow_files = True),
         "capture": attr.label(allow_single_file = [".cc"]),
