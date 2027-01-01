@@ -512,6 +512,26 @@ selection. To localize a regression, compare the same cases and seeds on a
 known-good revision and the candidate. Compare the first differing output in
 grouped traces, not just the final totals. Bundles require the original runtime.
 
+Rust libtest combines positional filters with **OR**. Adding a name with
+`--test_arg` does not narrow a target that already supplies names. To isolate a
+short [Linux transport case](#required-linux-transport-host), run the exact
+witness helper from the checkout root with Python 3:
+
+```sh
+./bazel build --config=local //crates/pulsebeam:transport_conformance &&
+  python3 crates/pulsebeam/qa/exact_rust_witnesses.py \
+    bazel-bin/crates/pulsebeam/transport_conformance \
+    participant::core::fabric_tests::remote_member_data_keeps_the_channel_across_session_replacement
+```
+
+Expect `1 passed`. The helper rejects missing, repeated or ignored cases and
+limits the batch to 20 seconds. For longer cases and acceptance, run the full
+owner:
+
+```sh
+./bazel test --config=local //crates/pulsebeam:transport_conformance
+```
+
 Run the exact affected proof, then the nearest owner's fast gate while iterating.
 Use an exact slow test only when debugging that boundary, not an aggregate slow
 run per slice. Freeze the integrated candidate and run `./bazel test //:test`
