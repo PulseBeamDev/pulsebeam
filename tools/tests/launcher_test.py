@@ -72,6 +72,22 @@ class LauncherContractTest(unittest.TestCase):
         for args in [("test", "--disk_cache="), ("--ignore_all_rc_files", "build")]:
             self.assertNotIn(flag, self.run_launcher(*args).stdout.decode())
 
+    def test_analysis_uses_the_build_cache_budget_without_starting_a_service(self):
+        stat = self.root / "runtime-bin/stat"
+        stat.write_text("#!/bin/sh\necho 1000 4096 500\n")
+        stat.chmod(0o755)
+        flag = "--experimental_disk_cache_gc_max_size="
+        for command in ("aquery", "cquery", "print_action", "info", "config", "clean", "canonicalize-flags"):
+            with self.subTest(command=command):
+                args = ("--nosystem_rc", command, "--config=nativelink", flag + "3G")
+                result = self.run_launcher(*args)
+                self.assertEqual(self.forwarded_arguments(result), ["1", self.output_base, *args[:-1]])
+                self.assertEqual([a for a in result.stdout.decode().split("\0") if a.startswith(flag)],
+                                 [flag + "409600", flag + "3G"])
+                self.assertFalse(self.bootstrap.exists())
+        for args in [("query", "//:example"), ("aquery", "--disk_cache="), ("--bazelrc=custom", "cquery")]:
+            self.assertNotIn(flag, self.run_launcher(*args).stdout.decode())
+
     def test_cache_default_precedes_explicit_override(self):
         stat = self.root / "runtime-bin/stat"
         flag = "--experimental_disk_cache_gc_max_size="

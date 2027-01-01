@@ -61,6 +61,7 @@ select_rc() {
 # Bazel 9.3.3 startup_options.cc and bazel_startup_options.cc define these unary options.
 command_name=
 command_index=0
+executes=0
 index=0
 startup_value=
 for arg in "$@"; do
@@ -89,7 +90,15 @@ for arg in "$@"; do
     --) break ;;
     -*) ;;
     *)
-      case "$arg" in build|test|run|coverage|mobile-install) command_name=$arg; command_index=$index ;; esac
+      # Commands inheriting build options can schedule disk-cache GC even
+      # without executing actions. Only execution commands manage NativeLink.
+      case "$arg" in
+        build|test|run|coverage|mobile-install) executes=1 ;;
+        aquery|cquery|print_action|info|config|clean|canonicalize-flags) ;;
+        *) break ;;
+      esac
+      command_name=$arg
+      command_index=$index
       break ;;
   esac
 done
@@ -184,7 +193,7 @@ if [[ -n "$command_name" && "$ignore_rc" == 0 && "$custom_rc" == 0 &&
   if [[ -n "$disk_path" && -n "$target" ]]; then front+=("$target"); fi
 fi
 route=none
-if [[ -n "$command_name" && -z "$expect" ]]; then
+if [[ "$executes" == 1 && -z "$expect" ]]; then
   if [[ "$command_name" == run && "$manual_server" == 1 ]] || [[ "$force_local" == 1 ]]; then
     # Do not start a service even if a later managed config would set reapi.
     if [[ "$force_local" == 0 || "$full" == 1 || "$executor" != local || -n "$remote_executor$remote_cache" ]]; then back+=(--config=local); fi
