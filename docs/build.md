@@ -86,19 +86,19 @@ artifact digests; no cache daemon, wrapper protocol or remote service is needed.
 Output state is **not** shared: `./bazel` defaults to the worktree-local
 `.bazel/output` directory for its `output_base`, with separate servers, analysis
 state, execution roots and locks. `.bazel/` is ignored by both Git and Bazel's
-package discovery. Removing the worktree, including with `git worktree remove`,
-removes its output state too. Stop active builds first; `./bazel shutdown` stops
-that worktree's server before removal. Shared caches remain available to other
-worktrees and need their own retention policy. The launcher and `dev wt` use a
-bounded set of shared lock files under `~/.cache/dev/worktree-locks` so supported
-builds cannot overlap retirement of the same worktree. Lock shards can also
-briefly serialize unrelated worktrees. Direct Bazel invocations outside the
-launcher do not participate; stop those builds before removing a worktree.
+package discovery. Do not share an output base or copy output state between
+worktrees. If you override `--output_base`, manage that directory separately.
 
-Use `./bazel clean --expunge` to discard output state without deleting the
-worktree. Explicit `--output_base` startup arguments still override the local
-default; outputs outside the worktree are then your responsibility. Do not
-configure a common output base or copy one worktree's output state into another.
+Before using `git worktree remove`, finish builds and run `./bazel clean --expunge`
+**in the worktree being removed**. This stops its server and discards local
+outputs without deleting sources or shared caches. `./bazel shutdown` alone
+leaves read-only directories that can prevent Git from deleting the checkout
+even after it unregisters the worktree.
+
+The launcher and `dev wt` share lock files under `~/.cache/dev/worktree-locks`
+so supported builds cannot overlap retirement of the same worktree. Lock
+shards can briefly serialize unrelated worktrees. Direct Git removal and
+Bazel invocations outside the launcher do not participate in this locking.
 
 Existing output bases under `~/.cache/bazel/_bazel_<user>/` are not moved or
 automatically deleted. The first run with the local layout recreates output
